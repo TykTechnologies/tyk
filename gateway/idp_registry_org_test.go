@@ -18,7 +18,6 @@ import (
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/config"
-	"github.com/TykTechnologies/tyk/internal/cache"
 	"github.com/TykTechnologies/tyk/test"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -132,7 +131,7 @@ func TestIdPRegistry_Rebuild_OrgOwnership(t *testing.T) {
 		IdPID:         "mixed",
 		Issuer:        "https://issuer-one.example",
 		ScopeToPolicy: scopes.ScopeToPolicy,
-	}, own[0])
+	}, withoutJWKS(own[0]))
 
 	for _, apiID := range []string{"api-org-two", "api-no-org", "api-no-def", "api-unloaded"} {
 		assert.Empty(t, r.BindingsForAPI(apiID), apiID)
@@ -178,7 +177,7 @@ func TestIdPRegistry_Rebuild_DuplicateIDAcrossOrgs(t *testing.T) {
 			Issuer:        "https://issuer-two.example",
 			JWKSURI:       "https://org-two/jwks",
 			ScopeToPolicy: map[string]string{"read": "pol-two"},
-		}, b[0])
+		}, withoutJWKS(b[0]))
 
 		b = r.BindingsForAPI("api-org-one")
 		require.Len(t, b, 1)
@@ -187,7 +186,7 @@ func TestIdPRegistry_Rebuild_DuplicateIDAcrossOrgs(t *testing.T) {
 			IdPID:   "shared-idp",
 			Issuer:  "https://issuer-one.example",
 			JWKSURI: "https://org-one/jwks",
-		}, b[0])
+		}, withoutJWKS(b[0]))
 
 		got, ok := r.IdP(idpOrgTwo, "shared-idp")
 		require.True(t, ok)
@@ -581,7 +580,7 @@ func TestIdPRegistry_Rebuild_AllowMissingIssuer(t *testing.T) {
 		IdPID:         "no-issuer",
 		JWKSURI:       "https://issuer-two.example/jwks",
 		ScopeToPolicy: scopes.ScopeToPolicy,
-	}, own[0])
+	}, withoutJWKS(own[0]))
 	assert.Empty(t, r.BindingsForAPI("api-org-one"))
 	assert.Empty(t, r.BindingsForAPI("api-no-org"))
 
@@ -595,10 +594,10 @@ func TestIdPRegistry_Rebuild_AllowMissingIssuer(t *testing.T) {
 
 func TestKeyForBinding_AllowMissingIssuer(t *testing.T) {
 	k := newTestJWTMiddleware("api-a")
-	set := &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: []byte("secret"), KeyID: "kid"}}}
-	k.loadOrCreateJWKCache().Set("https://i1/jwks", set, cache.DefaultExpiration)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
 
-	withIssuer := Binding{OrgID: "org-1", IdPID: "idp-1", Issuer: "https://real", JWKSURI: "https://i1/jwks"}
+	withIssuer := Binding{OrgID: "org-1", IdPID: "idp-1", Issuer: "https://real", JWKSURI: "https://i1/jwks",
+		jwks: seededJWKSEntry("https://i1/jwks", "kid")}
 	noIssuer, otherOrg, noOrg := withIssuer, withIssuer, withIssuer
 	noIssuer.Issuer = ""
 	otherOrg.OrgID = "org-2"
@@ -620,12 +619,12 @@ func TestKeyForBinding_AllowMissingIssuer(t *testing.T) {
 		{"binding without Organisation", noOrg, "", false},
 	}
 	for _, tc := range cases {
-		got := k.keyForBinding(tc.binding, tc.iss, "kid", true)
+		got := k.keyForBinding(req, tc.binding, tc.iss, "kid", true)
 		assert.Equal(t, tc.matches, got != nil, tc.name)
 	}
 
 	k.Spec.OrgID = ""
-	assert.Nil(t, k.keyForBinding(noOrg, "", "kid", true), "empty Organisation on both sides must not match")
+	assert.Nil(t, k.keyForBinding(req, noOrg, "", "kid", true), "empty Organisation on both sides must not match")
 }
 
 // With allow_unsafe_idp_missing_issuer an IdP without an issuer is bound, and
@@ -872,4 +871,10 @@ func TestIdPRegistry_JWT_AllowMissingIssuer_Warns(t *testing.T) {
 	registry.rebuild([]IdP{env.orgTwoIdP("idp-two")})
 	env.expect(t, "/org-two/", env.two.token(t, withoutIss), http.StatusOK)
 	assert.Equal(t, 3, warnings())
+}
+
+// withoutJWKS drops the record's key set entry, which has no comparable value.
+func withoutJWKS(b Binding) Binding {
+	b.jwks = nil
+	return b
 }
