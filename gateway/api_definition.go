@@ -994,6 +994,10 @@ func (a APIDefinitionLoader) generateRegex(stringSpec string, newSpec *URLSpec, 
 
 	newSpec.Status = specType
 	newSpec.spec = asRegex
+
+	if specType == WhiteList || specType == Ignored {
+		newSpec.oasExact = newOASExactPath(stringSpec, isIgnoreCase)
+	}
 }
 
 func (a APIDefinitionLoader) compilePathSpec(paths []string, specType URLStatus, conf config.Config) []URLSpec {
@@ -2247,9 +2251,15 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 		}
 	}
 
+	strictOAS := a.strictOASMatching()
+
 	// Check if ignored
 	for i := range rxPaths {
 		if !rxPaths[i].matchesPath(r.URL.Path, a) {
+			continue
+		}
+
+		if strictOAS && !a.oasOperationMatches(r, &rxPaths[i]) {
 			continue
 		}
 
