@@ -66,8 +66,8 @@ func (e *ExchangeFailedError) Error() string {
 }
 
 // UnexpectedTokenTypeError is raised when the IdP answers a token exchange
-// successfully but its issued_token_type does not satisfy the provider's
-// requestedTokenType. The IdP did not fail, so it is not an idp_error: the
+// successfully but its issued_token_type does not satisfy the requested
+// access token. The IdP did not fail, so it is not an idp_error: the
 // gateway refused the token, which is never forwarded upstream or cached.
 type UnexpectedTokenTypeError struct {
 	Requested string

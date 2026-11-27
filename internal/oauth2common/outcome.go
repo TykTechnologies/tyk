@@ -28,7 +28,7 @@ const (
 	// caller as a 401 insufficient_claims challenge — not an idp_error.
 	OutcomeStepUpRequired OutcomeKind = "step_up_required"
 	// OutcomeUnexpectedTokenType: the IdP issued a token whose
-	// issued_token_type does not satisfy the provider's requestedTokenType. The
+	// issued_token_type does not satisfy the requested access token. The
 	// gateway refused it (502); the IdP itself did not fail.
 	OutcomeUnexpectedTokenType OutcomeKind = "unexpected_token_type"
 )

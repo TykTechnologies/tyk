@@ -12,9 +12,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/apidef/oas"
@@ -143,8 +145,6 @@ func (m *Middleware) fetchExchangedToken(r *http.Request, st *oauth2common.State
 		Scopes:         target.Scopes,
 		ProviderName:   provider.Name,
 		TenantEndpoint: tenantEndpoint,
-		// Only the explicit setting: an unset field keeps pre-existing keys.
-		RequestedTokenType: provider.RequestedTokenType,
 	}.Build()
 
 	log := m.Logger()
@@ -318,9 +318,9 @@ func (m *Middleware) exchangeAtIdP(ctx context.Context, provider *oas.OAuth2Toke
 		}
 	}
 
-	// Only an explicitly configured type is verified; providers without one
-	// keep the pre-existing behaviour of accepting the response as is.
-	requested := provider.RequestedTokenType
+	// Token exchange always asks for an access token, so the response type is
+	// checked against it; jwt-bearer (RFC 7523) has no requested_token_type.
+	requested := oas.OAuth2TokenTypeAccessToken
 	if provider.IsJWTBearer() {
 		requested = ""
 	}
@@ -328,9 +328,9 @@ func (m *Middleware) exchangeAtIdP(ctx context.Context, provider *oas.OAuth2Toke
 }
 
 // buildExchangeForm builds the exchange request form for the provider's grant.
-// RFC 8693 (the default) sends the inbound token as subject_token, the
-// provider's requested_token_type when one is configured (omitted otherwise,
-// leaving the IdP default), and the target as separate audience/resource/scope
+// RFC 8693 (the default) sends the inbound token as subject_token, always asks
+// for an access token (requested_token_type, since the result is forwarded as a
+// Bearer token), and the target as separate audience/resource/scope
 // parameters; jwt-bearer (RFC 7523)
 // sends it as `assertion` with the target rendered into `scope`. When the
 // client-auth method is client_secret_post, credentials are injected into the
@@ -344,9 +344,7 @@ func buildExchangeForm(provider *oas.OAuth2TokenExchangeProvider, subjectToken s
 	form.Set(oas.OAuth2FormGrantType, oas.OAuth2GrantTypeTokenExchange)
 	form.Set(oas.OAuth2FormSubjectToken, subjectToken)
 	form.Set(oas.OAuth2FormSubjectTokenType, oas.OAuth2TokenTypeAccessToken)
-	if provider.RequestedTokenType != "" {
-		form.Set(oas.OAuth2FormRequestedTokenType, provider.RequestedTokenType)
-	}
+	form.Set(oas.OAuth2FormRequestedTokenType, oas.OAuth2TokenTypeAccessToken)
 	if target.Audience != "" {
 		form.Set(oas.OAuth2FormAudience, target.Audience)
 		form.Set(oas.OAuth2FormResource, target.Audience)
@@ -418,9 +416,9 @@ func applyClientAuth(req *http.Request, provider *oas.OAuth2TokenExchangeProvide
 // parseExchangeResponse decodes a successful IdP exchange response into the
 // exchanged access token and its lifetime (0 when expires_in is absent).
 // requested is the requested_token_type sent on the call, or "" when none was
-// (unconfigured providers, jwt-bearer); when set, a present issued_token_type must
-// satisfy it (see issuedTokenTypeMatches). An absent issued_token_type is
-// tolerated: RFC 8693 requires it, but IdPs commonly omit it.
+// (jwt-bearer); when set, a present issued_token_type must satisfy it (see
+// issuedTokenTypeMatches). An absent issued_token_type is tolerated: RFC 8693
+// requires it, but IdPs commonly omit it.
 func parseExchangeResponse(body []byte, requested string) (string, time.Duration, error) {
 	var parsed struct {
 		AccessToken     string `json:"access_token"`
@@ -433,7 +431,7 @@ func parseExchangeResponse(body []byte, requested string) (string, time.Duration
 	if parsed.AccessToken == "" {
 		return "", 0, errors.New("exchange response missing access_token")
 	}
-	if requested != "" && parsed.IssuedTokenType != "" && !issuedTokenTypeMatches(requested, parsed.IssuedTokenType) {
+	if requested != "" && parsed.IssuedTokenType != "" && !issuedTokenTypeMatches(requested, parsed.IssuedTokenType, parsed.AccessToken) {
 		return "", 0, &oauth2common.UnexpectedTokenTypeError{Requested: requested, Issued: parsed.IssuedTokenType}
 	}
 	var expiresIn time.Duration
@@ -444,15 +442,48 @@ func parseExchangeResponse(body []byte, requested string) (string, time.Duration
 }
 
 // issuedTokenTypeMatches reports whether the IdP's issued_token_type satisfies
-// the requested type. Exact matches pass; a jwt-typed token also satisfies an
-// access-token request, since JWT-formatted access tokens are routinely
-// labelled that way. Anything else (id_token, refresh_token, SAML) is rejected
-// so it is never forwarded upstream as a Bearer access token.
-func issuedTokenTypeMatches(requested, issued string) bool {
+// the requested type. Exact matches pass. A jwt-typed token satisfies an
+// access-token request only if the token itself is an access token (see
+// isJWTAccessToken): JWT access tokens are routinely labelled jwt, but so is an
+// ID token in JWT form. Anything else (id_token, refresh_token, SAML) is
+// rejected so it is never forwarded upstream as a Bearer access token.
+func issuedTokenTypeMatches(requested, issued, token string) bool {
 	if issued == requested {
 		return true
 	}
-	return requested == oas.OAuth2TokenTypeAccessToken && issued == oas.OAuth2TokenTypeJWT
+	return requested == oas.OAuth2TokenTypeAccessToken && issued == oas.OAuth2TokenTypeJWT && isJWTAccessToken(token)
+}
+
+// jwtAccessTokenTypes are the RFC 9068 header typ values of a JWT access token.
+var jwtAccessTokenTypes = []string{"at+jwt", "application/at+jwt"}
+
+// idTokenOnlyClaims are OpenID Connect claims that appear in ID tokens and not
+// in access tokens.
+var idTokenOnlyClaims = []string{"nonce", "at_hash", "c_hash"}
+
+// isJWTAccessToken reports whether a token the IdP labelled jwt can be used as
+// a Bearer access token. An RFC 9068 access token (header typ at+jwt) passes; a
+// value that is not a JWT, or that carries ID-token markers (nonce, at_hash,
+// c_hash, or a typ claim of "ID"), does not. The signature is not checked: this
+// decides what kind of token it is, and the upstream still verifies it.
+func isJWTAccessToken(token string) bool {
+	parsed, _, err := jwt.NewParser(jwt.WithoutClaimsValidation()).ParseUnverified(token, jwt.MapClaims{})
+	if err != nil {
+		return false
+	}
+	if typ, _ := parsed.Header["typ"].(string); slices.ContainsFunc(jwtAccessTokenTypes, func(t string) bool { return strings.EqualFold(typ, t) }) {
+		return true
+	}
+	claims, ok := parsed.Claims.(jwt.MapClaims)
+	if !ok {
+		return false
+	}
+	for _, c := range idTokenOnlyClaims {
+		if _, present := claims[c]; present {
+			return false
+		}
+	}
+	return !strings.EqualFold(oauth2common.StringClaim(claims, "typ"), "ID")
 }
 
 // writeJSONError writes a JSON error response with the given status and Bearer challenge.
