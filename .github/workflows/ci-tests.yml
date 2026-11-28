@@ -171,6 +171,9 @@ jobs:
         if: runner.debug == '1'
         run: TYK_LOGLEVEL=debug go test -p 1 -parallel 1 -race -v ./dlpython ./coprocess/...
 
+      - name: Run remote config tests (remoteconfig build tag)
+        run: task test:remoteconfig
+
       - name: Run Gateway Tests
         id: ci-tests
         run: |

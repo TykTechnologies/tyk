@@ -80,6 +80,16 @@ tasks:
     cmds:
       - go build {{.buildArgs}} -o ./test/goplugins/goplugins.so -buildmode=plugin ./test/goplugins
 
+  # remoteconfig - the test-only /tyk/remote_config endpoint is compiled in
+  # only with the remoteconfig build tag, so its tests run in a separate pass.
+  # Needs Redis (task services:up).
+  remoteconfig:
+    dir: '{{.dir}}'
+    desc: "Run the remote config endpoint tests (remoteconfig build tag)"
+    cmds:
+      - go test -race -count=1 -timeout 15m -tags "{{.tags}} remoteconfig" ./internal/remoteconfig/
+      - go test -race -count=1 -timeout 15m -tags "{{.tags}} remoteconfig" -run 'TestRemoteConfig' ./gateway/
+
   report:
     dir: '{{.dir}}'
     desc: "Run gotestsum on test run output"
