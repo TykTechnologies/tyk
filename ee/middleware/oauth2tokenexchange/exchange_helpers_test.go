@@ -63,58 +63,46 @@ func TestParseExchangeResponse(t *testing.T) {
 	t.Run("issued_token_type", func(t *testing.T) {
 		accessType, jwtType := oas.OAuth2TokenTypeAccessToken, oas.OAuth2TokenTypeJWT
 		idType := "urn:ietf:params:oauth:token-type:id_token"
-		body := func(token, issued string) []byte {
-			return []byte(`{"access_token":"` + token + `","issued_token_type":"` + issued + `"}`)
+		body := func(issued, tokenType string) []byte {
+			resp := map[string]string{"access_token": "abc"}
+			if issued != "" {
+				resp["issued_token_type"] = issued
+			}
+			if tokenType != "" {
+				resp["token_type"] = tokenType
+			}
+			b, _ := json.Marshal(resp)
+			return b
 		}
 		cases := []struct {
-			name, requested, issued, token string
-			wantErr                        bool
+			name, requested, issued, tokenType string
+			wantErr                            bool
 		}{
-			{"access_token accepted", accessType, accessType, "opaque", false},
-			{"jwt accepted: RFC 9068 access token", accessType, jwtType, testJWT(t, "at+jwt", jwt.MapClaims{"sub": "alice", "nonce": "n"}), false},
-			{"jwt accepted: plain JWT access token", accessType, jwtType, testJWT(t, "JWT", jwt.MapClaims{"sub": "alice", "scope": "read"}), false},
-			{"jwt accepted: Keycloak-style access token", accessType, jwtType, testJWT(t, "JWT", jwt.MapClaims{"sub": "alice", "typ": "Bearer"}), false},
-			{"jwt rejected: ID token (nonce)", accessType, jwtType, testJWT(t, "JWT", jwt.MapClaims{"sub": "alice", "nonce": "n"}), true},
-			{"jwt rejected: ID token (at_hash)", accessType, jwtType, testJWT(t, "JWT", jwt.MapClaims{"sub": "alice", "at_hash": "h"}), true},
-			{"jwt rejected: ID token (typ claim ID)", accessType, jwtType, testJWT(t, "JWT", jwt.MapClaims{"sub": "alice", "typ": "ID"}), true},
-			{"jwt rejected: not a JWT", accessType, jwtType, "opaque", true},
-			{"id_token rejected", accessType, idType, "opaque", true},
-			{"not checked when nothing was requested (jwt-bearer)", "", idType, "opaque", false},
+			{"access_token accepted", accessType, accessType, "Bearer", false},
+			{"absent issued_token_type accepted", accessType, "", "Bearer", false},
+			{"jwt rejected", accessType, jwtType, "Bearer", true},
+			{"id_token rejected", accessType, idType, "Bearer", true},
+			{"token_type N_A rejected", accessType, accessType, "N_A", true},
+			{"token_type N_A rejected when issued_token_type is absent", accessType, "", "n_a", true},
+			{"not checked when nothing was requested (jwt-bearer)", "", idType, "N_A", false},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				tok, _, err := parseExchangeResponse(body(tc.token, tc.issued), tc.requested)
+				tok, _, err := parseExchangeResponse(body(tc.issued, tc.tokenType), tc.requested)
 				if tc.wantErr {
-					require.Error(t, err)
-					assert.Contains(t, err.Error(), "does not match requested_token_type")
-					// Typed, so the outcome and the log line can name both types.
+					// Typed, so the outcome and the log line can name the types.
 					var tt *oauth2common.UnexpectedTokenTypeError
 					require.ErrorAs(t, err, &tt)
 					assert.Equal(t, tc.requested, tt.Requested)
 					assert.Equal(t, tc.issued, tt.Issued)
+					assert.Equal(t, tc.tokenType, tt.TokenType)
 					return
 				}
 				require.NoError(t, err)
-				assert.Equal(t, tc.token, tok)
+				assert.Equal(t, "abc", tok)
 			})
 		}
-
-		t.Run("absent issued_token_type is tolerated", func(t *testing.T) {
-			tok, _, err := parseExchangeResponse([]byte(`{"access_token":"abc"}`), accessType)
-			require.NoError(t, err)
-			assert.Equal(t, "abc", tok)
-		})
 	})
-}
-
-// testJWT returns a signed JWT with the given header typ and claims.
-func testJWT(t *testing.T, typ string, claims jwt.MapClaims) string {
-	t.Helper()
-	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tok.Header["typ"] = typ
-	s, err := tok.SignedString([]byte("test-key"))
-	require.NoError(t, err)
-	return s
 }
 
 func TestBuildExchangeForm(t *testing.T) {
@@ -373,24 +361,26 @@ func TestExchangeWouldFire_ProviderDefault(t *testing.T) {
 
 // TestExchangeAtIdP_RequestedTokenType drives the full call against a fake IdP:
 // the token-exchange grant always sends requested_token_type=access_token and
-// checks the response's issued_token_type; jwt-bearer sends neither.
+// forwards only an access token (or an unlabelled one); jwt-bearer sends no
+// requested_token_type and is not checked.
 func TestExchangeAtIdP_RequestedTokenType(t *testing.T) {
 	target := &oauth2common.Target{Audience: "https://upstream", Scopes: []string{"read"}}
 	idType := "urn:ietf:params:oauth:token-type:id_token"
-	accessJWT := testJWT(t, "at+jwt", jwt.MapClaims{"sub": "alice"})
-	idJWT := testJWT(t, "JWT", jwt.MapClaims{"sub": "alice", "nonce": "n"})
 
 	// fakeIdP records the requested_token_type it receives and answers with the
-	// given token and issued_token_type ("" omits it).
-	fakeIdP := func(t *testing.T, token, issued string, gotRequested *string, sawField *bool) *httptest.Server {
+	// given issued_token_type and token_type ("" omits them).
+	fakeIdP := func(t *testing.T, issued, tokenType string, gotRequested *string, sawField *bool) *httptest.Server {
 		t.Helper()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = r.ParseForm()
 			*gotRequested = r.PostForm.Get(oas.OAuth2FormRequestedTokenType)
 			_, *sawField = r.PostForm[oas.OAuth2FormRequestedTokenType]
-			resp := map[string]interface{}{"access_token": token, "expires_in": 60}
+			resp := map[string]interface{}{"access_token": "exchanged", "expires_in": 60}
 			if issued != "" {
 				resp["issued_token_type"] = issued
+			}
+			if tokenType != "" {
+				resp["token_type"] = tokenType
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(resp)
@@ -405,21 +395,21 @@ func TestExchangeAtIdP_RequestedTokenType(t *testing.T) {
 		}
 	}
 	cases := []struct {
-		name, grant, token, issued string
-		wantField, wantErr         bool
+		name, grant, issued, tokenType string
+		wantField, wantErr             bool
 	}{
-		{"access_token sent and accepted", "", "exchanged", oas.OAuth2TokenTypeAccessToken, true, false},
-		{"missing issued_token_type tolerated", "", "exchanged", "", true, false},
-		{"jwt access token accepted", "", accessJWT, oas.OAuth2TokenTypeJWT, true, false},
-		{"jwt ID token rejected", "", idJWT, oas.OAuth2TokenTypeJWT, true, true},
-		{"id_token rejected", "", "exchanged", idType, true, true},
-		{"jwt-bearer sends no field and skips the check", oas.OAuth2ProviderGrantJWTBearer, "exchanged", idType, false, false},
+		{"access_token sent and accepted", "", oas.OAuth2TokenTypeAccessToken, "Bearer", true, false},
+		{"missing issued_token_type accepted", "", "", "Bearer", true, false},
+		{"jwt rejected", "", oas.OAuth2TokenTypeJWT, "Bearer", true, true},
+		{"id_token rejected", "", idType, "Bearer", true, true},
+		{"token_type N_A rejected", "", oas.OAuth2TokenTypeAccessToken, "N_A", true, true},
+		{"jwt-bearer sends no field and skips the check", oas.OAuth2ProviderGrantJWTBearer, idType, "N_A", false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotRequested string
 			var sawField bool
-			idp := fakeIdP(t, tc.token, tc.issued, &gotRequested, &sawField)
+			idp := fakeIdP(t, tc.issued, tc.tokenType, &gotRequested, &sawField)
 
 			tok, _, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), provider(idp.URL, tc.grant), "inbound", target)
 
@@ -428,13 +418,12 @@ func TestExchangeAtIdP_RequestedTokenType(t *testing.T) {
 				assert.Equal(t, oas.OAuth2TokenTypeAccessToken, gotRequested)
 			}
 			if tc.wantErr {
-				require.Error(t, err)
 				var tt *oauth2common.UnexpectedTokenTypeError
 				require.ErrorAs(t, err, &tt)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.token, tok)
+			assert.Equal(t, "exchanged", tok)
 		})
 	}
 }
