@@ -381,3 +381,125 @@ func TestOASAllowList_URLVersioningKeepsVersionSegment(t *testing.T) {
 		})
 	}
 }
+
+func versionedOASAPIs(baseListenPath string, strip bool, versioning apidef.VersionDefinition, ops oas.Operations, paths map[string]*openapi3.PathItem) (base, child *APISpec) {
+	child = buildOASAPIWithPaths(baseListenPath+"-v2/", strip, ops, paths)
+	child.APIID = "versioned-child"
+	child.Internal = true
+
+	base = buildOASAPIWithPaths(baseListenPath+"/", strip, ops, paths)
+	base.APIID = "versioned-base"
+	versioning.Enabled = true
+	versioning.Name = "v1"
+	versioning.Default = apidef.Self
+	versioning.Versions = map[string]string{"v2": child.APIID}
+	base.VersionDefinition = versioning
+
+	return base, child
+}
+
+func usersOperation() (oas.Operations, map[string]*openapi3.PathItem) {
+	return oas.Operations{"usersget": {Allow: &oas.Allowance{Enabled: true}}},
+		map[string]*openapi3.PathItem{"/users": {Get: &openapi3.Operation{OperationID: "usersget", Responses: oasResponse200()}}}
+}
+
+func TestOASAllowList_ChildVersionBehindUnstrippedBase(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	ops, paths := usersOperation()
+	ts.Gw.LoadAPI(versionedOASAPIs("/repro", false, apidef.VersionDefinition{
+		Location: apidef.HeaderLocation,
+		Key:      "x-api-version",
+	}, ops, paths))
+
+	v1 := map[string]string{"x-api-version": "v1"}
+	v2 := map[string]string{"x-api-version": "v2"}
+	_, _ = ts.Run(t, []test.TestCase{
+		{Path: "/repro/users", Headers: v1, Code: http.StatusOK, BodyMatch: `"Url":"/repro/users"`},
+		{Path: "/repro/users", Headers: v2, Code: http.StatusOK, BodyMatch: `"Url":"/repro/users"`},
+		{Path: "/repro/other", Headers: v2, Code: http.StatusForbidden},
+	}...)
+}
+
+func TestOASAllowList_StrippedVersionDoesNotDropAnotherSegment(t *testing.T) {
+	ops, paths := usersOperation()
+
+	t.Run("url", func(t *testing.T) {
+		ts := StartTest(nil)
+		defer ts.Close()
+
+		ts.Gw.LoadAPI(versionedOASAPIs("/repro", true, apidef.VersionDefinition{
+			Location:            apidef.URLLocation,
+			Key:                 "x-api-version",
+			StripVersioningData: true,
+		}, ops, paths))
+
+		_, _ = ts.Run(t, []test.TestCase{
+			{Path: "/repro/v1/users", Code: http.StatusOK, BodyMatch: `"Url":"/users"`},
+			{Path: "/repro/v1/admin/users", Code: http.StatusForbidden},
+			{Path: "/repro/v1/v2/users", Code: http.StatusForbidden},
+			{Path: "/repro/v2/users", Code: http.StatusOK, BodyMatch: `"Url":"/users"`},
+			{Path: "/repro/v2/admin/users", Code: http.StatusForbidden},
+		}...)
+	})
+
+	t.Run("header", func(t *testing.T) {
+		ts := StartTest(nil)
+		defer ts.Close()
+
+		ts.Gw.LoadAPI(versionedOASAPIs("/repro", true, apidef.VersionDefinition{
+			Location:            apidef.HeaderLocation,
+			Key:                 "x-api-version",
+			StripVersioningData: true,
+		}, ops, paths))
+
+		v1 := map[string]string{"x-api-version": "v1"}
+		_, _ = ts.Run(t, []test.TestCase{
+			{Path: "/repro/users", Headers: v1, Code: http.StatusOK, BodyMatch: `"Url":"/users"`},
+			{Path: "/repro/admin/users", Headers: v1, Code: http.StatusForbidden},
+		}...)
+	})
+
+	t.Run("url-param", func(t *testing.T) {
+		ts := StartTest(nil)
+		defer ts.Close()
+
+		ts.Gw.LoadAPI(versionedOASAPIs("/repro", true, apidef.VersionDefinition{
+			Location:            apidef.URLParamLocation,
+			Key:                 "v",
+			StripVersioningData: true,
+		}, ops, paths))
+
+		_, _ = ts.Run(t, []test.TestCase{
+			{Path: "/repro/users?v=v1", Code: http.StatusOK, BodyMatch: `"Url":"/users"`},
+			{Path: "/repro/admin/users?v=v1", Code: http.StatusForbidden},
+		}...)
+	})
+
+	t.Run("ignoreAuthentication", func(t *testing.T) {
+		ts := StartTest(nil)
+		defer ts.Close()
+
+		public := oas.Operations{"publicget": {IgnoreAuthentication: &oas.Allowance{Enabled: true}}}
+		publicPaths := map[string]*openapi3.PathItem{
+			"/public": {Get: &openapi3.Operation{OperationID: "publicget", Responses: oasResponse200()}},
+		}
+		base, child := versionedOASAPIs("/repro", true, apidef.VersionDefinition{
+			Location:            apidef.URLLocation,
+			Key:                 "x-api-version",
+			StripVersioningData: true,
+		}, public, publicPaths)
+		for _, spec := range []*APISpec{base, child} {
+			spec.UseKeylessAccess = false
+			spec.UseStandardAuth = true
+			spec.AuthConfigs = map[string]apidef.AuthConfig{apidef.AuthTokenType: {AuthHeaderName: "Authorization"}}
+		}
+		ts.Gw.LoadAPI(base, child)
+
+		_, _ = ts.Run(t, []test.TestCase{
+			{Path: "/repro/v1/public", Code: http.StatusOK, BodyMatch: `"Url":"/public"`},
+			{Path: "/repro/v1/admin/public", Code: http.StatusUnauthorized},
+		}...)
+	})
+}

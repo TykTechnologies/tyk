@@ -86,6 +86,9 @@ const (
 	// URLVersionSegment holds the URL version segment left in the request path
 	// because versioning data is not stripped.
 	URLVersionSegment
+	// BaseListenPath holds the listen path of a versioned base API that does
+	// not strip it, for the child version the request is routed to.
+	BaseListenPath
 )
 
 func ctxSetSession(r *http.Request, s *user.SessionState, scheduleUpdate bool, hashKey bool) {

@@ -565,8 +565,10 @@ func (a *APISpec) oasOperationMatches(r *http.Request, spec *URLSpec) bool {
 		return true
 	}
 
-	clean := a.StripListenPath(oasMatchPath(r.URL))
-	for _, candidate := range []string{a.StripVersionPath(clean), a.stripURLVersionSegment(r, clean), clean} {
+	// Versioning has already removed a stripped version from the path, so
+	// StripVersionPath, which drops any first segment, is not applied here.
+	clean := a.stripBaseListenPath(r, a.StripListenPath(oasMatchPath(r.URL)))
+	for _, candidate := range []string{a.stripURLVersionSegment(r, clean), clean} {
 		params, ok := spec.oasExact.matches(candidate)
 		if !ok {
 			continue
@@ -581,6 +583,21 @@ func (a *APISpec) oasOperationMatches(r *http.Request, spec *URLSpec) bool {
 	}
 
 	return false
+}
+
+// stripBaseListenPath makes the path of a child version relative to the
+// listen path of a base API that kept it in the path.
+func (a *APISpec) stripBaseListenPath(r *http.Request, path string) string {
+	if a.VersionDefinition.BaseID == "" {
+		return path
+	}
+
+	listenPath := ctxGetBaseListenPath(r)
+	if listenPath == "" {
+		return path
+	}
+
+	return httputil.StripListenPath(listenPath, path)
 }
 
 // stripURLVersionSegment removes the URL version segment that versioning left
