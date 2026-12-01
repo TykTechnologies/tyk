@@ -83,6 +83,9 @@ const (
 	// in the JWT middleware. The value (a *gateway.Binding) is type-asserted on
 	// the gateway side; only the key lives here to avoid an import cycle.
 	MatchedIdPBinding
+	// URLVersionSegment holds the URL version segment left in the request path
+	// because versioning data is not stripped.
+	URLVersionSegment
 )
 
 func ctxSetSession(r *http.Request, s *user.SessionState, scheduleUpdate bool, hashKey bool) {

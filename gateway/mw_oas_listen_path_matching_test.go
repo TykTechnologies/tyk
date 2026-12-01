@@ -339,3 +339,45 @@ func TestClassicAllowList_ListenPathInEndpointPathUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestOASAllowList_URLVersioningKeepsVersionSegment(t *testing.T) {
+	for _, strip := range []bool{false, true} {
+		t.Run("stripVersioningData="+jsonMarshalString(strip), func(t *testing.T) {
+			ts := StartTest(nil)
+			defer ts.Close()
+
+			allowUsers := oas.Operations{"usersget": {Allow: &oas.Allowance{Enabled: true}}}
+			users := map[string]*openapi3.PathItem{"/users": {Get: &openapi3.Operation{OperationID: "usersget", Responses: oasResponse200()}}}
+
+			child := buildOASAPIWithPaths("/repro-v2/", true, allowUsers, users)
+			child.APIID = "url-versioning-child"
+			child.Internal = true
+			child.VersionDefinition.BaseID = "url-versioning-base"
+
+			base := buildOASAPIWithPaths("/repro/", true, allowUsers, users)
+			base.APIID = "url-versioning-base"
+			base.VersionDefinition = apidef.VersionDefinition{
+				Enabled:             true,
+				Name:                "v1",
+				Default:             apidef.Self,
+				Location:            apidef.URLLocation,
+				Key:                 "x-api-version",
+				StripVersioningData: strip,
+				Versions:            map[string]string{"v2": child.APIID},
+			}
+
+			ts.Gw.LoadAPI(base, child)
+
+			v1, v2 := `"Url":"/v1/users"`, `"Url":"/v2/users"`
+			if strip {
+				v1, v2 = `"Url":"/users"`, `"Url":"/users"`
+			}
+
+			_, _ = ts.Run(t, []test.TestCase{
+				{Path: "/repro/v1/users", Code: http.StatusOK, BodyMatch: v1},
+				{Path: "/repro/v2/users", Code: http.StatusOK, BodyMatch: v2},
+				{Path: "/repro/v1/other", Code: http.StatusForbidden},
+			}...)
+		})
+	}
+}

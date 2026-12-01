@@ -566,7 +566,7 @@ func (a *APISpec) oasOperationMatches(r *http.Request, spec *URLSpec) bool {
 	}
 
 	clean := a.StripListenPath(oasMatchPath(r.URL))
-	for _, candidate := range []string{a.StripVersionPath(clean), clean} {
+	for _, candidate := range []string{a.StripVersionPath(clean), a.stripURLVersionSegment(r, clean), clean} {
 		params, ok := spec.oasExact.matches(candidate)
 		if !ok {
 			continue
@@ -581,6 +581,26 @@ func (a *APISpec) oasOperationMatches(r *http.Request, spec *URLSpec) bool {
 	}
 
 	return false
+}
+
+// stripURLVersionSegment removes the URL version segment that versioning left
+// in the path, on the base API and on its child versions. OAS paths never
+// contain it, whether or not the upstream receives it.
+func (a *APISpec) stripURLVersionSegment(r *http.Request, path string) string {
+	if a.VersionDefinition.Location != apidef.URLLocation && a.VersionDefinition.BaseID == "" {
+		return path
+	}
+
+	segment := ctxGetURLVersionSegment(r)
+	if segment == "" {
+		return path
+	}
+
+	if rest, ok := strings.CutPrefix(path, "/"+segment+"/"); ok {
+		return "/" + rest
+	}
+
+	return path
 }
 
 // pathParameters returns the operation parameters plus the path item

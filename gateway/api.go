@@ -3503,6 +3503,18 @@ func ctxSetVersionName(r *http.Request, vName *string) {
 	setCtxValue(r, ctx.VersionName, vName)
 }
 
+func ctxGetURLVersionSegment(r *http.Request) string {
+	if v, ok := r.Context().Value(ctx.URLVersionSegment).(string); ok {
+		return v
+	}
+
+	return ""
+}
+
+func ctxSetURLVersionSegment(r *http.Request, segment string) {
+	setCtxValue(r, ctx.URLVersionSegment, segment)
+}
+
 func ctxSetOrigRequestURL(r *http.Request, url *url.URL) {
 	setCtxValue(r, ctx.OrigRequestURL, url)
 }
