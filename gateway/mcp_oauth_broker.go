@@ -779,14 +779,21 @@ func (b *mcpOAuthBroker) validPublicRequest(r *http.Request) bool {
 	if ok && terminated == b.config.PublicOrigin {
 		return true
 	}
-	fields := logrus.Fields{"api_id": b.spec.APIID, "request_origin": origin, "public_origin": b.config.PublicOrigin}
-	if ok {
-		fields["tls_terminated_origin"] = terminated
-	}
-	if err != nil {
-		fields["error"] = err.Error()
-	}
+	// Any client can reach these endpoints, so the Warn line carries only
+	// configuration. The origins derived from the request's Host are logged at
+	// Debug level.
+	fields := logrus.Fields{"api_id": b.spec.APIID, "public_origin": b.config.PublicOrigin}
 	log.WithFields(fields).Warn("MCP OAuth broker rejected a request whose origin does not match publicOrigin")
+	if log.IsLevelEnabled(logrus.DebugLevel) {
+		fields["request_origin"] = origin
+		if ok {
+			fields["tls_terminated_origin"] = terminated
+		}
+		if err != nil {
+			fields["error"] = err.Error()
+		}
+		log.WithFields(fields).Debug("MCP OAuth broker origin details")
+	}
 	return false
 }
 

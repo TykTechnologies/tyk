@@ -42,6 +42,11 @@ func TestForwardedScheme(t *testing.T) {
 		{name: "unknown value falls back to plain", forwarded: []string{"javascript"}, want: "http"},
 		{name: "unknown value falls back to TLS", forwarded: []string{"ftp"}, tls: true, want: "https"},
 		{name: "empty value falls back", forwarded: []string{""}, want: "http"},
+		{name: "TLS cannot be downgraded", forwarded: []string{"http"}, tls: true, want: "https"},
+		{name: "trailing empty hop is ignored", forwarded: []string{"https,"}, want: "http"},
+		{name: "trailing empty header is ignored", forwarded: []string{"https", ""}, want: "http"},
+		{name: "valid header then invalid last header is ignored", forwarded: []string{"https", "bogus"}, want: "http"},
+		{name: "invalid earlier hop is ignored", forwarded: []string{"bogus, https"}, want: "http"},
 	}
 
 	for _, test := range tests {

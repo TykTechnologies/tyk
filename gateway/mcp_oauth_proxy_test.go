@@ -17,6 +17,7 @@ import (
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/test"
 )
 
@@ -24,14 +25,19 @@ import (
 // authorize/token endpoints, plus the Tyk MCP API in mirror mode. Returns
 // the test harness and the upstream URL so tests can drive requests
 // against gateway routes that proxy to the fake upstream.
-func newMCPMirrorTest(t *testing.T, behavior func(w http.ResponseWriter, r *http.Request, upstream *httptest.Server)) (*Test, string) {
+func newMCPMirrorTest(t *testing.T, behavior func(w http.ResponseWriter, r *http.Request, upstream *httptest.Server), genConf ...func(*config.Config)) (*Test, string) {
+	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(upstream.Close)
 	upstream.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		behavior(w, r, upstream)
 	})
 
-	ts := StartTest(nil)
+	var conf func(*config.Config)
+	if len(genConf) > 0 {
+		conf = genConf[0]
+	}
+	ts := StartTest(conf)
 	t.Cleanup(ts.Close)
 
 	const listenPath = "/mcp-test/"
@@ -531,6 +537,60 @@ func TestMCPMirror_AdvertisesForwardedScheme(t *testing.T) {
 			require.NoError(t, json.NewDecoder(resp.Body).Decode(&meta))
 			assert.Equal(t, base+"/__tyk-as/test/authorize", meta["authorization_endpoint"])
 			assert.Equal(t, base+"/__tyk-as/test/token", meta["token_endpoint"])
+		})
+	}
+}
+
+// TestMCPMirror_AdvertisesTheValidatedOrigin: every URL the mirror advertises
+// uses the origin the Origin middleware and the broker validate, including
+// the host a trusted proxy forwards, and configured trusted_proxy_cidrs decide
+// who may set the scheme.
+func TestMCPMirror_AdvertisesTheValidatedOrigin(t *testing.T) {
+	var authorizeHits, tokenHits int
+	var lastResource string
+	ts, _ := newMCPMirrorTest(t, stockUpstreamHandler(&authorizeHits, &tokenHits, &lastResource),
+		func(c *config.Config) { c.HttpServerOptions.TrustedProxyCIDRs = []string{"10.0.0.0/8"} })
+
+	for _, tc := range []struct {
+		name, target, remoteAddr string
+		plainHTTP                bool
+		headers                  map[string]string
+		want                     string
+	}{
+		{name: "direct TLS, client sends X-Forwarded-Proto http", target: "https://gw.example", remoteAddr: "192.0.2.5:1234",
+			headers: map[string]string{"X-Forwarded-Proto": "http"}, want: "https://gw.example"},
+		{name: "trusted proxy sends only Forwarded", target: "http://10.0.0.9:8080", remoteAddr: "10.1.2.3:1234",
+			headers: map[string]string{"Forwarded": "proto=https;host=public.example"}, want: "https://public.example"},
+		{name: "trusted proxy sends X-Forwarded-Host", target: "http://10.0.0.9:8080", remoteAddr: "10.1.2.3:1234",
+			headers: map[string]string{"X-Forwarded-Proto": "https", "X-Forwarded-Host": "public.example"}, want: "https://public.example"},
+		{name: "peer outside configured CIDRs cannot set the scheme", target: "http://gw.example", remoteAddr: "192.0.2.5:1234",
+			headers: map[string]string{"X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example"}, want: "http://gw.example"},
+		// An absolute-form request target is not evidence of TLS: the Origin
+		// check ignores it, so the advertised URLs do too.
+		{name: "absolute-form https target over plain HTTP", target: "https://gw.example", remoteAddr: "192.0.2.5:1234",
+			plainHTTP: true, want: "http://gw.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for path, field := range map[string]string{
+				"/mcp-test/.well-known/oauth-protected-resource":        "resource",
+				"/.well-known/oauth-authorization-server/__tyk-as/test": "token_endpoint",
+			} {
+				req := httptest.NewRequest(http.MethodGet, tc.target+path, nil)
+				req.RemoteAddr = tc.remoteAddr
+				if tc.plainHTTP {
+					req.TLS = nil
+				}
+				for name, value := range tc.headers {
+					req.Header.Set(name, value)
+				}
+				rec := httptest.NewRecorder()
+				ts.mainRouter().ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var doc map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &doc))
+				got, _ := doc[field].(string)
+				assert.True(t, strings.HasPrefix(got, tc.want+"/"), "%s %s = %q, want %s/...", path, field, got, tc.want)
+			}
 		})
 	}
 }

@@ -79,8 +79,8 @@ func (m *MCPOriginValidationMiddleware) ProcessRequest(w http.ResponseWriter, r 
 }
 
 // tlsTerminatedOriginForSpec returns the HTTPS origin a client saw when TLS
-// ended at a proxy outside trusted_proxy_cidrs, or "" when that does not
-// apply. Its configuration was already prepared by externalOriginForSpec.
+// ended at a proxy and trusted_proxy_cidrs is not set, or "" when that does
+// not apply. Its configuration was already prepared by externalOriginForSpec.
 func tlsTerminatedOriginForSpec(r *http.Request, spec *APISpec) string {
 	var prefixes []netip.Prefix
 	if spec != nil {
@@ -89,6 +89,23 @@ func tlsTerminatedOriginForSpec(r *http.Request, spec *APISpec) string {
 	origin, ok := internalhttputil.TLSTerminatedOrigin(r, prefixes)
 	if !ok {
 		return ""
+	}
+	return origin
+}
+
+// advertisedOriginForSpec is the origin used in URLs the Gateway advertises:
+// the PRM resource and authorization_servers, the mirrored AS endpoints and
+// the resource_metadata in WWW-Authenticate challenges. It is the origin the
+// Origin middleware and the broker validate, so what is advertised and what
+// is accepted cannot drift apart. If the API's origin configuration cannot be
+// loaded, it falls back to the request's Host and ForwardedScheme.
+func advertisedOriginForSpec(r *http.Request, spec *APISpec) string {
+	origin, err := externalOriginForSpec(r, spec)
+	if err != nil {
+		return internalhttputil.ForwardedScheme(r) + "://" + r.Host
+	}
+	if terminated := tlsTerminatedOriginForSpec(r, spec); terminated != "" {
+		return terminated
 	}
 	return origin
 }

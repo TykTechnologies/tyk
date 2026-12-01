@@ -170,6 +170,7 @@ func validatedProxyHeader(values []string, protocol bool) (string, error) {
 	for _, value := range strings.Split(strings.Join(values, ","), ",") {
 		value = strings.TrimSpace(value)
 		if protocol {
+			value = strings.ToLower(value)
 			if value != "http" && value != "https" {
 				return "", fmt.Errorf("invalid forwarded protocol")
 			}
@@ -242,15 +243,17 @@ func splitHeaderList(value string, separator byte) []string {
 	return parts
 }
 
-// TLSTerminatedOrigin returns "https://<Host>" for a plain-HTTP request from a
-// peer outside trustedProxyPrefixes that reports X-Forwarded-Proto: https.
-// That is the origin the client saw when TLS ended at a proxy the Gateway is
-// not configured to trust, such as a cloud load balancer. Only the scheme is
+// TLSTerminatedOrigin returns "https://<Host>" for a plain-HTTP request that
+// reports X-Forwarded-Proto: https when no trusted proxies are configured.
+// That is the origin the client saw when TLS ended at a proxy the Gateway
+// knows nothing about, such as the Tyk Cloud load balancer. Only the scheme is
 // taken from the proxy: the host always comes from the request's Host header,
-// and forwarded host headers are ignored. Requests over TLS or from trusted
-// peers are already handled by ExternalOriginWithTrustedProxies.
+// and forwarded host headers are ignored. Once trusted_proxy_cidrs is set it
+// is authoritative: only those peers may set the scheme, through
+// ExternalOriginWithTrustedProxies, and this function never applies. Requests
+// over TLS are also handled there.
 func TLSTerminatedOrigin(r *http.Request, trustedProxyPrefixes []netip.Prefix) (string, bool) {
-	if r.TLS != nil || peerIsTrusted(r.RemoteAddr, trustedProxyPrefixes) || ForwardedScheme(r) != "https" {
+	if r.TLS != nil || len(trustedProxyPrefixes) > 0 || ForwardedScheme(r) != "https" {
 		return "", false
 	}
 	origin, err := CanonicalOrigin("https://" + strings.TrimSpace(r.Host))

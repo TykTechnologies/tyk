@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -89,16 +90,18 @@ func TestTLSTerminatedOrigin(t *testing.T) {
 		remoteAddr string
 		proto      string
 		tls        bool
+		trusted    []netip.Prefix
 		want       string
 	}{
-		{name: "untrusted peer reports https", host: "gw.example", remoteAddr: "192.0.2.5:1234", proto: "https", want: "https://gw.example"},
+		{name: "terminator reports https", host: "gw.example", remoteAddr: "192.0.2.5:1234", proto: "https", want: "https://gw.example"},
 		{name: "explicit default port is dropped", host: "gw.example:443", remoteAddr: "192.0.2.5:1234", proto: "https", want: "https://gw.example"},
 		{name: "non-default port is kept", host: "gw.example:8443", remoteAddr: "192.0.2.5:1234", proto: "https", want: "https://gw.example:8443"},
 		{name: "no forwarded proto", host: "gw.example", remoteAddr: "192.0.2.5:1234"},
 		{name: "forwarded http", host: "gw.example", remoteAddr: "192.0.2.5:1234", proto: "http"},
 		{name: "direct TLS is already handled", host: "gw.example", remoteAddr: "192.0.2.5:1234", proto: "https", tls: true},
-		{name: "trusted peer is handled by ExternalOrigin", host: "gw.example", remoteAddr: "10.1.2.3:1234", proto: "https"},
 		{name: "invalid host", host: "gw.example:0", remoteAddr: "192.0.2.5:1234", proto: "https"},
+		{name: "configured CIDRs: untrusted peer cannot set the scheme", host: "gw.example", remoteAddr: "192.0.2.5:1234", proto: "https", trusted: trusted},
+		{name: "configured CIDRs: trusted peer is handled by ExternalOrigin", host: "gw.example", remoteAddr: "10.1.2.3:1234", proto: "https", trusted: trusted},
 	}
 
 	for _, test := range tests {
@@ -113,11 +116,27 @@ func TestTLSTerminatedOrigin(t *testing.T) {
 			if test.tls {
 				req.TLS = &tls.ConnectionState{}
 			}
-			got, ok := TLSTerminatedOrigin(req, trusted)
+			got, ok := TLSTerminatedOrigin(req, test.trusted)
 			assert.Equal(t, test.want != "", ok)
 			assert.Equal(t, test.want, got)
 		})
 	}
+}
+
+func TestExternalOrigin_TrustedProtoIsCaseInsensitive(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "http://internal:8080/mcp", nil)
+	req.RemoteAddr = "10.1.2.3:1234"
+	req.Header.Set("X-Forwarded-Proto", "HTTPS")
+	req.Header.Set("Forwarded", "proto=HTTPS;host=public.example")
+
+	origin, err := ExternalOrigin(req, []string{"10.0.0.0/8"})
+	require.NoError(t, err)
+	assert.Equal(t, "https://public.example", origin)
+
+	req.Header.Del("Forwarded")
+	origin, err = ExternalOrigin(req, []string{"10.0.0.0/8"})
+	require.NoError(t, err)
+	assert.Equal(t, "https://internal:8080", origin)
 }
 
 func TestTrustedProxyRejectsMalformedHeaders(t *testing.T) {

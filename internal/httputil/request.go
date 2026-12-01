@@ -2,7 +2,6 @@ package httputil
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/TykTechnologies/tyk/header"
 )
@@ -42,20 +41,17 @@ func IsCORSPreflightRequest(r *http.Request) bool {
 }
 
 // ForwardedScheme returns the scheme the client used to reach the Gateway.
-// Behind a TLS-terminating proxy the connection is plain HTTP, so the last
-// X-Forwarded-Proto hop is used when it is "http" or "https". Any other value
-// is ignored and the TLS state of the connection decides.
+// A TLS connection is always "https", whatever the headers say, so a client
+// cannot downgrade the URLs it is sent. Behind a TLS-terminating proxy the
+// connection is plain HTTP, so the last X-Forwarded-Proto hop is used. The
+// header is parsed like a trusted proxy's: values are case-insensitive, and
+// when any hop is not "http" or "https" the whole header is ignored.
 func ForwardedScheme(r *http.Request) string {
-	values := r.Header.Values(header.XForwardProto)
-	if len(values) > 0 {
-		hops := strings.Split(values[len(values)-1], ",")
-		switch scheme := strings.ToLower(strings.TrimSpace(hops[len(hops)-1])); scheme {
-		case "http", "https":
-			return scheme
-		}
-	}
 	if r.TLS != nil {
 		return "https"
+	}
+	if scheme, err := validatedProxyHeader(r.Header.Values(header.XForwardProto), true); err == nil && scheme != "" {
+		return scheme
 	}
 	return "http"
 }
