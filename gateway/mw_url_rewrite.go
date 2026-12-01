@@ -153,8 +153,8 @@ func keepSingleLeadingSlash(rewriteTo, rewritten string) string {
 // requestValueSetsHost reports whether values from the request changed the
 // scheme, user info, host or port of rewritten, the result of rewriteTo. Only
 // a host that the API manager wrote, literally or through a variable only they
-// set, may send the request to another server. Loop targets (tyk://) are left
-// to the looping rules.
+// set, may send the request to another server or, through tyk://, to another
+// API.
 //
 // It rebuilds the rewrite with every request value (numbered captures and
 // $tyk_context variables) left empty, and compares the two URLs. That second
@@ -166,7 +166,7 @@ func (gw *Gateway) requestValueSetsHost(r *http.Request, rewriteTo, rewritten st
 	}
 
 	got, err := url.Parse(rewritten)
-	if err != nil || got.Host == "" || strings.EqualFold(got.Scheme, LoopScheme) {
+	if err != nil || got.Host == "" {
 		return false
 	}
 

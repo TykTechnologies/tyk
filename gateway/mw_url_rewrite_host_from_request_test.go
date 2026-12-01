@@ -73,6 +73,21 @@ func TestURLRewrite_RequestValueCannotCompleteTheHost(t *testing.T) {
 		blocked(t, "/oasinfo/q?u=@"+rogueHostPort+"/secret")
 	})
 
+	t.Run("request value completes a loop target", func(t *testing.T) {
+		ts.Gw.BuildAndLoadAPI(
+			classicRewriteAPI("tykloop", "tyk://intern$1"),
+			func(spec *APISpec) {
+				spec.APIID = "internal-api"
+				spec.Name = "internal-api"
+				spec.Internal = true
+				spec.UseKeylessAccess = true
+				spec.Proxy.ListenPath = "/internal-api/"
+				spec.Proxy.TargetURL = rogue.URL
+			},
+		)
+		blocked(t, "/tykloop/q?u=al-api/secret")
+	})
+
 	t.Run("path after a literal host is still allowed", func(t *testing.T) {
 		ts.Gw.BuildAndLoadAPI(classicRewriteAPI("hostpath", upstream.URL+"$1"))
 		upstream.reset()
@@ -217,6 +232,29 @@ func TestURLRewriteMiddleware_RequestValueCannotSetHost(t *testing.T) {
 			assert.Equal(t, want.Host, target.Host)
 		})
 	}
+
+	for name, tc := range map[string]struct{ rewriteTo, target string }{
+		"request value completes a loop host":             {"tyk://intern$1", "/q?u=al-api/x"},
+		"request value completes an upper-case loop host": {"TYK://intern$1", "/q?u=al-api/x"},
+		"request value is the whole loop target":          {"$1", "/q?u=tyk://internal-api/x"},
+		"user info before a loop host":                    {"tyk://self$1", "/q?u=@internal-api/x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, r := process(t, tc.rewriteTo, tc.target)
+			assert.Equal(t, http.StatusBadRequest, code)
+			assert.Nil(t, ctxGetURLRewriteTarget(r))
+		})
+	}
+
+	t.Run("empty variable before a loop target from the request does not loop", func(t *testing.T) {
+		// The variable name runs on into the captured "tyk", so the rewrite
+		// result is not a URL and no loop target is set. This holds with or
+		// without the host check; it records why this form is not a bypass.
+		for _, rewriteTo := range []string{"$secret_conf.missing$1", "$tyk_meta.missing$1"} {
+			_, r := process(t, rewriteTo, "/q?u=tyk://internal-api/x")
+			assert.Nil(t, ctxGetURLRewriteTarget(r), rewriteTo)
+		}
+	})
 
 	t.Run("API manager wrote a tyk:// loop", func(t *testing.T) {
 		code, r := process(t, "tyk://self/x/$1", "/q?u=y")
