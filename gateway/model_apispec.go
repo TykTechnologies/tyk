@@ -572,8 +572,9 @@ func (a *APISpec) oasOperationMatches(r *http.Request, spec *URLSpec) bool {
 			continue
 		}
 		// validateRequest on the operation keeps answering invalid parameter
-		// values with its configured status code.
-		if a.validateRequestEnabled(operation.OperationID) {
+		// values with its configured status code. It runs after authentication,
+		// so an ignoreAuthentication entry still checks the parameters itself.
+		if spec.Status == WhiteList && a.validateRequestEnabled(operation.OperationID) {
 			return true
 		}
 		return pathParamsMatchParameters(params, pathParameters(pathItem, operation))

@@ -234,22 +234,44 @@ func TestOASAllowList_DeclaredOperationOnly(t *testing.T) {
 // TestOASIgnoreAuthentication_ListenPathPrefixOfEndpoints: the full URL
 // fallback also matched ignoreAuthentication, letting an unauthenticated
 // request reach an undeclared upstream path.
+func buildAuthTokenOASAPI(listenPath string, ops oas.Operations, paths map[string]*openapi3.PathItem) *APISpec {
+	spec := buildOASAPIWithPaths(listenPath, true, ops, paths)
+	spec.UseKeylessAccess = false
+	spec.UseStandardAuth = true
+	spec.AuthConfigs = map[string]apidef.AuthConfig{apidef.AuthTokenType: {AuthHeaderName: "Authorization"}}
+	return spec
+}
+
 func TestOASIgnoreAuthentication_ListenPathPrefixOfEndpoints(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()
 
-	spec := buildOASAPIWithPaths("/employees", true, oas.Operations{
+	ts.Gw.LoadAPI(buildAuthTokenOASAPI("/employees", oas.Operations{
 		"getStatic": {IgnoreAuthentication: &oas.Allowance{Enabled: true}},
-	}, employeesPaths())
-	spec.UseKeylessAccess = false
-	spec.UseStandardAuth = true
-	spec.AuthConfigs = map[string]apidef.AuthConfig{apidef.AuthTokenType: {AuthHeaderName: "Authorization"}}
-	ts.Gw.LoadAPI(spec)
+	}, employeesPaths()))
 
 	_, _ = ts.Run(t, []test.TestCase{
 		{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
 		{Path: "/employees/static", Code: http.StatusUnauthorized},
 		{Path: "/employees/employees/static/extra", Code: http.StatusUnauthorized},
+	}...)
+}
+
+func TestOASIgnoreAuthentication_InvalidParameterWithValidateRequest(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	ts.Gw.LoadAPI(buildAuthTokenOASAPI("/api", oas.Operations{
+		"getUser": {
+			IgnoreAuthentication: &oas.Allowance{Enabled: true},
+			ValidateRequest:      &oas.ValidateRequest{Enabled: true, ErrorResponseCode: http.StatusUnprocessableEntity},
+		},
+	}, usersPaths()))
+
+	_, _ = ts.Run(t, []test.TestCase{
+		{Path: "/api/users/7", Code: http.StatusOK, BodyMatch: `"Url":"/users/7"`},
+		{Path: "/api/users/abc", Code: http.StatusUnauthorized},
+		{Path: "/api/users/abc", Headers: map[string]string{"Authorization": "not-a-key"}, Code: http.StatusForbidden},
 	}...)
 }
 
