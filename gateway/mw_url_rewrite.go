@@ -281,22 +281,22 @@ func (gw *Gateway) replaceVariables(
 		case secretsConfLabel, envLabel, vaultLabel, consulLabel, fileLabel:
 
 			ref := dollarSecretToKVRef(label, key)
-			resolved, _ := reqCtx.Value(resolvedSecretsKey{}).(map[string]string)
-			if val, ok := resolved[ref]; ok {
+			resolved, recording := reqCtx.Value(resolvedSecretsKey{}).(map[string]string)
+			if val, ok := resolved[ref]; recording && ok {
 				in = strings.ReplaceAll(in, v, val)
 				continue
 			}
 
 			val, err := gw.kvResolver.Resolve(reqCtx, ref)
 			if err != nil {
-				if resolved != nil {
+				if recording {
 					resolved[ref] = ""
 				}
 				in = emptyStringFn(key, in, v)
 				continue
 			}
 
-			if resolved != nil {
+			if recording {
 				resolved[ref] = val
 			}
 			in = strings.ReplaceAll(in, v, val)

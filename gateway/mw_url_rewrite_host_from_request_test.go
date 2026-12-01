@@ -165,7 +165,12 @@ func processRewriteWithPattern(t *testing.T, ts *Test, pattern, rewriteTo, targe
 	if contextData != nil {
 		ctxSetData(r, contextData)
 	}
-	_, code := m.ProcessRequest(httptest.NewRecorder(), r, nil)
+	err, code := m.ProcessRequest(httptest.NewRecorder(), r, nil)
+	if code == http.StatusOK {
+		require.NoError(t, err)
+	} else {
+		require.Error(t, err)
+	}
 	return code, r
 }
 
@@ -228,7 +233,8 @@ func TestURLRewriteMiddleware_RequestValueCannotSetHost(t *testing.T) {
 			assert.Equal(t, true, r.Context().Value(ctx.RetainHost))
 			target := ctxGetURLRewriteTarget(r)
 			require.NotNil(t, target)
-			want, _ := url.Parse(rewriteTo)
+			want, err := url.Parse(rewriteTo)
+			require.NoError(t, err)
 			assert.Equal(t, want.Host, target.Host)
 		})
 	}
