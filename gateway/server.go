@@ -59,6 +59,7 @@ import (
 	"github.com/TykTechnologies/tyk/internal/dnsdiscovery"
 	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
+	mcpaggregator "github.com/TykTechnologies/tyk/internal/mcp/aggregator"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
 	"github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/internal/netutil"
@@ -180,6 +181,17 @@ type Gateway struct {
 	apisByID        map[string]*APISpec
 	apisHandlesByID *sync.Map
 	mcpPairingIndex pairing.Index
+
+	mcpAggregatorIndex mcpaggregator.Index
+	// mcpAggregatorWrites holds the MCP proxy definitions the Gateway API has
+	// written since the last reload, which mcpAggregatorIndex does not show yet.
+	mcpAggregatorWrites mcpAggregatorWrites
+	// apiDefinitionsReadAt is when the last reload started reading API
+	// definitions from the app path, in Unix nanoseconds; zero until then.
+	apiDefinitionsReadAt atomic.Int64
+	// mcpAggregatorWarnings throttles the aggregator warnings every
+	// tools/list would otherwise repeat.
+	mcpAggregatorWarnings mcpAggregatorWarningThrottle
 
 	// prmCache memoises upstream Protected Resource Metadata (RFC 9728) docs
 	// for MCP APIs running in mirror mode. Lazily initialised on first use.
@@ -735,6 +747,7 @@ func (gw *Gateway) buildDashboardConnStr(resource string) string {
 
 func (gw *Gateway) syncAPISpecs() (int, error) {
 	loader := APIDefinitionLoader{Gw: gw}
+	gw.mcpAggregatorWrites.definitionsRead()
 
 	var s []*APISpec
 	if gw.GetConfig().UseDBAppConfigs {
@@ -761,6 +774,7 @@ func (gw *Gateway) syncAPISpecs() (int, error) {
 			return 0, err
 		}
 	} else {
+		gw.apiDefinitionsReadAt.Store(time.Now().UnixNano())
 		s = loader.FromDir(gw.GetConfig().AppPath)
 	}
 
@@ -780,7 +794,7 @@ func (gw *Gateway) syncAPISpecs() (int, error) {
 	var filter []*APISpec
 	for _, v := range s {
 		if err := v.Validate(gw.GetConfig().OAS); err != nil {
-			mainLog.WithError(err).WithField("spec", v.Name).Error("Skipping loading spec because it failed validation")
+			mainLog.WithError(err).WithField("spec", v.Name).WithField("api_id", v.APIID).Error("Skipping loading spec because it failed validation")
 			continue
 		}
 		filter = append(filter, v)
