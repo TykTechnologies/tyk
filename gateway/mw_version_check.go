@@ -102,7 +102,6 @@ func (v *VersionCheck) ProcessRequest(w http.ResponseWriter, r *http.Request, _ 
 		handOverMCPRoutingState(r, v.Spec, target)
 		handOverMCPAggregatorLoopTrust(r, v.Spec, target)
 
-
 		handler.ServeHTTP(w, r)
 		return nil, middleware.StatusRespond
 	}
