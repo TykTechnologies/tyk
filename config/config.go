@@ -659,7 +659,7 @@ type HttpServerOptionsConfig struct {
 	// This option does not give any hints to the client, on which certificate to pick (but this is very rare situation when it is required)
 	SkipClientCAAnnouncement bool `json:"skip_client_ca_announcement"`
 
-	// Set this to the number of seconds that Tyk uses to flush content from the proxied upstream connection to the open downstream connection.
+	// Set this to the number of milliseconds that Tyk uses to flush content from the proxied upstream connection to the open downstream connection.
 	// This option needs to be set for streaming protocols like gRPC streaming.
 	FlushInterval int `json:"flush_interval"`
 
@@ -1158,6 +1158,14 @@ type Config struct {
 	// Enable it only if your APIs rely on the legacy behavior.
 	ApplyStripListenPathToURLRewrite bool `json:"apply_strip_listen_path_to_url_rewrite"`
 
+	// AllowUnsafeListenPathMatching restores the previous behavior, where endpoint
+	// matching for Tyk OAS APIs also accepted the full request URL including the
+	// listen path. With strip_listen_path enabled this could approve a request for
+	// one endpoint and proxy a different, undeclared path upstream.
+	// Defaults to false, which matches OAS endpoints only against the path that
+	// is proxied upstream. Tyk Classic APIs are not affected by this setting.
+	AllowUnsafeListenPathMatching bool `json:"allow_unsafe_listen_path_matching"`
+
 	// Tyk nodes can provide uptime awareness, uptime testing and analytics for your underlying APIs uptime and availability.
 	// Tyk can also notify you when a service goes down.
 	UptimeTests UptimeTestsConfig `json:"uptime_tests"`
@@ -1525,6 +1533,12 @@ type Config struct {
 	// Not recommended: any website can then open a WebSocket to these APIs through a visitor's browser and read the responses.
 	// To allow a browser client, add its origin to the API's CORS allowed origins instead.
 	AllowUnsafeWebSocketOrigin bool `json:"allow_unsafe_websocket_origin"`
+
+	// AllowUnsafeNoEnvPrefix makes env:// references in API definitions read the environment variable named in the reference, with no prefix (default: false).
+	// By default, env://NAME in an API definition reads TYK_SECRET_NAME through the env KV store, the same as env:// in this file and $kv{env:NAME}.
+	// It exists for compatibility with API definitions that refer to variables without the TYK_SECRET_ prefix. It changes only env:// in API definitions; env:// in this file and $kv{env:...} keep using the env KV store.
+	// Not recommended: anyone who can write an API definition can then read any environment variable of the Gateway process. Rename the variables to TYK_SECRET_<NAME> instead.
+	AllowUnsafeNoEnvPrefix bool `json:"allow_unsafe_no_env_prefix"`
 }
 
 // LabsConfig include config for streaming

@@ -25,7 +25,7 @@ require (
 	github.com/TykTechnologies/opentelemetry v0.0.26
 	github.com/TykTechnologies/storage v1.5.0
 	github.com/TykTechnologies/structviewer v1.2.0
-	github.com/TykTechnologies/tyk-pump v1.18.0-rc1.0.20261029095747-fcfeadd159a0
+	github.com/TykTechnologies/tyk-pump v1.18.0-rc2.0.20261202071212-98cc27664710
 	github.com/akutz/memconn v0.1.0
 	github.com/alecthomas/kingpin/v2 v2.4.0
 	github.com/bshuster-repo/logrus-logstash-hook v1.1.0
@@ -73,7 +73,6 @@ require (
 	github.com/newrelic/go-agent/v3/integrations/nrgorilla v1.2.2
 	github.com/nsf/jsondiff v0.0.0-20230430225905-43f6cf3098c1 // test
 	github.com/oasdiff/yaml v0.0.0-20250309154309-f31be36b4037
-	github.com/ohler55/ojg v1.26.9
 	github.com/opentracing/opentracing-go v1.2.0
 	github.com/openzipkin/zipkin-go v0.4.3
 	github.com/oschwald/maxminddb-golang v1.13.1
