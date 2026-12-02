@@ -1677,8 +1677,8 @@ func TestReplaceSecrets(t *testing.T) {
 	})
 	defer ts.Close()
 
-	t.Setenv("Furkan", "Şenharputlu")
-	t.Setenv("Leonid", "Bugaev")
+	t.Setenv("TYK_SECRET_FURKAN", "Şenharputlu")
+	t.Setenv("TYK_SECRET_LEONID", "Bugaev")
 
 	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
 		spec.APIID = "1"
@@ -1719,7 +1719,7 @@ func TestMakeSpec_ValidListenPath_KVReference(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()
 
-	t.Setenv("TestMakeSpec_ValidListenPath_KVReference_var", "kv-no-slash")
+	t.Setenv("TYK_SECRET_TESTMAKESPEC_VALIDLISTENPATH_KVREFERENCE_VAR", "kv-no-slash")
 
 	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
 		spec.APIID = "kv-listen-path"
