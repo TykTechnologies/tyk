@@ -20,7 +20,7 @@ func benchKVGateway(b *testing.B) *Gateway {
 	}
 
 	b.Setenv("TYK_SECRET_DB_PASSWORD", "s3cr3t")
-	b.Setenv("BENCH_DB_PASSWORD", "s3cr3t")
+	b.Setenv("TYK_SECRET_BENCH_DB_PASSWORD", "s3cr3t")
 
 	conf := config.Config{
 		Secrets: map[string]string{
