@@ -67,6 +67,7 @@ type APISpec struct {
 	AnalyticsPluginConfig    *GoAnalyticsPlugin
 
 	// Chosen once in MakeSpec from the API type and the Gateway config.
+	// Read through matcher().
 	endpointMatcher endpointMatcher
 
 	// Swapped by a reload while requests read it, so the reads stay lock-free.
@@ -328,7 +329,7 @@ func (a *APISpec) getMatchPathAndMethod(r *http.Request, mode URLStatus) (string
 		}
 	}
 
-	matchPath = a.endpointMatcher.matchPath(r, matchPath, a)
+	matchPath = a.matcher().matchPath(r, matchPath, a)
 
 	if !strings.HasPrefix(matchPath, "/") {
 		matchPath = "/" + matchPath
@@ -453,6 +454,15 @@ type endpointMatcher interface {
 	// grants reports whether a matched allow or ignoreAuthentication entry
 	// applies to the request.
 	grants(r *http.Request, spec *URLSpec, api *APISpec) bool
+}
+
+// matcher returns the API's endpoint matcher. A spec built outside MakeSpec
+// has none and keeps the matching every API used before TT-18034.
+func (a *APISpec) matcher() endpointMatcher {
+	if a.endpointMatcher == nil {
+		return legacyEndpointMatcher{}
+	}
+	return a.endpointMatcher
 }
 
 // newEndpointMatcher picks the matcher for the API. Tyk OAS APIs match the

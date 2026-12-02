@@ -285,5 +285,5 @@ func (u *URLSpec) matchesMethod(method string) bool {
 // matchesPath matches the request path against the internal regex the way
 // the API's endpointMatcher prescribes.
 func (a *URLSpec) matchesPath(reqPath string, api *APISpec) bool {
-	return api.endpointMatcher.matchesPath(a, reqPath, api)
+	return api.matcher().matchesPath(a, reqPath, api)
 }

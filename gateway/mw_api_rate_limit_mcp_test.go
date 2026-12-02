@@ -108,7 +108,7 @@ func TestAPIRateLimitStillCountsLoopsOutsideMCPRouting(t *testing.T) {
 		if mcpAPI {
 			def.MarkAsMCP()
 		}
-		rl := &RateLimitForAPI{BaseMiddleware: &BaseMiddleware{Spec: &APISpec{APIDefinition: def, endpointMatcher: legacyEndpointMatcher{}}, Gw: ts.Gw}}
+		rl := &RateLimitForAPI{BaseMiddleware: &BaseMiddleware{Spec: &APISpec{APIDefinition: def}, Gw: ts.Gw}}
 		require.True(t, rl.EnabledForSpec())
 		return rl
 	}

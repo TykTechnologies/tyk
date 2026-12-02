@@ -646,8 +646,7 @@ func TestVersionCheck_checkVEMWhiteListEntry(t *testing.T) {
 	}
 	loader := APIDefinitionLoader{}
 	spec := &APISpec{
-		APIDefinition:   &apidef.APIDefinition{},
-		endpointMatcher: legacyEndpointMatcher{},
+		APIDefinition: &apidef.APIDefinition{},
 	}
 
 	tests := []struct {

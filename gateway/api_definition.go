@@ -2399,7 +2399,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 			continue
 		}
 
-		if !a.endpointMatcher.grants(r, &rxPaths[i], a) {
+		if !a.matcher().grants(r, &rxPaths[i], a) {
 			continue
 		}
 

@@ -9,6 +9,7 @@ import (
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/regexp"
 	"github.com/TykTechnologies/tyk/test"
 )
 
@@ -502,4 +503,19 @@ func TestOASAllowList_StrippedVersionDoesNotDropAnotherSegment(t *testing.T) {
 			{Path: "/repro/v1/admin/public", Code: http.StatusUnauthorized},
 		}...)
 	})
+}
+
+// A spec built outside MakeSpec keeps the legacy matching, including the
+// full URL comparison, instead of panicking on the unset matcher.
+func TestEndpointMatcher_SpecBuiltOutsideMakeSpecKeepsLegacyMatching(t *testing.T) {
+	spec := &APISpec{APIDefinition: &apidef.APIDefinition{IsOAS: true}}
+	spec.Proxy.ListenPath = "/repro/"
+	urlSpec := URLSpec{spec: regexp.MustCompile("^/repro/users$")}
+
+	if _, ok := spec.matcher().(legacyEndpointMatcher); !ok {
+		t.Fatalf("matcher() = %T, want legacyEndpointMatcher", spec.matcher())
+	}
+	if !urlSpec.matchesPath("/repro/users", spec) {
+		t.Fatal("legacy matching compares against the full URL")
+	}
 }
