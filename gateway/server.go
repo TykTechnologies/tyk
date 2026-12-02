@@ -59,6 +59,7 @@ import (
 	"github.com/TykTechnologies/tyk/internal/dnsdiscovery"
 	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
+	mcpaggregator "github.com/TykTechnologies/tyk/internal/mcp/aggregator"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
 	"github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/internal/netutil"
@@ -181,6 +182,17 @@ type Gateway struct {
 	apisHandlesByID *sync.Map
 	mcpPairingIndex pairing.Index
 
+	mcpAggregatorIndex mcpaggregator.Index
+	// mcpAggregatorWrites holds the MCP proxy definitions the Gateway API has
+	// written since the last reload, which mcpAggregatorIndex does not show yet.
+	mcpAggregatorWrites mcpAggregatorWrites
+	// apiDefinitionsReadAt is when the last reload started reading API
+	// definitions from the app path, in Unix nanoseconds; zero until then.
+	apiDefinitionsReadAt atomic.Int64
+	// mcpAggregatorWarnings throttles the aggregator warnings every
+	// tools/list would otherwise repeat.
+	mcpAggregatorWarnings mcpAggregatorWarningThrottle
+
 	// prmCache memoises upstream Protected Resource Metadata (RFC 9728) docs
 	// for MCP APIs running in mirror mode. Lazily initialised on first use.
 	prmCacheOnce sync.Once
@@ -188,8 +200,8 @@ type Gateway struct {
 
 	policies *model.Policies
 
-	certUsageTracker *certUsageTracker // nil in non-RPC mode
-	pendingCerts     sync.Map          // certID -> struct{}, certs skipped due to tracker miss
+	certUsageTracker *certUsageTracker
+	pendingCerts     sync.Map // certID -> struct{}, certs skipped due to tracker miss
 
 	dnsCacheManager dnscache.IDnsCacheManager
 
@@ -334,10 +346,7 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 	gw.SessionID = uuid.New()
 	gw.limitHeaderFactory = rate.NewSenderFactory(config.RateLimitResponseHeaders)
 
-	// Only create registry in RPC mode
-	if config.SlaveOptions.UseRPC {
-		gw.certUsageTracker = newUsageTracker()
-	}
+	gw.certUsageTracker = newUsageTracker()
 
 	gw.jwkCache = buildJWKSCache(config)
 	gw.idpRegistry = newIdPRegistry(gw)
@@ -738,6 +747,7 @@ func (gw *Gateway) buildDashboardConnStr(resource string) string {
 
 func (gw *Gateway) syncAPISpecs() (int, error) {
 	loader := APIDefinitionLoader{Gw: gw}
+	gw.mcpAggregatorWrites.definitionsRead()
 
 	var s []*APISpec
 	if gw.GetConfig().UseDBAppConfigs {
@@ -764,6 +774,7 @@ func (gw *Gateway) syncAPISpecs() (int, error) {
 			return 0, err
 		}
 	} else {
+		gw.apiDefinitionsReadAt.Store(time.Now().UnixNano())
 		s = loader.FromDir(gw.GetConfig().AppPath)
 	}
 
@@ -783,7 +794,7 @@ func (gw *Gateway) syncAPISpecs() (int, error) {
 	var filter []*APISpec
 	for _, v := range s {
 		if err := v.Validate(gw.GetConfig().OAS); err != nil {
-			mainLog.WithError(err).WithField("spec", v.Name).Error("Skipping loading spec because it failed validation")
+			mainLog.WithError(err).WithField("spec", v.Name).WithField("api_id", v.APIID).Error("Skipping loading spec because it failed validation")
 			continue
 		}
 		filter = append(filter, v)
@@ -1359,6 +1370,9 @@ func (gw *Gateway) DoReloadWithError() error {
 		// and current registry had 0 APIs
 		if count == 0 && gw.apisByIDLen() == 0 {
 			mainLog.Warning("No API Definitions found, not reloading")
+			// The Gateway configuration can still use certificates.
+			gw.updateCertUsage(nil)
+			gw.reportCertificatesToDashboard()
 			gw.performedSuccessfulReload = true
 			return nil
 		}
@@ -1379,6 +1393,8 @@ func (gw *Gateway) DoReloadWithError() error {
 	}
 
 	gw.MetricInstruments.RecordReload(gw.ctx, time.Since(start))
+
+	gw.reportCertificatesToDashboard()
 
 	gw.performedSuccessfulReload = true
 	mainLog.Info("API reload complete")
@@ -2098,6 +2114,11 @@ func (gw *Gateway) afterConfSetup() error {
 	if conf.AllowUnsafeBodyTransformTemplatePaths {
 		mainLog.Warn("allow_unsafe_body_transform_template_paths is enabled: body transform template paths are not confined to template_path. " +
 			"Risk: API definitions can read arbitrary files from the gateway filesystem.")
+	}
+
+	if conf.AllowUnsafeWebSocketOrigin {
+		mainLog.Warn("allow_unsafe_websocket_origin is enabled: WebSocket handshakes for GraphQL and Streams APIs are accepted from any origin. " +
+			"Risk: any website can open a WebSocket to these APIs through a visitor's browser and read the responses.")
 	}
 
 	if conf.HealthCheckEndpointName == "" {
