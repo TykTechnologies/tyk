@@ -221,6 +221,11 @@ func TestMergeTargetForProvider_Resources(t *testing.T) {
 		{name: "MCP primitive override wins over the default", ex: (&oas.MCPPrimitive{Operation: oas.Operation{Exchange: &oas.OAuth2Exchange{Enabled: &enabled, Resources: []string{"https://tool"}}}}).Exchange, defaults: defaults, want: []string{"https://tool"}},
 		{name: "nothing configured stays nil", defaults: &oas.OAuth2DefaultTarget{Audience: "abc123"}},
 		{name: "jwt-bearer clears an override list", ex: &oas.OAuth2Exchange{Enabled: &enabled, Resources: []string{"https://op"}}, grantType: oas.OAuth2ProviderGrantJWTBearer},
+		{name: "http(s) audience is derived as the resource", defaults: &oas.OAuth2DefaultTarget{Audience: "https://orders.example.com"}, want: []string{"https://orders.example.com"}},
+		{name: "operation audience is derived over the default audience", ex: &oas.OAuth2Exchange{Enabled: &enabled, Audience: "https://op.example.com"}, defaults: &oas.OAuth2DefaultTarget{Audience: "https://orders.example.com"}, want: []string{"https://op.example.com"}},
+		{name: "explicit list wins over a derivable audience", defaults: &oas.OAuth2DefaultTarget{Audience: "https://orders.example.com", Resources: []string{"api://orders"}}, want: []string{"api://orders"}},
+		{name: "non-http URI audience is not derived", defaults: &oas.OAuth2DefaultTarget{Audience: "api://orders"}},
+		{name: "jwt-bearer never derives from the audience", defaults: &oas.OAuth2DefaultTarget{Audience: "https://orders.example.com"}, grantType: oas.OAuth2ProviderGrantJWTBearer},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

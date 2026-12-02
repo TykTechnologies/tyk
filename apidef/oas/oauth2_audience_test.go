@@ -156,8 +156,12 @@ func TestIsResourceIndicator(t *testing.T) {
 	}{
 		{"https://orders.example.com", true},
 		{"https://orders.example.com/v1?x=1", true},
-		{"api://orders", true},
-		{"urn:example:orders", true},
+		{"api://orders", false},
+		{"urn:example:orders", false},
+		{"api:orders", false},
+		{"localhost:8080", false},
+		{"system:serviceaccount:ns:sa", false},
+		{"00000002-0000-0000-c000-000000000000", false},
 		{"abc123", false},
 		{"/relative/path", false},
 		{"https://orders.example.com#frag", false},
@@ -175,6 +179,30 @@ func TestIsResourceIndicator(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.in, func(t *testing.T) {
 			assert.Equal(t, tc.want, IsResourceIndicator(tc.in))
+		})
+	}
+}
+
+func TestIsValidResourceValue(t *testing.T) {
+	tests := []struct {
+		in   string
+		want bool
+	}{
+		{"https://orders.example.com", true},
+		{"api://orders", true},
+		{"urn:example:orders", true},
+		{"00000002-0000-0000-c000-000000000000", true},
+		{"orders", true},
+		{"", false},
+		{"https://orders.example.com#frag", false},
+		{"urn:a urn:b", false},
+		{"a\tb", false},
+		{"a\u00a0b", false},
+		{"a\x7fb", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsValidResourceValue(tc.in))
 		})
 	}
 }
@@ -210,15 +238,25 @@ func TestValidateOAuth2Schemes_Resources(t *testing.T) {
 			mw       *Middleware
 		}{
 			{"provider default list", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("https://orders.example.com", "api://orders", "urn:example:orders")), nil},
+			{"provider default non-URI application ID", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("00000002-0000-0000-c000-000000000000")), nil},
 			{"operation list", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), opWithResources("https://orders.example.com")},
 			{"MCP primitive list", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), mcpWithResources("https://orders.example.com")},
-			{"operation list beside a jwt-bearer provider is ignored, not rejected", exchangeProvider("p", OAuth2ProviderGrantJWTBearer, nil), opWithResources("https://orders.example.com")},
+			{"relative operation value is sent as configured", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), opWithResources("orders")},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				assert.NoError(t, validate(tc.provider, tc.mw))
 			})
 		}
+
+		t.Run("operation list beside a jwt-bearer and an RFC 8693 provider", func(t *testing.T) {
+			te := &OAuth2TokenExchange{Enabled: true, Providers: []OAuth2TokenExchangeProvider{
+				exchangeProvider("bearer", OAuth2ProviderGrantJWTBearer, nil),
+				exchangeProvider("rfc8693", OAuth2ProviderGrantTokenExchange, defaultTarget()),
+			}}
+			s := withMiddleware(newOAuth2WithTokenExchange("corpOAuth", te), opWithResources("https://orders.example.com"))
+			assert.NoError(t, s.ValidateOAuth2Schemes())
+		})
 	})
 
 	t.Run("rejected", func(t *testing.T) {
@@ -228,11 +266,13 @@ func TestValidateOAuth2Schemes_Resources(t *testing.T) {
 			mw       *Middleware
 			wantErr  string
 		}{
-			{"relative provider value", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("orders")), nil, `defaultTarget.resources entry "orders"`},
-			{"provider value with a fragment", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("https://orders.example.com#x")), nil, "absolute URI without a fragment"},
+			{"provider value with whitespace", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("urn:a urn:b")), nil, `defaultTarget.resources entry "urn:a urn:b"`},
+			{"provider value with a fragment", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("https://orders.example.com#x")), nil, "a fragment"},
 			{"empty provider value", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("")), nil, `defaultTarget.resources entry ""`},
 			{"jwt-bearer provider with resources", exchangeProvider("p", OAuth2ProviderGrantJWTBearer, defaultTarget("https://orders.example.com")), nil, "remove defaultTarget.resources"},
-			{"relative operation value", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), opWithResources("/orders"), `exchange on "getOrders" resources entry "/orders"`},
+			{"empty operation value", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), opWithResources(""), `exchange on "getOrders" resources entry ""`},
+			{"operation list when every provider is jwt-bearer", exchangeProvider("p", OAuth2ProviderGrantJWTBearer, nil), opWithResources("https://orders.example.com"), `exchange on "getOrders" sets resources, but every tokenExchange provider uses the "jwt-bearer" grant`},
+			{"MCP primitive list when every provider is jwt-bearer", exchangeProvider("p", OAuth2ProviderGrantJWTBearer, nil), mcpWithResources("https://orders.example.com"), `exchange on "searchOrders" sets resources`},
 			{"MCP primitive value with a fragment", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), mcpWithResources("api://orders#tool"), `exchange on "searchOrders"`},
 		}
 		for _, tc := range tests {

@@ -28,6 +28,10 @@ const (
 	fieldResources       = "oauth2_resource"
 
 	truncatedSuffix = "...(truncated)"
+
+	// maxLoggedResources bounds how many oauth2_resource entries reach a log
+	// line or audit event; the rest are replaced by one truncatedSuffix entry.
+	maxLoggedResources = 10
 )
 
 // EventPayload holds the bounded, non-PII signals describing one exchange
@@ -102,7 +106,7 @@ func (p EventPayload) addOptional(m map[string]interface{}) {
 		m[fieldScopesRequested] = p.ScopesRequested
 	}
 	if len(p.Resources) > 0 {
-		m[fieldResources] = p.Resources
+		m[fieldResources] = capList(p.Resources)
 	}
 	if p.Outcome == oauth2common.OutcomeIdPError {
 		if p.IdpError != "" {
@@ -138,4 +142,21 @@ func capField(s string) string {
 		return s
 	}
 	return s[:oauth2common.MaxIdPErrorBodyBytes] + truncatedSuffix
+}
+
+// capList bounds a list field: at most maxLoggedResources entries, each capped
+// by capField, with a single truncatedSuffix entry standing in for the rest.
+func capList(in []string) []string {
+	n := len(in)
+	if n > maxLoggedResources {
+		n = maxLoggedResources
+	}
+	out := make([]string, 0, n+1)
+	for _, s := range in[:n] {
+		out = append(out, capField(s))
+	}
+	if len(in) > n {
+		out = append(out, truncatedSuffix)
+	}
+	return out
 }

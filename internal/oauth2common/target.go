@@ -11,8 +11,11 @@ import (
 type Target struct {
 	Audience string
 	Scopes   []string
-	// Resources are the explicitly configured RFC 8707 resource indicators;
-	// empty when none is configured or the provider is jwt-bearer.
+	// Resources are the RFC 8707 resource values sent to the IdP, resolved once
+	// here so the request form, logs and cache key agree: the configured
+	// resources when set, otherwise the audience when it is an absolute http(s)
+	// URL (oas.IsResourceIndicator). Nil when none applies or the provider is
+	// jwt-bearer.
 	Resources []string
 }
 
@@ -53,7 +56,7 @@ func SelectExchangeProvider(providers []oas.OAuth2TokenExchangeProvider, iss str
 }
 
 // MergeTargetForProvider merges the per-op exchange override with the provider
-// defaultTarget (most-specific wins). Returns nil when no audience resolves,
+// defaultTarget (most-specific wins) and resolves the resources to send. Returns nil when no audience resolves,
 // except under jwt-bearer — RFC 7523 has no audience wire parameter.
 func MergeTargetForProvider(ex *oas.OAuth2Exchange, provider *oas.OAuth2TokenExchangeProvider, inferredScopes []string) *Target {
 	t := &Target{}
@@ -75,6 +78,9 @@ func MergeTargetForProvider(ex *oas.OAuth2Exchange, provider *oas.OAuth2TokenExc
 		if len(t.Resources) == 0 {
 			t.Resources = append([]string(nil), provider.DefaultTarget.Resources...)
 		}
+	}
+	if len(t.Resources) == 0 && oas.IsResourceIndicator(t.Audience) {
+		t.Resources = []string{t.Audience}
 	}
 	// RFC 7523 has no resource parameter; nil also normalises an empty list.
 	if provider.IsJWTBearer() || len(t.Resources) == 0 {

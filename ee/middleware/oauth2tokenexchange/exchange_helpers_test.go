@@ -75,21 +75,27 @@ func TestBuildExchangeForm(t *testing.T) {
 		assert.Equal(t, oas.OAuth2TokenTypeAccessToken, form.Get(oas.OAuth2FormSubjectTokenType))
 	})
 
-	t.Run("resource is derived from the audience only when it is an absolute URI without a fragment", func(t *testing.T) {
+	t.Run("resource is derived from the audience only when it is an absolute http(s) URL without a fragment", func(t *testing.T) {
 		tests := []struct {
 			name         string
 			audience     string
 			wantResource []string
 		}{
 			{name: "client id is sent as audience only", audience: "abc123"},
+			{name: "application GUID is sent as audience only", audience: "00000002-0000-0000-c000-000000000000"},
 			{name: "https URL is sent as both", audience: "https://upstream", wantResource: []string{"https://upstream"}},
-			{name: "URI with a fragment is not a resource", audience: "https://x#frag"},
-			{name: "api scheme URI is sent as both", audience: "api://orders", wantResource: []string{"api://orders"}},
-			{name: "URN is sent as both", audience: "urn:x:y", wantResource: []string{"urn:x:y"}},
+			{name: "URL with a fragment is not a resource", audience: "https://x#frag"},
+			{name: "api scheme URI is sent as audience only", audience: "api://orders"},
+			{name: "opaque logical audience is sent as audience only", audience: "api:orders"},
+			{name: "host:port is sent as audience only", audience: "localhost:8080"},
+			{name: "URN is sent as audience only", audience: "urn:x:y"},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
-				form := buildExchangeForm(provider, "s", &oauth2common.Target{Audience: tc.audience}, oas.OAuth2ClientAuthBasic)
+				p := &oas.OAuth2TokenExchangeProvider{DefaultTarget: &oas.OAuth2DefaultTarget{Audience: tc.audience}}
+				target := oauth2common.MergeTargetForProvider(nil, p, nil)
+				require.NotNil(t, target)
+				form := buildExchangeForm(provider, "s", target, oas.OAuth2ClientAuthBasic)
 				assert.Equal(t, tc.audience, form.Get(oas.OAuth2FormAudience))
 				assert.Equal(t, tc.wantResource, form[oas.OAuth2FormResource])
 			})
@@ -104,6 +110,7 @@ func TestBuildExchangeForm(t *testing.T) {
 		}{
 			{name: "with a client id audience", audience: "abc123", resources: []string{"https://orders.example.com"}},
 			{name: "with a URL audience", audience: "https://upstream", resources: []string{"api://orders"}},
+			{name: "non-URI application ID", audience: "abc123", resources: []string{"00000002-0000-0000-c000-000000000000"}},
 			{name: "several values are repeated", audience: "abc123", resources: []string{"https://a.example.com", "https://b.example.com"}},
 		}
 		for _, tc := range tests {

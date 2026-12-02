@@ -48,9 +48,7 @@ func (m *Middleware) runExchange(r *http.Request, st *oauth2common.State) (oauth
 	}
 	out.Audience = target.Audience
 	out.Scopes = target.Scopes
-	if !provider.IsJWTBearer() {
-		out.Resources = exchangeResources(target)
-	}
+	out.Resources = target.Resources
 
 	start := time.Now()
 	exchanged, cacheHit, err := m.fetchExchangedToken(r, st, provider, target)
@@ -336,7 +334,7 @@ func buildExchangeForm(provider *oas.OAuth2TokenExchangeProvider, subjectToken s
 	if target.Audience != "" {
 		form.Set(oas.OAuth2FormAudience, target.Audience)
 	}
-	for _, resource := range exchangeResources(target) {
+	for _, resource := range target.Resources {
 		form.Add(oas.OAuth2FormResource, resource)
 	}
 	if len(target.Scopes) > 0 {
@@ -345,20 +343,6 @@ func buildExchangeForm(provider *oas.OAuth2TokenExchangeProvider, subjectToken s
 	addCustomParams(form, provider)
 	addPostClientCredentials(form, provider, method)
 	return form
-}
-
-// exchangeResources returns the RFC 8707 resource values for an RFC 8693
-// exchange: the explicit resources when configured, otherwise the audience when
-// it is itself a valid resource indicator. A logical audience such as a client
-// id is never sent as resource, which strict IdPs reject with invalid_target.
-func exchangeResources(target *oauth2common.Target) []string {
-	if len(target.Resources) > 0 {
-		return target.Resources
-	}
-	if oas.IsResourceIndicator(target.Audience) {
-		return []string{target.Audience}
-	}
-	return nil
 }
 
 // buildJWTBearerForm builds the RFC 7523 jwt-bearer request: the inbound token

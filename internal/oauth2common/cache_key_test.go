@@ -108,6 +108,28 @@ func TestCacheKey_Resources(t *testing.T) {
 		assert.Equal(t, a.Build(), b.Build())
 	})
 
+	t.Run("a resource equal to the audience keeps the key computed before the field existed", func(t *testing.T) {
+		withAudience := base
+		withAudience.Resources = []string{base.Audience}
+		assert.Equal(t, base.Build(), withAudience.Build())
+	})
+
+	t.Run("a non-URL audience listed as the resource is keyed apart from the derived target", func(t *testing.T) {
+		guid := base
+		guid.Audience = "00000002-0000-0000-c000-000000000000"
+		explicit := guid
+		explicit.Resources = []string{guid.Audience}
+		assert.NotEqual(t, guid.Build(), explicit.Build())
+	})
+
+	t.Run("a tenant endpoint carrying the resources marker does not collide with resources", func(t *testing.T) {
+		a, b := base, base
+		a.TenantEndpoint = "https://idp/t|resources=https://r1"
+		b.TenantEndpoint = "https://idp/t"
+		b.Resources = []string{"https://r1"}
+		assert.NotEqual(t, a.Build(), b.Build())
+	})
+
 	t.Run("resources cannot collide with a tenant endpoint", func(t *testing.T) {
 		a, b := base, base
 		a.TenantEndpoint = "https://r1"

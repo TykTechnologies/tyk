@@ -122,7 +122,7 @@ func strictResourceIdP(t *testing.T) (*httptest.Server, func() []url.Values) {
 		forms []url.Values
 	)
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
+		assert.NoError(t, r.ParseForm())
 		mu.Lock()
 		forms = append(forms, r.PostForm)
 		mu.Unlock()
@@ -130,14 +130,14 @@ func strictResourceIdP(t *testing.T) (*httptest.Server, func() []url.Values) {
 		for _, resource := range r.PostForm[oas.OAuth2FormResource] {
 			if !oas.IsResourceIndicator(resource) {
 				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]string{
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{
 					"error":             "invalid_target",
 					"error_description": "Must be an absolute URI without a fragment: " + resource,
-				})
+				}))
 				return
 			}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "exchanged", "expires_in": 60})
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"access_token": "exchanged", "expires_in": 60}))
 	}))
 	t.Cleanup(idp.Close)
 	return idp, func() []url.Values {

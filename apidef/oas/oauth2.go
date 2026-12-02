@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/getkin/kin-openapi/openapi3"
 
@@ -283,8 +284,11 @@ type OAuth2DefaultTarget struct {
 	// Scopes is the default set of scopes requested for the exchanged token.
 	Scopes []string `bson:"scopes,omitempty" json:"scopes,omitempty"`
 	// Resources are the RFC 8707 resource indicators sent as repeated `resource`
-	// parameters. Each must be an absolute URI without a fragment. When empty,
-	// the audience is sent as the resource only if it is itself such a URI.
+	// parameters. Values are sent as configured: RFC 8707 expects absolute URIs,
+	// but IdPs such as ADFS or Azure AD v1 take a non-URI value (an application
+	// ID), so any non-empty value without whitespace, control characters or a
+	// fragment (`#`) is accepted. When empty, the audience is sent as the
+	// resource only if it is an absolute http(s) URL without a fragment.
 	// Not allowed on a jwt-bearer provider, whose grant has no resource parameter.
 	Resources []string `bson:"resources,omitempty" json:"resources,omitempty"`
 }
@@ -305,9 +309,10 @@ type OAuth2Exchange struct {
 	// are inferred from the operation's security: requirement (RFC 8693 §4.5.5).
 	Scopes []string `bson:"scopes,omitempty" json:"scopes,omitempty"`
 	// Resources are the RFC 8707 resource indicators for this operation; when
-	// non-empty they replace the provider's defaultTarget.resources. Each must be
-	// an absolute URI without a fragment. Ignored when the request is served by a
-	// jwt-bearer provider.
+	// non-empty they replace the provider's defaultTarget.resources. Values
+	// follow the same rules as defaultTarget.resources. Ignored when the request
+	// is served by a jwt-bearer provider, and rejected when every provider is
+	// jwt-bearer.
 	Resources []string `bson:"resources,omitempty" json:"resources,omitempty"`
 }
 
@@ -550,13 +555,19 @@ func validateOAuth2TokenExchange(schemeName string, te *OAuth2TokenExchange, ove
 	return validateExchangeAudience(schemeName, te.Providers, overrides)
 }
 
-// validateExchangeResources requires every configured resource to be an RFC
-// 8707 resource indicator, and rejects resources on a jwt-bearer provider's
-// defaultTarget, whose grant has no resource parameter. Overrides are not
-// tied to a provider, so a jwt-bearer provider simply ignores theirs.
+// validateExchangeResources requires every configured resource to be a value
+// that can be sent as a resource parameter (see IsValidResourceValue), and
+// rejects resources on a jwt-bearer provider's defaultTarget, whose grant has
+// no resource parameter. Overrides are not tied to a provider, so a jwt-bearer
+// provider simply ignores theirs, unless every provider is jwt-bearer: then an
+// override's resources could never be sent and the document is rejected.
 func validateExchangeResources(schemeName string, providers []OAuth2TokenExchangeProvider, overrides []exchangeOverride) error {
+	allJWTBearer := len(providers) > 0
 	for i := range providers {
 		p := &providers[i]
+		if !p.IsJWTBearer() {
+			allJWTBearer = false
+		}
 		if p.DefaultTarget == nil || len(p.DefaultTarget.Resources) == 0 {
 			continue
 		}
@@ -565,22 +576,30 @@ func validateExchangeResources(schemeName string, providers []OAuth2TokenExchang
 				schemeName, p.Name, OAuth2ProviderGrantJWTBearer)
 		}
 		for _, r := range p.DefaultTarget.Resources {
-			if !IsResourceIndicator(r) {
-				return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q defaultTarget.resources entry %q is not an absolute URI without a fragment",
-					schemeName, p.Name, r)
+			if !IsValidResourceValue(r) {
+				return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q defaultTarget.resources entry %q %s",
+					schemeName, p.Name, r, invalidResourceReason)
 			}
 		}
 	}
 	for _, o := range overrides {
+		if len(o.resources) > 0 && allJWTBearer {
+			return fmt.Errorf("oauth2 scheme %q: exchange on %q sets resources, but every tokenExchange provider uses the %q grant, which sends no resource; remove resources",
+				schemeName, o.label, OAuth2ProviderGrantJWTBearer)
+		}
 		for _, r := range o.resources {
-			if !IsResourceIndicator(r) {
-				return fmt.Errorf("oauth2 scheme %q: exchange on %q resources entry %q is not an absolute URI without a fragment",
-					schemeName, o.label, r)
+			if !IsValidResourceValue(r) {
+				return fmt.Errorf("oauth2 scheme %q: exchange on %q resources entry %q %s",
+					schemeName, o.label, r, invalidResourceReason)
 			}
 		}
 	}
 	return nil
 }
+
+// invalidResourceReason completes the validation error for a resources entry
+// rejected by IsValidResourceValue.
+const invalidResourceReason = "is empty or contains whitespace, a control character or a fragment"
 
 // validateExchangeAudience rejects a config that cannot resolve an audience
 // anywhere: every provider is RFC 8693 with no defaultTarget.audience and no
@@ -674,24 +693,27 @@ func IsAbsoluteHTTPURL(s string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
-// IsResourceIndicator reports whether s is a valid RFC 8707 resource indicator:
-// an absolute URI without a fragment. Any scheme is accepted, so api:// and urn:
-// values qualify alongside http(s) URLs. A URI with nothing after the scheme,
-// an http(s) URL without a host, and whitespace or control characters are
-// rejected.
+// IsResourceIndicator reports whether an audience is also sent as the RFC 8707
+// resource when no explicit resources are configured: only an absolute http(s)
+// URL with a host and no fragment qualifies. Logical audiences that merely
+// parse as URIs (api:orders, localhost:8080, system:serviceaccount:ns:sa) are
+// not derived; an operator who needs them sent as resource lists them in
+// resources explicitly.
 func IsResourceIndicator(s string) bool {
-	if strings.Contains(s, "#") || strings.IndexFunc(s, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
-		return false
-	}
-	u, err := url.Parse(s)
-	if err != nil || !u.IsAbs() {
-		return false
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-		return u.Host != ""
-	}
-	return u.Host != "" || u.Opaque != "" || u.Path != ""
+	return isResourceSafe(s) && IsAbsoluteHTTPURL(s)
+}
+
+// IsValidResourceValue reports whether s may be configured in resources: any
+// non-empty value without whitespace, control characters or a fragment. It is
+// deliberately looser than an RFC 8707 absolute URI so IdPs that take a
+// non-URI resource (ADFS, Azure AD v1 application IDs) remain reachable.
+func IsValidResourceValue(s string) bool {
+	return s != "" && isResourceSafe(s)
+}
+
+// isResourceSafe rejects a fragment and any whitespace or control character.
+func isResourceSafe(s string) bool {
+	return !strings.Contains(s, "#") && strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }
 
 // validateExchangeClientAuth validates the client-authentication method.
