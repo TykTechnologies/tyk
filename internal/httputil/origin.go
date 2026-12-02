@@ -252,6 +252,14 @@ func splitHeaderList(value string, separator byte) []string {
 // is authoritative: only those peers may set the scheme, through
 // ExternalOriginWithTrustedProxies, and this function never applies. Requests
 // over TLS are also handled there.
+//
+// The header alone is accepted as evidence of TLS, so without
+// trusted_proxy_cidrs the Gateway must only be reachable through a TLS
+// terminator. A client that reaches it directly over plain HTTP and sends
+// X-Forwarded-Proto: https only affects its own exchange: it is still held to
+// the exact Host, and honest clients use the advertised https URLs. Operators
+// who expose the Gateway on plain HTTP set trusted_proxy_cidrs, which turns
+// this fallback off.
 func TLSTerminatedOrigin(r *http.Request, trustedProxyPrefixes []netip.Prefix) (string, bool) {
 	if r.TLS != nil || len(trustedProxyPrefixes) > 0 || ForwardedScheme(r) != "https" {
 		return "", false
