@@ -334,6 +334,7 @@ func (a APIDefinitionLoader) MakeSpec(def *model.MergedAPI, logger *logrus.Entry
 	}
 
 	spec.GlobalConfig = a.Gw.GetConfig()
+	spec.endpointMatcher = newEndpointMatcher(spec)
 
 	if err = a.Gw.loadBundle(spec); err != nil {
 		logger.WithError(err).Error("Couldn't load bundle")
@@ -823,6 +824,10 @@ func (a APIDefinitionLoader) generateRegex(stringSpec string, newSpec *URLSpec, 
 
 	newSpec.Status = specType
 	newSpec.spec = asRegex
+
+	if specType == WhiteList || specType == Ignored {
+		newSpec.oasExact = newOASExactPath(stringSpec, isIgnoreCase)
+	}
 }
 
 func (a APIDefinitionLoader) compilePathSpec(paths []string, specType URLStatus, conf config.Config) []URLSpec {
@@ -2078,6 +2083,10 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 			continue
 		}
 
+		if !a.matcher().grants(r, &rxPaths[i], a) {
+			continue
+		}
+
 		if rxPaths[i].MethodActions == nil {
 			switch rxPaths[i].Status {
 			case WhiteList:
@@ -2240,6 +2249,8 @@ func (a *APISpec) getVersionFromRequest(r *http.Request) string {
 
 					r.URL.Path = strings.Replace(r.URL.Path, part+"/", "", 1)
 					r.URL.RawPath = strings.Replace(r.URL.RawPath, part+"/", "", 1)
+				} else if matchesUrlVersioningPattern && a.isKnownVersion(part) {
+					ctxSetURLVersionSegment(r, part)
 				}
 
 				//never delete this line as there's an easy to miss defer statement above
@@ -2422,6 +2433,12 @@ func (a *APISpec) CheckForAmbiguousDefaultVersions() bool {
 // StripListenPath will strip the listen path from the URL, keeping version in tact.
 func (a *APISpec) StripListenPath(reqPath string) string {
 	return httputil.StripListenPath(a.Proxy.ListenPath, reqPath)
+}
+
+// isKnownVersion reports whether name is this API's own version or one of its child versions.
+func (a *APISpec) isKnownVersion(name string) bool {
+	_, ok := a.VersionDefinition.Versions[name]
+	return ok || name == a.VersionDefinition.Name
 }
 
 // StripVersionPath will strip the version from the URL. The input URL

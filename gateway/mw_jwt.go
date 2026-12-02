@@ -19,7 +19,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/gorilla/mux"
 	"github.com/lonelycode/osin"
-	"github.com/ohler55/ojg/jp"
 	"github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	expmaps "golang.org/x/exp/maps"
@@ -1291,12 +1290,6 @@ func (k *JWTMiddleware) validateCustomClaimsNew(claims jwt.MapClaims) error {
 		return fmt.Errorf("error parsing claims: %w", err)
 	}
 	for claimsPath, validation := range validationRules {
-		// validate json path
-		_, err = jp.Parse([]byte(fmt.Sprintf("$.%s", claimsPath)))
-		if err != nil {
-			return fmt.Errorf("invalid claim path: %s", claimsPath)
-		}
-
 		result := gjson.Get(string(claimsJson), claimsPath)
 		if !result.Exists() {
 			if validation.NonBlocking {
