@@ -25,6 +25,7 @@ import (
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/header"
+	"github.com/TykTechnologies/tyk/internal/uuid"
 	"github.com/TykTechnologies/tyk/test"
 )
 
@@ -361,43 +362,63 @@ func TestAnalyticsRawResponse_ErrorResponse(t *testing.T) {
 
 // TestAnalyticsRawResponse_CacheHit covers AC1/AC5 on both the cache miss
 // (proxied) and the cache hit (RedisCacheMiddleware) path.
+//
+// Redis is not flushed between test runs and the cache key is method + URL +
+// client IP, so the listen path (and API ID) is unique per run: otherwise an
+// entry cached by a previous run (cache_timeout=60s) would turn the "miss"
+// request into a hit. Both requests are sent by the parent test, so each
+// subtest can also be run on its own with -run.
 func TestAnalyticsRawResponse_CacheHit(t *testing.T) {
 	ts := startTT18239Test(t)
 	records := captureAnalyticsRecords(t, ts)
 
+	runID := uuid.NewHex()
+	listenPath := tt18239ListenPath + "-" + runID
+
 	ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, tt18239CORS, func(spec *APISpec) {
+		spec.APIID = "tt18239-cache-" + runID
+		spec.Proxy.ListenPath = listenPath
 		spec.CacheOptions.EnableCache = true
 		spec.CacheOptions.CacheAllSafeRequests = true
 		spec.CacheOptions.CacheTimeout = 60
 	}))
 
-	for _, tc := range []struct {
-		name   string
-		cached bool
-	}{
+	type step struct {
+		name     string
+		cached   bool
+		resp     *http.Response
+		recorded *http.Response
+	}
+
+	steps := []*step{
 		{name: "cache miss (proxied)", cached: false},
 		{name: "cache hit", cached: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			records.reset()
+	}
 
-			resp, err := ts.Run(t, test.TestCase{
-				Path:    tt18239ListenPath,
-				Headers: originHeaders(),
-				Code:    http.StatusOK,
-			})
-			require.NoError(t, err)
+	for _, s := range steps {
+		records.reset()
 
-			if tc.cached {
-				require.Equal(t, "1", resp.Header.Get(cachedResponseHeader), "precondition: response must come from cache")
+		resp, err := ts.Run(t, test.TestCase{
+			Path:    listenPath,
+			Headers: originHeaders(),
+			Code:    http.StatusOK,
+		})
+		require.NoError(t, err, s.name)
+
+		s.resp = resp
+		s.recorded = recordedResponse(t, records.waitForSingle(t))
+	}
+
+	for _, s := range steps {
+		t.Run(s.name, func(t *testing.T) {
+			if s.cached {
+				require.Equal(t, "1", s.resp.Header.Get(cachedResponseHeader), "precondition: response must come from cache")
 			} else {
-				require.Empty(t, resp.Header.Get(cachedResponseHeader), "precondition: response must not come from cache")
+				require.Empty(t, s.resp.Header.Get(cachedResponseHeader), "precondition: response must not come from cache")
 			}
 
-			recorded := recordedResponse(t, records.waitForSingle(t))
-
-			assertHeaderRecorded(t, "Access-Control-Allow-Origin", resp.Header, recorded.Header)
-			assertRecordedHeadersMatchClient(t, resp.Header, recorded.Header)
+			assertHeaderRecorded(t, "Access-Control-Allow-Origin", s.resp.Header, s.recorded.Header)
+			assertRecordedHeadersMatchClient(t, s.resp.Header, s.recorded.Header)
 		})
 	}
 }
