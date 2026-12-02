@@ -132,6 +132,18 @@ func (e *ErrorHandler) handleErrorExtended(w http.ResponseWriter, r *http.Reques
 			response = e.writeTemplateErrorResponse(ew, r, errMsg, errCode)
 		}
 	}
+
+	// recordedResponse is the response serialized into the analytics
+	// RawResponse. When the error response was already written by a middleware
+	// (writeResponse=false, e.g. a Go plugin rejecting the request), it is the
+	// response that middleware sent, not the empty placeholder. response itself is
+	// left untouched as it is used for the access log and metrics.
+	recordedResponse := response
+	if !writeResponse {
+		if sent := sentErrorResponse.Get(r); sent != nil {
+			recordedResponse = sent
+		}
+	}
 	if rpcCode := ctxGetJSONRPCErrorCode(r); e.Spec.IsMCP() && rpcCode != 0 {
 		e.Logger().WithField("jsonrpc_error_code", rpcCode).
 			WithField("api_id", e.Spec.APIID).
@@ -261,7 +273,7 @@ func (e *ErrorHandler) handleErrorExtended(w http.ResponseWriter, r *http.Reques
 			rawRequest = getRawRequest(r, e.Spec)
 
 			var wireFormatRes bytes.Buffer
-			_ = writeRawResponse(&wireFormatRes, response, sentHeader.Header())
+			_ = writeRawResponse(&wireFormatRes, recordedResponse, sentHeader.Header())
 			rawResponse = base64.StdEncoding.EncodeToString(wireFormatRes.Bytes())
 
 		}
