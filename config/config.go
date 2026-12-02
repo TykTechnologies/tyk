@@ -1533,6 +1533,12 @@ type Config struct {
 	// Not recommended: any website can then open a WebSocket to these APIs through a visitor's browser and read the responses.
 	// To allow a browser client, add its origin to the API's CORS allowed origins instead.
 	AllowUnsafeWebSocketOrigin bool `json:"allow_unsafe_websocket_origin"`
+
+	// AllowUnsafeNoEnvPrefix makes env:// references in API definitions read the environment variable named in the reference, with no prefix (default: false).
+	// By default, env://NAME in an API definition reads TYK_SECRET_NAME through the env KV store, the same as env:// in this file and $kv{env:NAME}.
+	// It exists for compatibility with API definitions that refer to variables without the TYK_SECRET_ prefix. It changes only env:// in API definitions; env:// in this file and $kv{env:...} keep using the env KV store.
+	// Not recommended: anyone who can write an API definition can then read any environment variable of the Gateway process. Rename the variables to TYK_SECRET_<NAME> instead.
+	AllowUnsafeNoEnvPrefix bool `json:"allow_unsafe_no_env_prefix"`
 }
 
 // LabsConfig include config for streaming
