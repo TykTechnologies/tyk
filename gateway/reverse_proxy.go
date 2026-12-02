@@ -1709,11 +1709,25 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 	// which copies res.Header into rw.Header.
 	augmentMCPWWWAuthenticate(res, logreq, p.TykAPISpec)
 
-	p.HandleResponse(rw, res, ses)
-	return ProxyResponse{UpstreamLatency: upstreamLatency, Response: inres}
+	// Only snapshot the headers sent to the client when the response is going
+	// to be recorded in detail (withCache is false for streaming responses,
+	// which are never recorded in detail).
+	snapshotSentHeader := withCache && recordDetail(req, p.TykAPISpec)
+	sentHeader, _ := p.handleResponse(rw, res, ses, snapshotSentHeader)
+
+	return ProxyResponse{UpstreamLatency: upstreamLatency, Response: inres, sentHeader: sentHeader}
 }
 
 func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response, ses *user.SessionState) error {
+	_, err := p.handleResponse(rw, res, ses, false)
+	return err
+}
+
+// handleResponse writes res to rw. When snapshotSentHeader is true, it returns a
+// snapshot of rw.Header() taken right before the headers are written to the
+// client, i.e. the upstream headers merged with the headers set on rw by
+// request-phase middleware. The snapshot is used for analytics (TT-18239).
+func (p *ReverseProxy) handleResponse(rw http.ResponseWriter, res *http.Response, ses *user.SessionState, snapshotSentHeader bool) (http.Header, error) {
 	// Remove hop-by-hop headers listed in the
 	// "Connection" header of the response.
 	if c := res.Header.Get(header.Connection); c != "" {
@@ -1747,6 +1761,11 @@ func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response
 		rw.Header().Add("Trailer", strings.Join(trailerKeys, ", "))
 	}
 
+	var sentHeader http.Header
+	if snapshotSentHeader {
+		sentHeader = rw.Header().Clone()
+	}
+
 	// do not write on a hijacked connection
 	if res.StatusCode != http.StatusSwitchingProtocols {
 		rw.WriteHeader(res.StatusCode)
@@ -1775,7 +1794,7 @@ func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response
 
 	if len(res.Trailer) == announcedTrailers {
 		copyHeader(rw.Header(), res.Trailer, p.Gw.GetConfig().IgnoreCanonicalMIMEHeaderKey)
-		return nil
+		return sentHeader, nil
 	}
 
 	for k, vv := range res.Trailer {
@@ -1784,7 +1803,7 @@ func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response
 			rw.Header().Add(k, v)
 		}
 	}
-	return nil
+	return sentHeader, nil
 }
 
 // flushInterval returns the p.FlushInterval value, conditionally

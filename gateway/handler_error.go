@@ -107,21 +107,29 @@ func (e *ErrorHandler) handleErrorExtended(w http.ResponseWriter, r *http.Reques
 	response := &http.Response{}
 	errMsg := err.Error()
 
+	// sentHeader captures the headers actually written to the client, which
+	// include headers set by middleware that ran before the error (CORS, plugin
+	// headers, override headers, ...). Used for the analytics RawResponse.
+	var sentHeader *sentHeaderRecorder
+
 	if writeResponse {
 		var toResp internalerrors.ToResponseWriter
 
+		var ew http.ResponseWriter
+		ew, sentHeader = captureSentHeader(w, r, e.Spec)
+
 		if e.Spec.IsMCP() && e.shouldWriteJSONRPCError(r) {
-			response = e.writeJSONRPCErrorResponse(w, r, errMsg, errCode)
-		} else if resp := e.tryWriteOverride(w, r, errMsg, errCode); resp != nil {
+			response = e.writeJSONRPCErrorResponse(ew, r, errMsg, errCode)
+		} else if resp := e.tryWriteOverride(ew, r, errMsg, errCode); resp != nil {
 			response = resp
 		} else if errors.As(err, &toResp) {
-			if resp, err := writeToResponse(toResp, w, errCode); err != nil {
+			if resp, err := writeToResponse(toResp, ew, errCode); err != nil {
 				log.WithError(err).Error("Failed to write response to self write object")
 			} else {
 				response = resp
 			}
 		} else {
-			response = e.writeTemplateErrorResponse(w, r, errMsg, errCode)
+			response = e.writeTemplateErrorResponse(ew, r, errMsg, errCode)
 		}
 	}
 	if rpcCode := ctxGetJSONRPCErrorCode(r); e.Spec.IsMCP() && rpcCode != 0 {
@@ -253,7 +261,7 @@ func (e *ErrorHandler) handleErrorExtended(w http.ResponseWriter, r *http.Reques
 			rawRequest = getRawRequest(r, e.Spec)
 
 			var wireFormatRes bytes.Buffer
-			response.Write(&wireFormatRes)
+			_ = writeRawResponse(&wireFormatRes, response, sentHeader.Header())
 			rawResponse = base64.StdEncoding.EncodeToString(wireFormatRes.Bytes())
 
 		}

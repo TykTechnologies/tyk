@@ -35,6 +35,14 @@ type ProxyResponse struct {
 	// UpstreamLatency the time it takes to do roundtrip to upstream. Total time
 	// taken for the gateway to receive response from upstream host.
 	UpstreamLatency time.Duration
+
+	// sentHeader is a snapshot of the response headers exactly as they were
+	// written to the client (upstream headers merged with headers set on the
+	// ResponseWriter by request-phase middleware, e.g. CORS, version/expiry
+	// headers, rate limit headers or custom plugins). It is only populated when
+	// the response is recorded in detail and is used for the analytics
+	// RawResponse, so the recorded headers match the ones the client received.
+	sentHeader http.Header
 }
 
 type ReturningHttpHandler interface {
@@ -200,6 +208,14 @@ func (s *SuccessHandler) addTraceIDTag(reqCtx context.Context, tags []string) []
 }
 
 func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, code int, responseCopy *http.Response, cached bool) {
+	s.recordHit(r, timing, code, responseCopy, cached, nil)
+}
+
+// recordHit records the analytics hit. When sentHeader is not nil it is used as
+// the header set of the recorded RawResponse instead of responseCopy.Header, so
+// the recorded response reflects the headers that were sent to the client.
+// responseCopy itself is never modified with sentHeader.
+func (s *SuccessHandler) recordHit(r *http.Request, timing analytics.Latency, code int, responseCopy *http.Response, cached bool, sentHeader http.Header) {
 
 	if s.Spec.DoNotTrack || ctxGetDoNotTrack(r) {
 		return
@@ -270,7 +286,7 @@ func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, co
 
 				// Get the wire format representation
 				var wireFormatRes bytes.Buffer
-				responseCopy.Write(&wireFormatRes)
+				_ = writeRawResponse(&wireFormatRes, responseCopy, sentHeader)
 				responseCopy.Body = ioutil.NopCloser(bytes.NewBuffer(responseContent))
 				rawResponse = base64.StdEncoding.EncodeToString(wireFormatRes.Bytes())
 			}
@@ -448,7 +464,7 @@ func (s *SuccessHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) *http
 
 		s.classifyUpstreamError(r, resp.Response.StatusCode)
 
-		s.RecordHit(r, latency, resp.Response.StatusCode, resp.Response, false)
+		s.recordHit(r, latency, resp.Response.StatusCode, resp.Response, false, resp.sentHeader)
 		s.RecordAccessLog(r, resp.Response, latency)
 
 		s.Base().RecordMetrics(w, r, resp.Response.StatusCode, latency, resp.Response)
@@ -496,7 +512,7 @@ func (s *SuccessHandler) ServeHTTPWithCache(w http.ResponseWriter, r *http.Reque
 
 		s.classifyUpstreamError(r, inRes.Response.StatusCode)
 
-		s.RecordHit(r, latency, inRes.Response.StatusCode, inRes.Response, false)
+		s.recordHit(r, latency, inRes.Response.StatusCode, inRes.Response, false, inRes.sentHeader)
 		s.RecordAccessLog(r, inRes.Response, latency)
 
 		s.Base().RecordMetrics(w, r, inRes.Response.StatusCode, latency, inRes.Response)
