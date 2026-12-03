@@ -1239,6 +1239,9 @@ func TestGateway_cacheClose(t *testing.T) {
 	if gw.SessionCache == nil {
 		t.Error("SessionCache should be initialized")
 	}
+	if gw.OrgSessionCache == nil {
+		t.Error("OrgSessionCache should be initialized")
+	}
 
 	// Call cacheClose
 	gw.cacheClose()

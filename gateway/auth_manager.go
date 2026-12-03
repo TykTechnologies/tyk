@@ -104,13 +104,20 @@ func (b *DefaultSessionManager) deleteRawKeysWithAllowanceScope(store storage.Ha
 	}
 }
 
+// evictCachedSession removes a key or organisation session from the local caches,
+// so every invalidation that reached an organisation session before still does.
+func (gw *Gateway) evictCachedSession(key string) {
+	gw.SessionCache.Delete(key)
+	gw.OrgSessionCache.Delete(key)
+}
+
 func (b *DefaultSessionManager) clearCacheForKey(keyName string, hashed bool) {
 	cacheKey := keyName
 	if !hashed {
 		cacheKey = storage.HashKey(keyName, b.Gw.GetConfig().HashKeys)
 	}
 	// Delete gateway's cache immediately
-	b.Gw.SessionCache.Delete(cacheKey)
+	b.Gw.evictCachedSession(cacheKey)
 
 	// Notify gateways in cluster to flush cache
 	n := Notification{
