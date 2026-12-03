@@ -33,13 +33,12 @@ const (
 
 // mcpASProxyBaseURL builds the public URL Tyk advertises as the
 // authorization server in a mirrored PRM doc. It is per-API so each MCP
-// proxy gets its own scope under the gateway root.
+// proxy gets its own scope under the gateway root. It uses the origin the
+// Origin middleware and the broker validate, so it stays HTTPS behind a
+// TLS-terminating proxy; MCP clients refuse to send credentials to a
+// non-HTTPS token endpoint.
 func mcpASProxyBaseURL(r *http.Request, spec *APISpec) string {
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.URL.Scheme, "https") {
-		scheme = "https"
-	}
-	return fmt.Sprintf("%s://%s%s%s", scheme, r.Host, mcpASProxyPathPrefix, spec.APIID)
+	return advertisedOriginForSpec(r, spec) + mcpASProxyPathPrefix + spec.APIID
 }
 
 // upstreamResourceURL is the canonical URL the AS knows the resource by.
