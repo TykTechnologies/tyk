@@ -14,7 +14,7 @@
 # Run it from the repository root (the build context is the whole repo).
 
 ARG GO_VERSION=1.26.5
-ARG BASE_IMAGE=tykio/tyk-gateway-ee:latest
+ARG BASE_IMAGE=tykio/tyk-gateway-ee:v5.11
 
 FROM golang:${GO_VERSION}-trixie AS build
 
