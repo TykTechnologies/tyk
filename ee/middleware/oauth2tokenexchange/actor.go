@@ -149,6 +149,11 @@ func actorHeaderSettings(h *oas.OAuth2ActorHeader) (name string, strip, required
 // getOrAcquireActorTokenViaCC returns a cached CC actor token or runs the CC
 // flow against the configured endpoint. Concurrent first-misses for the same
 // key are coalesced via singleflight.
+//
+// The key carries no subject, so one fetch serves every caller of the provider.
+// It therefore runs detached from any single caller's request, bounded by the
+// IdP timeout: a caller whose request is cancelled stops waiting and gets its
+// own context error, but cannot cancel the fetch the other callers share.
 func (m *Middleware) getOrAcquireActorTokenViaCC(ctx context.Context, cc *oas.OAuth2ActorClientCredentials, timeout tyktime.ReadableDuration, providerName string) (string, error) {
 	key := oauth2common.ActorCacheKey(cc.TokenEndpoint, cc.ClientID, cc.ClientSecret, cc.Scopes)
 	if m.actorCache != nil {
@@ -160,19 +165,28 @@ func (m *Middleware) getOrAcquireActorTokenViaCC(ctx context.Context, cc *oas.OA
 		}
 	}
 	start := time.Now()
-	v, err, _ := m.actorSF.Do(key, func() (interface{}, error) {
+	ch := m.actorSF.DoChan(key, func() (interface{}, error) {
 		if m.actorCache != nil {
 			if cached, ok := m.actorCache.get(key); ok {
 				return cached, nil
 			}
 		}
-		return m.fetchActorTokenViaCC(ctx, cc, key, timeout)
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), EffectiveIdPTimeout(time.Duration(timeout)))
+		defer cancel()
+		return m.fetchActorTokenViaCC(fetchCtx, cc, key, timeout)
 	})
-	m.recordActor(ctx, providerName, time.Since(start), err)
-	if err != nil {
-		return "", err
+	select {
+	case res := <-ch:
+		m.recordActor(ctx, providerName, time.Since(start), res.Err)
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Val.(string), nil
+	case <-ctx.Done():
+		// This caller gave up; the shared fetch carries on for the others. Not
+		// recorded as an acquisition: the IdP did not fail.
+		return "", ctx.Err()
 	}
-	return v.(string), nil
 }
 
 // recordActor records one client-credentials actor-token acquisition on the
@@ -191,7 +205,8 @@ func (m *Middleware) recordActor(ctx context.Context, providerName string, dur t
 }
 
 // fetchActorTokenViaCC performs the CC HTTP call and populates the cache. ctx
-// is the inbound request context — a cancelled inbound request cancels this too.
+// is the shared fetch context from getOrAcquireActorTokenViaCC, not a caller's
+// request context.
 func (m *Middleware) fetchActorTokenViaCC(ctx context.Context, cc *oas.OAuth2ActorClientCredentials, cacheKey string, timeout tyktime.ReadableDuration) (string, error) {
 	form := url.Values{}
 	form.Set(oas.OAuth2FormGrantType, oas.OAuth2GrantTypeClientCredentials)

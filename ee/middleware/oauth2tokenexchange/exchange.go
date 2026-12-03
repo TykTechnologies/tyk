@@ -116,24 +116,42 @@ func subjectIDFromState(st *oauth2common.State) string {
 
 // inboundRemaining returns how long the inbound token has left, or 0 if unknown.
 func inboundRemaining(st *oauth2common.State) time.Duration {
-	expVal, ok := st.Claims[oas.OAuth2ClaimExp]
-	if !ok {
-		return 0
+	remaining, _ := expRemaining(st.Claims)
+	return remaining
+}
+
+// actorRemaining returns how long a JWT actor token has left, and whether that
+// is known: false when there is no actor token or it is not a JWT with an exp
+// claim (an opaque token's lifetime cannot be read). An expired token reports
+// 0 and true.
+func actorRemaining(actorToken string) (time.Duration, bool) {
+	if actorToken == "" {
+		return 0, false
 	}
+	claims, err := oauth2common.ParseUnverifiedClaims(actorToken)
+	if err != nil {
+		return 0, false
+	}
+	return expRemaining(claims)
+}
+
+// expRemaining returns the time left until the claims' exp, clamped at 0, and
+// whether exp was present as a number.
+func expRemaining(claims map[string]interface{}) (time.Duration, bool) {
 	var expUnix int64
-	switch v := expVal.(type) {
+	switch v := claims[oas.OAuth2ClaimExp].(type) {
 	case float64:
 		expUnix = int64(v)
 	case int64:
 		expUnix = v
 	default:
-		return 0
+		return 0, false
 	}
 	remaining := time.Until(time.Unix(expUnix, 0))
-	if remaining <= 0 {
-		return 0
+	if remaining < 0 {
+		remaining = 0
 	}
-	return remaining
+	return remaining, true
 }
 
 // fetchExchangedToken returns an exchanged token, using the cache when configured
@@ -193,7 +211,14 @@ func (m *Middleware) fetchExchangedToken(r *http.Request, st *oauth2common.State
 		if fetchErr != nil {
 			return "", 0, fetchErr
 		}
-		return tok, cacheTTL(provider.Cache, expiresIn, inboundRemaining(st)), nil
+		ttl := cacheTTL(provider.Cache, expiresIn, inboundRemaining(st))
+		// The entry is keyed by the actor, so it must not outlive the actor
+		// token: a replay with an expired actor token would otherwise be a
+		// cache hit the IdP never sees.
+		if remaining, ok := actorRemaining(actorToken); ok {
+			ttl = min(ttl, remaining-safetyMargin(provider.Cache))
+		}
+		return tok, ttl, nil
 	})
 	if err != nil {
 		return "", false, err
@@ -213,14 +238,19 @@ func (m *Middleware) fetchExchangedToken(r *http.Request, st *oauth2common.State
 // cacheTTL derives the cache entry lifetime for the provider's cache mode,
 // defaulting the safety margin when none is configured.
 func cacheTTL(cache *oas.OAuth2ExchangeCache, expiresIn, inboundRemaining time.Duration) time.Duration {
-	safetyMargin := time.Duration(cache.SafetyMargin)
-	if safetyMargin == 0 {
-		safetyMargin = oauth2common.DefaultSafetyMargin
-	}
+	margin := safetyMargin(cache)
 	if cache.Mode == oas.OAuth2CacheModeStatic {
-		return oauth2common.StaticTTL(time.Duration(cache.Timeout), expiresIn, safetyMargin)
+		return oauth2common.StaticTTL(time.Duration(cache.Timeout), expiresIn, margin)
 	}
-	return oauth2common.DerivedTTL(expiresIn, inboundRemaining, time.Duration(cache.MaxTimeout), safetyMargin)
+	return oauth2common.DerivedTTL(expiresIn, inboundRemaining, time.Duration(cache.MaxTimeout), margin)
+}
+
+// safetyMargin is the configured cache safety margin, or the default.
+func safetyMargin(cache *oas.OAuth2ExchangeCache) time.Duration {
+	if m := time.Duration(cache.SafetyMargin); m != 0 {
+		return m
+	}
+	return oauth2common.DefaultSafetyMargin
 }
 
 // findActivePrimitive returns the primitive with the given name and active exchange
