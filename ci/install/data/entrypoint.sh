@@ -15,13 +15,10 @@ if [[ -z "${TYK_GW_SECRET}" ]]; then
   echo "*                                REFER TO IMAGE README FOR MORE INFO                                         *"
   echo "**************************************************************************************************************"
   echo ""
-  export TYK_GW_SECRET=$(cat $TYKCONF | jq -r .secret)
+  export TYK_GW_SECRET=$(jq -r '.secret // empty' "$TYKCONF")
 fi
 
-# If no secret found in tyk.conf, will use default license
-if [[ -z "${TYK_GW_SECRET}" ]]; then
-  export TYK_GW_SECRET=352d20ee67be67f6340b4c0605b044b7
-fi
+# With no secret set, the Gateway refuses to start and says how to set one.
 
 cd /opt/tyk-gateway/
 ./tyk --conf=${TYKCONF}

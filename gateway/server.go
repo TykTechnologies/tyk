@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -1025,9 +1026,14 @@ func (gw *Gateway) loadControlAPIEndpoints(muxer *mux.Router) {
 // never be made public!
 func (gw *Gateway) checkIsAPIOwner(next http.Handler) http.Handler {
 	secret := gw.GetConfig().Secret
+	// A secret that fails validateSecret must never authorise a request: an
+	// empty one would match a missing header, and the published default is
+	// known to anyone. Startup already refuses both; this is defence in depth
+	// for paths that skip that check, such as tests and embedders.
+	secretUsable := validateSecret(config.Config{Secret: secret}) == nil
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tykAuthKey := r.Header.Get(header.XTykAuthorization)
-		if tykAuthKey != secret {
+		if !secretUsable || subtle.ConstantTimeCompare([]byte(tykAuthKey), []byte(secret)) != 1 {
 			// Error
 			mainLog.Warning("Attempted administrative access with invalid or missing key!")
 
@@ -1870,6 +1876,11 @@ func (gw *Gateway) initSystem() error {
 		if err := gw.afterConfSetup(); err != nil {
 			log.WithError(err).Fatal("Could not complete configuration setup.")
 		}
+
+		// Checked after afterConfSetup so env:// and other KV references are resolved.
+		if err := validateSecret(gw.GetConfig()); err != nil {
+			return err
+		}
 	}
 
 	overrideTykErrors(gw)
@@ -2021,6 +2032,35 @@ func writePIDFile(file string) error {
 	}
 	pid := getPID()
 	return ioutil.WriteFile(file, []byte(pid), 0600)
+}
+
+// errNoSecret stops startup when no Gateway secret is configured. The secret is
+// the only credential for the Control API, so without one it cannot be secured.
+var errNoSecret = errors.New("the Gateway secret is empty: set TYK_GW_SECRET (or \"secret\" in tyk.conf, " +
+	"and check that any env:// or other reference it uses resolves) to a strong value, and the same value in the " +
+	"Dashboard's tyk_api_config.secret if a Dashboard manages this Gateway. " +
+	"The Gateway will not start without it, because the Control API (/tyk/*) cannot authenticate callers")
+
+// errPublishedDefaultSecret stops startup when the Gateway secret is the one published in example
+// configurations, which gives anyone who can reach the Control API full access.
+var errPublishedDefaultSecret = errors.New("the Gateway secret is the published default value: set TYK_GW_SECRET " +
+	"(or \"secret\" in tyk.conf) to your own strong value, and the same value in the Dashboard's " +
+	"tyk_api_config.secret if a Dashboard manages this Gateway. The Gateway will not start with the published " +
+	"default, because anyone can use it to call the Control API (/tyk/*). Changing the secret also affects data " +
+	"encrypted with it: if security.private_certificate_encoding_secret is not set, first set it to the old value on " +
+	"the Gateway (and on the Dashboard, if its tyk_api_config.secret was the old value), or stored certificates can " +
+	"no longer be read. MCP OAuth broker grants and Data Plane RPC backups made with the old secret are not kept")
+
+// validateSecret returns errNoSecret when the resolved Gateway secret is empty or only
+// whitespace, which anyone could guess, and errPublishedDefaultSecret when it is the published default.
+func validateSecret(conf config.Config) error {
+	if strings.TrimSpace(conf.Secret) == "" {
+		return errNoSecret
+	}
+	if conf.Secret == config.PublishedDefaultSecret {
+		return errPublishedDefaultSecret
+	}
+	return nil
 }
 
 // afterConfSetup takes care of non-sensical config values (such as zero
