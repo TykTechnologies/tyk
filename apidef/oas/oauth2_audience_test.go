@@ -1,6 +1,7 @@
 package oas
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -146,4 +147,156 @@ func TestValidateOAuth2Schemes_Audience_AcceptedConfigurations(t *testing.T) {
 		s := withMiddleware(newOAuth2WithTokenExchange("corpOAuth", te), activeExchangeOp(""))
 		assert.NoError(t, s.ValidateOAuth2Schemes())
 	})
+}
+
+func TestIsResourceIndicator(t *testing.T) {
+	tests := []struct {
+		in   string
+		want bool
+	}{
+		{"https://orders.example.com", true},
+		{"https://orders.example.com/v1?x=1", true},
+		{"api://orders", false},
+		{"urn:example:orders", false},
+		{"api:orders", false},
+		{"localhost:8080", false},
+		{"system:serviceaccount:ns:sa", false},
+		{"00000002-0000-0000-c000-000000000000", false},
+		{"abc123", false},
+		{"/relative/path", false},
+		{"https://orders.example.com#frag", false},
+		{"https://orders.example.com#", false},
+		{"HTTPS://orders.example.com", true},
+		{"https:", false},
+		{"https://", false},
+		{"https:///path", false},
+		{"x:", false},
+		{"urn:a urn:b", false},
+		{"https://x/a b", false},
+		{"https://x/\ta", false},
+		{"", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsResourceIndicator(tc.in))
+		})
+	}
+}
+
+func TestIsValidResourceValue(t *testing.T) {
+	tests := []struct {
+		in   string
+		want bool
+	}{
+		{"https://orders.example.com", true},
+		{"api://orders", true},
+		{"urn:example:orders", true},
+		{"00000002-0000-0000-c000-000000000000", true},
+		{"orders", true},
+		{"", false},
+		{"https://orders.example.com#frag", false},
+		{"urn:a urn:b", false},
+		{"a\tb", false},
+		{"a\u00a0b", false},
+		{"a\x7fb", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsValidResourceValue(tc.in))
+		})
+	}
+}
+
+func TestValidateOAuth2Schemes_Resources(t *testing.T) {
+	validate := func(provider OAuth2TokenExchangeProvider, mw *Middleware) error {
+		te := &OAuth2TokenExchange{Enabled: true, Providers: []OAuth2TokenExchangeProvider{provider}}
+		s := newOAuth2WithTokenExchange("corpOAuth", te)
+		if mw != nil {
+			s = withMiddleware(s, mw)
+		}
+		return s.ValidateOAuth2Schemes()
+	}
+	opWithResources := func(resources ...string) *Middleware {
+		mw := activeExchangeOp("abc123")
+		mw.Operations["getOrders"].Exchange.Resources = resources
+		return mw
+	}
+	enabled := true
+	mcpWithResources := func(resources ...string) *Middleware {
+		return &Middleware{McpTools: MCPPrimitives{
+			"searchOrders": &MCPPrimitive{Operation: Operation{Exchange: &OAuth2Exchange{Enabled: &enabled, Audience: "abc123", Resources: resources}}},
+		}}
+	}
+	defaultTarget := func(resources ...string) *OAuth2DefaultTarget {
+		return &OAuth2DefaultTarget{Audience: "abc123", Resources: resources}
+	}
+
+	t.Run("accepted", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			provider OAuth2TokenExchangeProvider
+			mw       *Middleware
+		}{
+			{"provider default list", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("https://orders.example.com", "api://orders", "urn:example:orders")), nil},
+			{"provider default non-URI application ID", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("00000002-0000-0000-c000-000000000000")), nil},
+			{"operation list", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), opWithResources("https://orders.example.com")},
+			{"MCP primitive list", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), mcpWithResources("https://orders.example.com")},
+			{"relative operation value is sent as configured", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), opWithResources("orders")},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.NoError(t, validate(tc.provider, tc.mw))
+			})
+		}
+
+		t.Run("operation list beside a jwt-bearer and an RFC 8693 provider", func(t *testing.T) {
+			te := &OAuth2TokenExchange{Enabled: true, Providers: []OAuth2TokenExchangeProvider{
+				exchangeProvider("bearer", OAuth2ProviderGrantJWTBearer, nil),
+				exchangeProvider("rfc8693", OAuth2ProviderGrantTokenExchange, defaultTarget()),
+			}}
+			s := withMiddleware(newOAuth2WithTokenExchange("corpOAuth", te), opWithResources("https://orders.example.com"))
+			assert.NoError(t, s.ValidateOAuth2Schemes())
+		})
+	})
+
+	t.Run("rejected", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			provider OAuth2TokenExchangeProvider
+			mw       *Middleware
+			wantErr  string
+		}{
+			{"provider value with whitespace", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("urn:a urn:b")), nil, `defaultTarget.resources entry "urn:a urn:b"`},
+			{"provider value with a fragment", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("https://orders.example.com#x")), nil, "a fragment"},
+			{"empty provider value", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget("")), nil, `defaultTarget.resources entry ""`},
+			{"jwt-bearer provider with resources", exchangeProvider("p", OAuth2ProviderGrantJWTBearer, defaultTarget("https://orders.example.com")), nil, "remove defaultTarget.resources"},
+			{"empty operation value", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), opWithResources(""), `exchange on "getOrders" resources entry ""`},
+			{"operation list when every provider is jwt-bearer", exchangeProvider("p", OAuth2ProviderGrantJWTBearer, nil), opWithResources("https://orders.example.com"), `exchange on "getOrders" sets resources, but every tokenExchange provider uses the "jwt-bearer" grant`},
+			{"MCP primitive list when every provider is jwt-bearer", exchangeProvider("p", OAuth2ProviderGrantJWTBearer, nil), mcpWithResources("https://orders.example.com"), `exchange on "searchOrders" sets resources`},
+			{"MCP primitive value with a fragment", exchangeProvider("p", OAuth2ProviderGrantTokenExchange, defaultTarget()), mcpWithResources("api://orders#tool"), `exchange on "searchOrders"`},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				err := validate(tc.provider, tc.mw)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), `oauth2 scheme "corpOAuth"`)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+}
+
+func TestOAuth2Exchange_RoundTripPreservesResources(t *testing.T) {
+	in := OAuth2TokenExchangeProvider{DefaultTarget: &OAuth2DefaultTarget{Audience: "abc123", Resources: []string{"https://a", "https://b"}}}
+	b, err := json.Marshal(in)
+	require.NoError(t, err)
+	assert.Contains(t, string(b), `"resources":["https://a","https://b"]`)
+
+	var out OAuth2TokenExchangeProvider
+	require.NoError(t, json.Unmarshal(b, &out))
+	assert.Equal(t, in.DefaultTarget.Resources, out.DefaultTarget.Resources)
+
+	b, err = json.Marshal(OAuth2Exchange{Audience: "abc123"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), "resources")
 }

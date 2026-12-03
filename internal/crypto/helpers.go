@@ -18,6 +18,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -98,7 +99,10 @@ func GenServerCertificate() ([]byte, []byte, []byte, tls.Certificate) {
 	return certPem, privPem, combinedPEM, cert
 }
 
-// ValidateRequestCerts validates client TLS certificates against a list of allowed certificates configured in API definition.
+// ValidateRequestCerts validates the client TLS certificate against a list of allowed certificates configured in API definition.
+// Only the first certificate the client presents is checked, because it is the only one the client proved it owns
+// in the TLS handshake. It is allowed when it is pinned in certs, or when it chains to a CA in certs for client
+// authentication; the other presented certificates are used only as intermediates for that chain.
 // It returns an error if TLS is not enabled, the client certificate is missing, or if it is not allowed or expired.
 func ValidateRequestCerts(r *http.Request, certs []*tls.Certificate) error {
 	if r.TLS == nil {
@@ -109,48 +113,81 @@ func ValidateRequestCerts(r *http.Request, certs []*tls.Certificate) error {
 		return ErrTlsRequired
 	}
 
-	// Loop through r.TLS.PeerCertificates to add intermediate CA certificates to the allow list.
-	for _, peerCertificate := range r.TLS.PeerCertificates {
-		certID := HexSHA256(peerCertificate.Raw)
+	clientCert := r.TLS.PeerCertificates[0]
+	certID := HexSHA256(clientCert.Raw)
 
-		for _, cert := range certs {
-			// In case a cert can't be parsed or is invalid,
-			// it will be present in the cert list as 'nil'
-			if cert == nil {
-				// Invalid cert, continue to next one
-				continue
-			}
+	var allowedCAs []*x509.Certificate
 
-			if cert.Leaf.IsCA && verifyCertAgainstCA(cert, peerCertificate) == nil {
-				return nil
-			}
+	for _, cert := range certs {
+		// In case a cert can't be parsed or is invalid,
+		// it will be present in the cert list as 'nil'
+		if cert == nil {
+			continue
+		}
 
-			// Extensions[0] contains cache of certificate SHA256
-			if string(cert.Leaf.Extensions[0].Value) == certID {
-				if time.Now().After(cert.Leaf.NotAfter) {
-					return ErrCertExpired
-				}
-				// Happy flow, we matched a certificate
-				return nil
+		// Extensions[0] contains cache of certificate SHA256. For a stored certificate chain it holds the
+		// last certificate's fingerprint, so the chain's first certificate is also compared directly.
+		pinned := string(cert.Leaf.Extensions[0].Value) == certID ||
+			(len(cert.Certificate) > 1 && bytes.Equal(cert.Certificate[0], clientCert.Raw))
+
+		if pinned {
+			if time.Now().After(cert.Leaf.NotAfter) {
+				return ErrCertExpired
 			}
+			// Happy flow, we matched a certificate
+			return nil
+		}
+
+		if cert.Leaf.IsCA {
+			allowedCAs = append(allowedCAs, cert.Leaf)
+			// An entry that starts with a CA is a CA bundle, so every CA in it is allowed. An entry that starts
+			// with a client certificate pins that certificate only, and the CA stored after it is not trusted.
+			allowedCAs = appendCACertificates(allowedCAs, cert.Certificate[1:])
 		}
 	}
 
-	return errors.New("Certificate with SHA256 " + HexSHA256(r.TLS.PeerCertificates[0].Raw) + " not allowed")
-}
-
-func verifyCertAgainstCA(caCert *tls.Certificate, peerCert *x509.Certificate) error {
-	// Create a certificate pool and add the CA certificate to it
-	roots := x509.NewCertPool()
-	roots.AddCert(caCert.Leaf)
-
-	// Create a verification options struct
-	opts := x509.VerifyOptions{
-		Roots: roots,
+	if len(allowedCAs) > 0 && verifyClientCertChain(clientCert, r.TLS.PeerCertificates[1:], allowedCAs) == nil {
+		return nil
 	}
 
-	// Verify the client certificate
-	_, err := peerCert.Verify(opts)
+	return errors.New("Certificate with SHA256 " + certID + " not allowed")
+}
+
+// appendCACertificates appends the CA certificates in rawCerts to cas. Certificates that are not CAs,
+// or that cannot be parsed, are skipped.
+func appendCACertificates(cas []*x509.Certificate, rawCerts [][]byte) []*x509.Certificate {
+	for _, raw := range rawCerts {
+		cert, err := x509.ParseCertificate(raw)
+		if err == nil && cert.IsCA {
+			cas = append(cas, cert)
+		}
+	}
+
+	return cas
+}
+
+// verifyClientCertChain verifies that clientCert chains to one of allowedCAs for client authentication.
+// The presented certificates are used only to build the chain; those that are already allowed CAs are left out,
+// so that the chain is not verified twice.
+func verifyClientCertChain(clientCert *x509.Certificate, presented []*x509.Certificate, allowedCAs []*x509.Certificate) error {
+	roots := x509.NewCertPool()
+	for _, ca := range allowedCAs {
+		roots.AddCert(ca)
+	}
+
+	intermediates := x509.NewCertPool()
+	for _, cert := range presented {
+		if !slices.ContainsFunc(allowedCAs, cert.Equal) {
+			intermediates.AddCert(cert)
+		}
+	}
+
+	_, err := clientCert.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+
 	return err
 }
 

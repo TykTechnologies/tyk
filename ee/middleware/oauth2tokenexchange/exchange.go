@@ -48,6 +48,7 @@ func (m *Middleware) runExchange(r *http.Request, st *oauth2common.State) (oauth
 	}
 	out.Audience = target.Audience
 	out.Scopes = target.Scopes
+	out.Resources = target.Resources
 
 	if provider.ActorToken != nil {
 		out.ActorSource = provider.ActorToken.Source
@@ -164,6 +165,7 @@ func (m *Middleware) fetchExchangedToken(r *http.Request, st *oauth2common.State
 		APIID:          st.APIID,
 		Audience:       target.Audience,
 		Scopes:         target.Scopes,
+		Resources:      target.Resources,
 		ProviderName:   provider.Name,
 		TenantEndpoint: tenantEndpoint,
 		ActorID:        actorID,
@@ -392,7 +394,9 @@ func buildExchangeForm(provider *oas.OAuth2TokenExchangeProvider, subjectToken, 
 	}
 	if target.Audience != "" {
 		form.Set(oas.OAuth2FormAudience, target.Audience)
-		form.Set(oas.OAuth2FormResource, target.Audience)
+	}
+	for _, resource := range target.Resources {
+		form.Add(oas.OAuth2FormResource, resource)
 	}
 	if len(target.Scopes) > 0 {
 		form.Set(oas.OAuth2FormScope, strings.Join(target.Scopes, " "))

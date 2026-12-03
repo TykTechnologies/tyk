@@ -80,6 +80,7 @@ func (m *Middleware) emitObservability(ctx context.Context, st *oauth2common.Sta
 		ActorSource:        out.ActorSource,
 		ActorAzp:           out.ActorAzp,
 		DelegationObserved: delegationObserved(out.ExchangedToken),
+		Resources:          out.Resources,
 	}
 
 	m.Logger().WithFields(payload.LogFields()).Info("oauth2 token exchange")
