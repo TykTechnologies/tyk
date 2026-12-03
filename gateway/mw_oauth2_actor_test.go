@@ -37,30 +37,31 @@ func (c *capturedExchange) snapshot() (string, string) {
 // actor_token_type form fields the exchange request carried.
 func actorCapturingIdP(t *testing.T) (*httptest.Server, *capturedExchange) {
 	t.Helper()
-	cap := &capturedExchange{}
+	captured := &capturedExchange{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		cap.mu.Lock()
-		atomic.AddInt32(&cap.calls, 1)
-		cap.actorToken = r.PostForm.Get(oas.OAuth2FormActorToken)
-		cap.actorTokenType = r.PostForm.Get(oas.OAuth2FormActorTokenType)
-		cap.mu.Unlock()
+		assert.NoError(t, r.ParseForm())
+		captured.mu.Lock()
+		atomic.AddInt32(&captured.calls, 1)
+		captured.actorToken = r.PostForm.Get(oas.OAuth2FormActorToken)
+		captured.actorTokenType = r.PostForm.Get(oas.OAuth2FormActorTokenType)
+		captured.mu.Unlock()
 
 		header64 := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
 		payload64 := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://exchanged-idp","sub":"alice"}`))
 		w.Header().Set(header.ContentType, header.ApplicationJSON)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]interface{}{
 			"access_token": header64 + "." + payload64 + ".sig",
 			"expires_in":   300,
-		})
+		}))
 	}))
 	t.Cleanup(srv.Close)
-	return srv, cap
+	return srv, captured
 }
 
 // headerCapturingUpstream records every request header so a test can assert
 // the actor-token header was (or wasn't) forwarded upstream.
 type headerCapturingUpstream struct {
+	t       *testing.T
 	mu      sync.Mutex
 	headers http.Header
 }
@@ -70,7 +71,8 @@ func (u *headerCapturingUpstream) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	u.headers = r.Header.Clone()
 	u.mu.Unlock()
 	w.Header().Set(header.ContentType, header.ApplicationJSON)
-	_, _ = w.Write([]byte(`{"ok":true}`))
+	_, err := w.Write([]byte(`{"ok":true}`))
+	assert.NoError(u.t, err)
 }
 
 func (u *headerCapturingUpstream) get(key string) string {
@@ -153,8 +155,8 @@ func TestOAuth2Actor_HeaderSource_SendsActorTokenAndStrips(t *testing.T) {
 	if !oauth2BuildIsEE {
 		t.Skip("actor token is EE-only")
 	}
-	idp, cap := actorCapturingIdP(t)
-	upstream := &headerCapturingUpstream{}
+	idp, captured := actorCapturingIdP(t)
+	upstream := &headerCapturingUpstream{t: t}
 	upstreamSrv := httptest.NewServer(upstream)
 	t.Cleanup(upstreamSrv.Close)
 
@@ -177,9 +179,10 @@ func TestOAuth2Actor_HeaderSource_SendsActorTokenAndStrips(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.ReadAll(resp.Body)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
 
-	gotActor, gotType := cap.snapshot()
+	gotActor, gotType := captured.snapshot()
 	assert.Equal(t, "header-actor-token", gotActor, "the header actor token must be sent as actor_token")
 	assert.Equal(t, oas.OAuth2TokenTypeAccessToken, gotType, "actor_token_type defaults to access_token")
 	assert.Empty(t, upstream.get("X-Actor-Token"), "the actor header must be stripped from the upstream request")
@@ -192,8 +195,8 @@ func TestOAuth2Actor_HeaderRequiredMissing_401(t *testing.T) {
 	if !oauth2BuildIsEE {
 		t.Skip("actor token is EE-only")
 	}
-	idp, cap := actorCapturingIdP(t)
-	upstream := &headerCapturingUpstream{}
+	idp, captured := actorCapturingIdP(t)
+	upstream := &headerCapturingUpstream{t: t}
 	upstreamSrv := httptest.NewServer(upstream)
 	t.Cleanup(upstreamSrv.Close)
 
@@ -213,11 +216,12 @@ func TestOAuth2Actor_HeaderRequiredMissing_401(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
 
 	assert.Contains(t, resp.Header.Get(header.WWWAuthenticate), `error="invalid_token"`)
 	assert.Contains(t, string(body), "invalid_token")
-	assert.Equal(t, int32(0), atomic.LoadInt32(&cap.calls), "the exchange IdP must not be called when the required actor header is absent")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&captured.calls), "the exchange IdP must not be called when the required actor header is absent")
 }
 
 // TestOAuth2Actor_RequireMayAct_Mismatch_403 pins TC19/TC20: a subject token
@@ -227,15 +231,15 @@ func TestOAuth2Actor_RequireMayAct_Mismatch_403(t *testing.T) {
 	if !oauth2BuildIsEE {
 		t.Skip("actor token is EE-only")
 	}
-	idp, cap := actorCapturingIdP(t)
-	upstream := &headerCapturingUpstream{}
+	idp, captured := actorCapturingIdP(t)
+	upstream := &headerCapturingUpstream{t: t}
 	upstreamSrv := httptest.NewServer(upstream)
 	t.Cleanup(upstreamSrv.Close)
 
 	var actorCCCalls int32
 	actorCC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&actorCCCalls, 1)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"access_token": "cc-actor", "expires_in": 3600})
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]interface{}{"access_token": "cc-actor", "expires_in": 3600}))
 	}))
 	t.Cleanup(actorCC.Close)
 
@@ -256,9 +260,10 @@ func TestOAuth2Actor_RequireMayAct_Mismatch_403(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
 
 	assert.Contains(t, string(body), oas.OAuth2ErrActorNotAuthorized)
-	assert.Equal(t, int32(0), atomic.LoadInt32(&cap.calls), "the exchange IdP must not be called on a may_act rejection")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&captured.calls), "the exchange IdP must not be called on a may_act rejection")
 	assert.Equal(t, int32(0), atomic.LoadInt32(&actorCCCalls), "the actor-CC endpoint must not be called on a may_act rejection")
 }
