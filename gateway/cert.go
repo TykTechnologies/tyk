@@ -422,10 +422,20 @@ func getClientValidator(helloInfo *tls.ClientHelloInfo, certPool *x509.CertPool)
 			return certErr
 		}
 
+		// The certificates after the first one are used only to build the chain to certPool.
+		intermediates := x509.NewCertPool()
+		for _, raw := range rawCerts[1:] {
+			intermediate, err := x509.ParseCertificate(raw)
+			if err != nil {
+				return err
+			}
+			intermediates.AddCert(intermediate)
+		}
+
 		opts := x509.VerifyOptions{
 			Roots:         certPool,
 			CurrentTime:   time.Now(),
-			Intermediates: x509.NewCertPool(),
+			Intermediates: intermediates,
 			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		}
 
