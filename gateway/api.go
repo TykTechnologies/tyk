@@ -1931,6 +1931,9 @@ func (gw *Gateway) keyHandler(w http.ResponseWriter, r *http.Request) {
 				// try to use legacy key format
 				obj, code = gw.handleGetDetail(origKeyName, apiID, orgID, isHashed)
 			}
+			if code == http.StatusOK && !isHashed && gwConfig.HashKeys {
+				gw.setKeyHashHeader(w, obj)
+			}
 		} else {
 			// Return list of keys
 			if gwConfig.HashKeys {
@@ -1968,6 +1971,16 @@ func (gw *Gateway) keyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	doJSONWrite(w, code, obj)
+}
+
+// setKeyHashHeader exposes the stored hash of a key found by a non-hash identifier (raw key, username, certificate ID),
+// so clients do not have to derive it from the identifier they searched with.
+func (gw *Gateway) setKeyHashHeader(w http.ResponseWriter, obj interface{}) {
+	session, ok := obj.(user.SessionState)
+	if !ok || session.KeyID == "" {
+		return
+	}
+	w.Header().Set(header.XTykKeyHash, storage.HashKey(session.KeyID, true))
 }
 
 type PolicyUpdateObj struct {
