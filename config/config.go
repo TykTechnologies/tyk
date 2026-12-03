@@ -25,12 +25,15 @@ type IPsHandleStrategy string
 
 const GracefulShutdownDefaultDuration = 30
 
+// PublishedDefaultSecret is the Gateway secret that earlier example configurations, images and packages
+// shipped with. It is public, so the Gateway refuses to start with it.
+const PublishedDefaultSecret = "352d20ee67be67f6340b4c0605b044b7"
+
 var (
 	log = logger.Get()
 
 	Default = Config{
 		ListenPort:     8080,
-		Secret:         "352d20ee67be67f6340b4c0605b044b7",
 		TemplatePath:   "templates",
 		MiddlewarePath: "middleware",
 		AppPath:        "apps/",

@@ -227,3 +227,57 @@ func TestRunExchange_CacheSeparatesExplicitResources(t *testing.T) {
 	assert.Equal(t, []string{"https://r1.example.com"}, got[0][oas.OAuth2FormResource])
 	assert.Equal(t, []string{"https://r2.example.com"}, got[1][oas.OAuth2FormResource])
 }
+
+// TestRunExchange_UnexpectedTokenTypeOutcome pins that a refused token type
+// reaches the outcome, so the log and audit event say what was asked for and
+// what came back. A token_type N_A refusal is logged as token_type=N_A, not as
+// an empty or matching issued type.
+func TestRunExchange_UnexpectedTokenTypeOutcome(t *testing.T) {
+	tests := []struct {
+		name       string
+		response   map[string]any
+		wantIssued string
+	}{
+		{
+			name:       "mismatched issued_token_type",
+			response:   map[string]any{"access_token": "x", "issued_token_type": oas.OAuth2TokenTypeJWT, "token_type": "Bearer"},
+			wantIssued: oas.OAuth2TokenTypeJWT,
+		},
+		{
+			name:       "token_type N_A",
+			response:   map[string]any{"access_token": "x", "issued_token_type": oas.OAuth2TokenTypeAccessToken, "token_type": "N_A"},
+			wantIssued: "token_type=N_A",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				assert.NoError(t, json.NewEncoder(w).Encode(tc.response))
+			}))
+			t.Cleanup(idp.Close)
+			st := &oauth2common.State{
+				Claims:   jwt.MapClaims{oas.OAuth2ClaimIss: "https://idp.example.com", oas.OAuth2ClaimSub: "user"},
+				RawToken: "inbound",
+				OASConfig: &oas.OAuth2{TokenExchange: &oas.OAuth2TokenExchange{
+					Providers: []oas.OAuth2TokenExchangeProvider{{
+						Name:          "example",
+						Issuers:       []string{"https://idp.example.com"},
+						TokenEndpoint: idp.URL,
+						DefaultTarget: &oas.OAuth2DefaultTarget{Audience: "abc123"},
+					}},
+				}},
+			}
+			r := httptest.NewRequest(http.MethodGet, "/orders", nil)
+
+			out, err := mwWithoutTykOps().runExchange(r, st)
+
+			var tt *oauth2common.UnexpectedTokenTypeError
+			require.ErrorAs(t, err, &tt)
+			assert.Equal(t, oas.OAuth2TokenTypeAccessToken, out.RequestedTokenType)
+			assert.Equal(t, tc.wantIssued, out.IssuedTokenType)
+			assert.Empty(t, out.ExchangedToken)
+			assert.Empty(t, r.Header.Get("Authorization"), "a refused token must not be forwarded")
+		})
+	}
+}

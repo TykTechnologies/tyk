@@ -73,6 +73,8 @@ func (m *Middleware) emitObservability(ctx context.Context, st *oauth2common.Sta
 		DurationMS:         out.Duration.Milliseconds(),
 		IdpError:           out.IdpErrorCode,
 		IdpErrorDesc:       out.IdpErrorDesc,
+		RequestedTokenType: out.RequestedTokenType,
+		IssuedTokenType:    out.IssuedTokenType,
 		SubjectAzp:         oauth2common.StringClaim(st.Claims, oas.OAuth2ClaimAzp),
 		ExchangedAzp:       exchangedAzp(out.ExchangedToken),
 		Audience:           out.Audience,

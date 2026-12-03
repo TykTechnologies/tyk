@@ -230,8 +230,10 @@ type OAuth2TokenExchangeProvider struct {
 	Timeout tyktime.ReadableDuration `bson:"timeout,omitempty" json:"timeout,omitempty"`
 
 	// CustomParams are extra form parameters appended to the exchange request.
-	// Keys in oauth2ReservedExchangeFormKeys are rejected at API-load time.
-	// Values accept env://, secrets://, vault://, consul:// prefixes.
+	// Keys in oauth2ReservedExchangeFormKeys are rejected at API-load time;
+	// requested_token_type is one of them (the token-exchange grant always asks
+	// for an access token). Values accept env://, secrets://, vault://, consul://
+	// prefixes.
 	CustomParams map[string]string `bson:"customParams,omitempty" json:"customParams,omitempty"`
 
 	// Cache controls Redis-backed caching of exchanged tokens for this provider.

@@ -34,6 +34,10 @@ const (
 	// from the inbound request — a client-side failure that never reached the
 	// IdP, so it must not be counted as an idp_error.
 	OutcomeMissingActorToken OutcomeKind = "missing_actor_token"
+	// OutcomeUnexpectedTokenType: the IdP issued a token whose
+	// issued_token_type does not satisfy the requested access token. The
+	// gateway refused it (502); the IdP itself did not fail.
+	OutcomeUnexpectedTokenType OutcomeKind = "unexpected_token_type"
 )
 
 // ClassifyExchangeOutcome maps an exchange result to its bounded OutcomeKind.
@@ -63,6 +67,10 @@ func ClassifyExchangeOutcome(err error) OutcomeKind {
 	var missingActor *MissingActorTokenError
 	if errors.As(err, &missingActor) {
 		return OutcomeMissingActorToken
+	}
+	var tokenType *UnexpectedTokenTypeError
+	if errors.As(err, &tokenType) {
+		return OutcomeUnexpectedTokenType
 	}
 	return OutcomeIdPError
 }
@@ -109,4 +117,9 @@ type Outcome struct {
 	// description on an idp_error outcome. Never metric labels — logs/audit only.
 	IdpErrorCode string
 	IdpErrorDesc string
+
+	// RequestedTokenType and IssuedTokenType carry the requested and the
+	// received token type on an unexpected_token_type outcome. Logs/audit only.
+	RequestedTokenType string
+	IssuedTokenType    string
 }

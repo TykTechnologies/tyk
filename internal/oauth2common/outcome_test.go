@@ -23,6 +23,7 @@ func TestClassifyExchangeOutcome(t *testing.T) {
 		{"actor not authorized", &ActorNotAuthorizedError{Reason: "may_act mismatch"}, OutcomeActorNotAuthorized},
 		{"missing actor token", &MissingActorTokenError{Header: "X-Actor"}, OutcomeMissingActorToken},
 		{"generic error treated as idp_error", errors.New("dial tcp: connection refused"), OutcomeIdPError},
+		{"unexpected token type is not an idp_error", &UnexpectedTokenTypeError{Requested: "a", Issued: "b"}, OutcomeUnexpectedTokenType},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -53,4 +54,5 @@ func TestOutcomeKind_WireValues(t *testing.T) {
 	assert.Equal(t, OutcomeKind("no_matching_provider"), OutcomeNoMatchingProvider)
 	assert.Equal(t, OutcomeKind("actor_not_authorized"), OutcomeActorNotAuthorized)
 	assert.Equal(t, OutcomeKind("missing_actor_token"), OutcomeMissingActorToken)
+	assert.Equal(t, OutcomeKind("unexpected_token_type"), OutcomeUnexpectedTokenType)
 }

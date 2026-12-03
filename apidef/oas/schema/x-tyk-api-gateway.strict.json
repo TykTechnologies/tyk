@@ -2329,7 +2329,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Operator-supplied form parameters appended to every RFC 8693 exchange request. Reserved RFC 8693 / OAuth2 wire keys (grant_type, subject_token, audience, scope, actor_token, client_id, ...) are rejected at API-load time."
+          "description": "Operator-supplied form parameters appended to every RFC 8693 exchange request. Reserved RFC 8693 / OAuth2 wire keys (grant_type, subject_token, requested_token_type, audience, scope, actor_token, client_id, ...) are rejected at API-load time. requested_token_type is always sent as urn:ietf:params:oauth:token-type:access_token on the token-exchange grant."
         },
         "cache": {
           "$ref": "#/definitions/X-Tyk-OAuth2-ExchangeCache"
