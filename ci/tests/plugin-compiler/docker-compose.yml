@@ -20,7 +20,6 @@ services:
     environment:
       - TYK_DB_REDISHOST=redis
       - TYK_LOGLEVEL=debug
-      - TYK_GW_SECRET=plugin-compiler-test-secret
 
   gw-checker:
     image: badouralix/curl-jq

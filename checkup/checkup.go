@@ -11,7 +11,8 @@ import (
 var (
 	log            = logger.Get().WithField("prefix", "checkup")
 	defaultConfigs = config.Config{
-		NodeSecret: config.PublishedDefaultSecret,
+		Secret:     "352d20ee67be67f6340b4c0605b044b7",
+		NodeSecret: "352d20ee67be67f6340b4c0605b044b7",
 		AnalyticsConfig: config.AnalyticsConfigConfig{
 			PoolSize: runtime.NumCPU(),
 		},
@@ -83,6 +84,11 @@ func cpus() {
 }
 
 func defaultSecrets(c *config.Config) {
+	if c.Secret == defaultConfigs.Secret {
+		log.WithField("config.secret", defaultConfigs.Secret).
+			Warning("Default secret should be changed for production.")
+	}
+
 	if c.NodeSecret == defaultConfigs.NodeSecret {
 		log.WithField("config.node_secret", defaultConfigs.NodeSecret).
 			Warning("Default node_secret should be changed for production.")

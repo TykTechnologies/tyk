@@ -10,13 +10,9 @@ services:
     networks: [ proxy ]
     build: .
     ports:
-    - 127.0.0.1:9000:8080
+    - 9000:8080
     volumes:
     - ./tyk.conf.example:/opt/tyk-gateway/tyk.conf
-    environment:
-    # The example config ships without a secret and the Gateway will not start without one.
-    # The fallback is public, so the port is bound to localhost; set your own value for anything else.
-    - TYK_GW_SECRET=${TYK_GW_SECRET:-local-dev-only-gateway-secret}
 
 networks:
   proxy:
