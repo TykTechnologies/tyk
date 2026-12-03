@@ -42,6 +42,14 @@ var metaMatch = regexp.MustCompile(`\$tyk_meta.([A-Za-z0-9_\-\.]+)`)
 var secretsConfMatch = regexp.MustCompile(`\$secret_conf.([A-Za-z0-9[.\-\_]+)`)
 
 func (gw *Gateway) urlRewrite(meta *apidef.URLRewriteMeta, r *http.Request) (string, error) {
+	target, _, err := gw.rewriteTarget(meta, r)
+	return target, err
+}
+
+// rewriteTarget rewrites the request URL with meta and also returns the
+// rewrite_to template that was selected: the rule's own, or the matched
+// trigger's.
+func (gw *Gateway) rewriteTarget(meta *apidef.URLRewriteMeta, r *http.Request) (string, string, error) {
 	rawPath := r.URL.String()
 	path := rawPath
 
@@ -52,7 +60,7 @@ func (gw *Gateway) urlRewrite(meta *apidef.URLRewriteMeta, r *http.Request) (str
 		var err error
 		meta.MatchRegexp, err = regexp.Compile(meta.MatchPattern)
 		if err != nil {
-			return path, fmt.Errorf("URLRewrite regexp error %s", meta.MatchPattern)
+			return path, "", fmt.Errorf("URLRewrite regexp error %s", meta.MatchPattern)
 		}
 	}
 
@@ -175,7 +183,7 @@ func (gw *Gateway) urlRewrite(meta *apidef.URLRewriteMeta, r *http.Request) (str
 	if len(matchGroups) == 0 && containsEscapedChars(rawPath) {
 		unescapedPath, err := url.PathUnescape(rawPath)
 		if err != nil {
-			return unescapedPath, fmt.Errorf("failed to decode URL path: %s", rawPath)
+			return unescapedPath, "", fmt.Errorf("failed to decode URL path: %s", rawPath)
 		}
 
 		matchGroups = meta.MatchRegexp.FindAllStringSubmatch(unescapedPath, -1)
@@ -221,11 +229,65 @@ func (gw *Gateway) urlRewrite(meta *apidef.URLRewriteMeta, r *http.Request) (str
 		newpath = keepSingleLeadingSlash(rewriteToPath, newpath)
 
 		if gw.requestValueSetsHost(varsReq, rewriteToPath, newpath) {
-			return path, errRewriteHostFromRequest
+			return path, "", errRewriteHostFromRequest
 		}
 	}
 
-	return newpath, nil
+	return newpath, rewriteToPath, nil
+}
+
+// loopControlParams are the query parameters DummyProxyHandler reads to
+// control a loop: the method of the looped request, the loop limit and
+// whether rate limits and quotas are checked.
+var loopControlParams = []string{"method", "loop_limit", "check_limits"}
+
+// loopControlsFromTemplate makes the loop control parameters of a loop
+// target's query come only from the selected rewrite template. Capture groups
+// and variables substituted into the template can carry client input, such as
+// the request's own query string, so any control parameter they bring in is
+// dropped. A template value that itself holds a variable is dropped too.
+//
+// It works on the query of the parsed target, which is the query
+// DummyProxyHandler reads.
+func loopControlsFromTemplate(template, rawQuery string) string {
+	allowed := url.Values{}
+	templateURL, _, _ := strings.Cut(template, "#")
+	if _, templateQuery, ok := strings.Cut(templateURL, "?"); ok {
+		values, _ := url.ParseQuery(templateQuery)
+		for _, name := range loopControlParams {
+			value := values.Get(name)
+			if value == "" {
+				continue
+			}
+
+			if strings.Contains(value, "$") {
+				log.WithField("param", name).Warning("URL rewrite: loop control parameters must be literal values, ignoring one that uses a variable")
+				continue
+			}
+
+			allowed.Set(name, value)
+		}
+	}
+
+	query, _ := url.ParseQuery(rawQuery)
+
+	changed := len(allowed) > 0
+	for _, name := range loopControlParams {
+		if _, found := query[name]; found {
+			changed = true
+		}
+		query.Del(name)
+	}
+
+	if !changed {
+		return rawQuery
+	}
+
+	for name, values := range allowed {
+		query[name] = values
+	}
+
+	return query.Encode()
 }
 
 // errRewriteHostFromRequest is returned when a value from the request would
@@ -591,7 +653,7 @@ func (m *URLRewriteMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 	log.Debug(r.URL)
 	oldPath := r.URL.String()
 
-	p, err := m.Gw.urlRewrite(umeta, r)
+	p, template, err := m.Gw.rewriteTarget(umeta, r)
 	if errors.Is(err, errRewriteHostFromRequest) {
 		m.Logger().WithField("path", umeta.Path).Warning("URL rewrite blocked: ", err)
 		return err, http.StatusBadRequest
@@ -618,6 +680,10 @@ func (m *URLRewriteMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		log.Error("URL Rewrite failed, could not parse: ", p)
 	} else {
+		if newURL.Scheme == LoopScheme {
+			newURL.RawQuery = loopControlsFromTemplate(template, newURL.RawQuery)
+		}
+
 		//Setting new path here breaks request middleware
 		//New path is set in DummyProxyHandler/Cache middleware
 		ctxSetURLRewriteTarget(r, newURL)
