@@ -1225,7 +1225,7 @@ func TestJWTCustomClaimsValidation(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name: "invalid dot notation path",
+			name: "escaped dot path not matching any claim is reported as missing",
 			validation: map[string]oas.CustomClaimValidationConfig{
 				"user\\..role": {
 					Type: oas.ClaimValidationTypeRequired,
@@ -1237,7 +1237,219 @@ func TestJWTCustomClaimsValidation(t *testing.T) {
 				},
 			},
 			expectError:   true,
-			errorContains: "invalid claim path",
+			errorContains: "custom claim user\\..role is required but not present in token",
+		},
+		{
+			name: "hyphenated claim path required success",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"x-tenant-id": {
+					Type: oas.ClaimValidationTypeRequired,
+				},
+			},
+			claims: jwt.MapClaims{
+				"x-tenant-id": "acme",
+			},
+			expectError: false,
+		},
+		{
+			name: "hyphenated claim path required missing",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"x-tenant-id": {
+					Type: oas.ClaimValidationTypeRequired,
+				},
+			},
+			claims: jwt.MapClaims{
+				"sub": "user",
+			},
+			expectError:   true,
+			errorContains: "custom claim x-tenant-id is required but not present in token",
+		},
+		{
+			name: "hyphenated claim path non-blocking required success",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"x-tenant-id": {
+					Type:        oas.ClaimValidationTypeRequired,
+					NonBlocking: true,
+				},
+			},
+			claims: jwt.MapClaims{
+				"x-tenant-id": "acme",
+			},
+			expectError: false,
+		},
+		{
+			name: "hyphenated claim path non-blocking missing passes",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"x-tenant-id": {
+					Type:        oas.ClaimValidationTypeRequired,
+					NonBlocking: true,
+				},
+			},
+			claims: jwt.MapClaims{
+				"sub": "user",
+			},
+			expectError: false,
+		},
+		{
+			name: "hyphenated claim path exact match success",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"x-tenant-id": {
+					Type:          oas.ClaimValidationTypeExactMatch,
+					AllowedValues: []interface{}{"acme"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"x-tenant-id": "acme",
+			},
+			expectError: false,
+		},
+		{
+			name: "hyphenated claim path exact match failure",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"x-tenant-id": {
+					Type:          oas.ClaimValidationTypeExactMatch,
+					AllowedValues: []interface{}{"acme"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"x-tenant-id": "other",
+			},
+			expectError:   true,
+			errorContains: "claim x-tenant-id value does not match any expected values",
+		},
+		{
+			name: "hyphenated claim path non-blocking exact match failure passes",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"x-tenant-id": {
+					Type:          oas.ClaimValidationTypeExactMatch,
+					AllowedValues: []interface{}{"acme"},
+					NonBlocking:   true,
+				},
+			},
+			claims: jwt.MapClaims{
+				"x-tenant-id": "other",
+			},
+			expectError: false,
+		},
+		{
+			name: "nested hyphenated claim path contains success",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"resource_access.my-client.roles": {
+					Type:          oas.ClaimValidationTypeContains,
+					AllowedValues: []interface{}{"admin"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"resource_access": map[string]interface{}{
+					"my-client": map[string]interface{}{
+						"roles": []interface{}{"admin", "user"},
+					},
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "nested hyphenated claim path contains failure",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"resource_access.my-client.roles": {
+					Type:          oas.ClaimValidationTypeContains,
+					AllowedValues: []interface{}{"admin"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"resource_access": map[string]interface{}{
+					"my-client": map[string]interface{}{
+						"roles": []interface{}{"user"},
+					},
+				},
+			},
+			expectError:   true,
+			errorContains: "claim resource_access.my-client.roles value does not contain any expected values",
+		},
+		{
+			name: "slashed claim path exact match success",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"app/tenant": {
+					Type:          oas.ClaimValidationTypeExactMatch,
+					AllowedValues: []interface{}{"acme"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"app/tenant": "acme",
+			},
+			expectError: false,
+		},
+		{
+			name: "escaped dot namespaced claim path contains success",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"https://example\\.com/roles": {
+					Type:          oas.ClaimValidationTypeContains,
+					AllowedValues: []interface{}{"admin"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"https://example.com/roles": []interface{}{"admin"},
+			},
+			expectError: false,
+		},
+		{
+			name: "escaped dot namespaced claim path contains failure",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"https://example\\.com/roles": {
+					Type:          oas.ClaimValidationTypeContains,
+					AllowedValues: []interface{}{"admin"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"https://example.com/roles": []interface{}{"user"},
+			},
+			expectError:   true,
+			errorContains: "does not contain any expected values",
+		},
+		{
+			name: "unescaped dot namespaced claim path is read as nested and missing",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"https://example.com/roles": {
+					Type:          oas.ClaimValidationTypeContains,
+					AllowedValues: []interface{}{"admin"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"https://example.com/roles": []interface{}{"admin"},
+			},
+			expectError:   true,
+			errorContains: "is required but not present in token",
+		},
+		{
+			name: "unescaped dot namespaced claim path non-blocking passes",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"https://example.com/roles": {
+					Type:          oas.ClaimValidationTypeContains,
+					AllowedValues: []interface{}{"admin"},
+					NonBlocking:   true,
+				},
+			},
+			claims: jwt.MapClaims{
+				"https://example.com/roles": []interface{}{"admin"},
+			},
+			expectError: false,
+		},
+		{
+			name: "escaped dot inside nested claim path contains success",
+			validation: map[string]oas.CustomClaimValidationConfig{
+				"resource_access.my\\.client.roles": {
+					Type:          oas.ClaimValidationTypeContains,
+					AllowedValues: []interface{}{"admin"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"resource_access": map[string]interface{}{
+					"my.client": map[string]interface{}{
+						"roles": []interface{}{"admin"},
+					},
+				},
+			},
+			expectError: false,
 		},
 		{
 			name: "mixed blocking/non-blocking rules",

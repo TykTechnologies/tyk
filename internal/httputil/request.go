@@ -39,3 +39,19 @@ func RequestScheme(r *http.Request) string {
 func IsCORSPreflightRequest(r *http.Request) bool {
 	return r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
 }
+
+// ForwardedScheme returns the scheme the client used to reach the Gateway.
+// A TLS connection is always "https", whatever the headers say, so a client
+// cannot downgrade the URLs it is sent. Behind a TLS-terminating proxy the
+// connection is plain HTTP, so the last X-Forwarded-Proto hop is used. The
+// header is parsed like a trusted proxy's: values are case-insensitive, and
+// when any hop is not "http" or "https" the whole header is ignored.
+func ForwardedScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if scheme, err := validatedProxyHeader(r.Header.Values(header.XForwardProto), true); err == nil && scheme != "" {
+		return scheme
+	}
+	return "http"
+}

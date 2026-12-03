@@ -28,14 +28,27 @@ func TestMCPOriginValidationMiddleware(t *testing.T) {
 		}},
 	}
 	mw := &MCPOriginValidationMiddleware{BaseMiddleware: &BaseMiddleware{Spec: spec}}
+	// Without trusted_proxy_cidrs, as on Tyk Cloud: X-Forwarded-Proto: https
+	// from any peer says the client used HTTPS.
+	noCIDRs := &MCPOriginValidationMiddleware{BaseMiddleware: &BaseMiddleware{Spec: &APISpec{
+		APIDefinition: &apidef.APIDefinition{ApplicationProtocol: apidef.AppProtocolMCP, MCP: &apidef.MCPConfig{}},
+	}}}
 
 	tests := []struct {
 		name       string
 		origin     string
 		forwarded  string
+		proto      string
 		remoteAddr string
+		noCIDRs    bool
 		wantStatus int
 	}{
+		{name: "same origin behind TLS terminator", origin: "https://gateway.example", proto: "https", noCIDRs: true, wantStatus: http.StatusOK},
+		{name: "https origin without TLS evidence", origin: "https://gateway.example", noCIDRs: true, wantStatus: http.StatusForbidden},
+		{name: "other host behind TLS terminator", origin: "https://evil.example", proto: "https", noCIDRs: true, wantStatus: http.StatusForbidden},
+		{name: "TLS terminator cannot change host", origin: "https://evil.example", proto: "https", forwarded: "host=evil.example", noCIDRs: true, wantStatus: http.StatusForbidden},
+		{name: "configured CIDRs: untrusted peer cannot set the scheme", origin: "https://gateway.example", proto: "https", remoteAddr: "192.0.2.5:1234", wantStatus: http.StatusForbidden},
+		{name: "configured CIDRs: trusted peer sets the scheme", origin: "https://gateway.example", proto: "https", remoteAddr: "10.0.0.2:80", wantStatus: http.StatusOK},
 		{name: "absent", wantStatus: http.StatusOK},
 		{name: "same direct", origin: "http://gateway.example", wantStatus: http.StatusOK},
 		{name: "canonical same direct", origin: "HTTP://GATEWAY.EXAMPLE:80", wantStatus: http.StatusOK},
@@ -57,12 +70,19 @@ func TestMCPOriginValidationMiddleware(t *testing.T) {
 			if test.forwarded != "" {
 				req.Header.Set("Forwarded", test.forwarded)
 			}
+			if test.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", test.proto)
+			}
 			if test.remoteAddr != "" {
 				req.RemoteAddr = test.remoteAddr
 			}
 			rec := httptest.NewRecorder()
 
-			err, status := mw.ProcessRequest(rec, req, nil)
+			target := mw
+			if test.noCIDRs {
+				target = noCIDRs
+			}
+			err, status := target.ProcessRequest(rec, req, nil)
 			require.NoError(t, err)
 			if test.wantStatus == http.StatusForbidden {
 				assert.Equal(t, middleware.StatusRespond, status)
