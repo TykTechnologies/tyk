@@ -84,6 +84,28 @@ task test:integration    # Runs the tests
 task lint    # Runs linting checks
 ```
 
+#### Running the CI tests locally
+
+`task test:local` runs the same Go tests as the CI `test` job, with the same tags and flags, but it does not start any services. Redis must already run on `localhost:6379` and the test httpbin on `127.0.0.1:3123` (or `HTTPBIN_IMAGE`); `task services:up` starts both.
+
+Before it builds anything, the task runs `task test:preflight`. It checks:
+
+- `go` with cgo and a C compiler (the test plugins need them), and its install directory (`go env GOPATH`/bin or `GOBIN`) on `PATH`
+- `jq`
+- Python 3.11 or older with its `python3.X-config` on `PATH`, and the `setuptools` and `protobuf==4.24.4` packages
+- Redis and httpbin
+- the fixed ports the tests listen on, which must be free
+- that `TMPDIR` is not a symlinked path (on macOS it is, under `/var`)
+
+If something is missing, it prints the command that fixes it on your OS and stops. It installs nothing itself. The one Go tool the task needs, `gotestsum`, is installed once with `go install`.
+
+```shell
+task test:local                        # The full suite, as CI runs it
+task test:local -- -race -run TestKey  # Extra go test flags go after --
+```
+
+The JSON output goes to `coverage/gateway-all.json`, and a summary with the slowest tests is printed at the end.
+
 #### BASE_BRANCH Configuration
 
 The linting and code generation tasks automatically detect the appropriate base branch for comparison:
