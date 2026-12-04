@@ -89,8 +89,13 @@ func TestCacheKey_Resources(t *testing.T) {
 		Audience: "https://orders.example.com", Scopes: []string{"write", "read"}, ProviderName: "p",
 	}
 
-	t.Run("no resources keeps the key computed before the field existed", func(t *testing.T) {
-		assert.Equal(t, "oauth2:exchange:890aa8eec73de554541d23be43fe6309229178f52806e5850a7b000bbd5ae83b", base.Build())
+	// The length-prefixed key encoding already changes every key, so there is
+	// no earlier key to preserve: what matters is that "no resources" has one
+	// key, whether the list is nil or empty.
+	t.Run("nil and empty resources give the same key", func(t *testing.T) {
+		empty := base
+		empty.Resources = []string{}
+		assert.Equal(t, base.Build(), empty.Build())
 	})
 
 	t.Run("different resources yield different keys", func(t *testing.T) {

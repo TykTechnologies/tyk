@@ -27,6 +27,11 @@ const (
 	fieldScopesRequested = "oauth2_scopes_requested"
 	fieldResources       = "oauth2_resource"
 
+	// Delegation (actor-token) fields. Carry only the actor's source and
+	// client/party azp — never the actor subject identity (act.sub) or token.
+	fieldActorSource        = "oauth2_actor_source"
+	fieldActorAzp           = "oauth2_actor_azp"
+	fieldDelegationObserved = "oauth2_delegation_observed"
 	fieldRequestedTokenType = "oauth2_requested_token_type"
 	fieldIssuedTokenType    = "oauth2_issued_token_type"
 
@@ -69,6 +74,14 @@ type EventPayload struct {
 	// Audience and ScopesRequested are the resolved exchange target.
 	Audience        string
 	ScopesRequested []string
+
+	// ActorSource is the configured actor-token source (client_credentials /
+	// header / static); empty for impersonation. ActorAzp is the actor client's
+	// authorized party. DelegationObserved is true when the exchanged token
+	// carried an RFC 8693 `act` claim (the IdP honoured delegation).
+	ActorSource        string
+	ActorAzp           string
+	DelegationObserved bool
 	// Resources are the RFC 8707 resource values requested for the target, if
 	// any; logged on cache hits too, like Audience.
 	Resources []string
@@ -112,6 +125,13 @@ func (p EventPayload) addOptional(m map[string]interface{}) {
 	}
 	if len(p.ScopesRequested) > 0 {
 		m[fieldScopesRequested] = p.ScopesRequested
+	}
+	if p.ActorSource != "" {
+		m[fieldActorSource] = p.ActorSource
+		m[fieldDelegationObserved] = p.DelegationObserved
+		if p.ActorAzp != "" {
+			m[fieldActorAzp] = capField(p.ActorAzp)
+		}
 	}
 	if len(p.Resources) > 0 {
 		m[fieldResources] = capList(p.Resources)
