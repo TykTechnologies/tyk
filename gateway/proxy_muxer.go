@@ -64,6 +64,15 @@ func (h *handleWrapper) handleRequestLimits(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *handleWrapper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// An absolute-form request line sets r.URL.Scheme, and the loop handling
+	// treats a tyk:// scheme as an internal loop. Clients only get HTTP schemes.
+	if s := r.URL.Scheme; s != "" && s != "http" && s != "https" {
+		log.WithField("scheme", s).Debug("Refusing request with a non-HTTP scheme in the request line")
+		status := http.StatusBadRequest
+		http.Error(w, http.StatusText(status), status)
+		return
+	}
+
 	// Store request start time for accurate latency measurement including all middlewares
 	ctxSetRequestStartTime(r, time.Now())
 

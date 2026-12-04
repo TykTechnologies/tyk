@@ -158,6 +158,9 @@ type Gateway struct {
 	RPCCertCache cache.Repository
 	// key session memory cache
 	SessionCache cache.Repository
+	// OrgSessionCache holds organisation quota sessions apart from SessionCache,
+	// so an organisation ID presented as a token can never match one.
+	OrgSessionCache cache.Repository
 	// org session memory cache
 	ExpiryCache cache.Repository
 	// memory cache to store arbitrary items
@@ -340,6 +343,7 @@ func (gw *Gateway) cacheCreate() {
 	conf := gw.GetConfig()
 
 	gw.SessionCache = cache.New(10, 5)
+	gw.OrgSessionCache = cache.New(10, 5)
 	gw.ExpiryCache = cache.New(600, 10*60)
 	gw.UtilCache = cache.New(3600, 10*60)
 
@@ -356,6 +360,7 @@ func (gw *Gateway) cacheCreate() {
 // cacheClose will close the caches in *Gateway, cleaning up the goroutines.
 func (gw *Gateway) cacheClose() {
 	gw.SessionCache.Close()
+	gw.OrgSessionCache.Close()
 	gw.ServiceCache.Close()
 	gw.ExpiryCache.Close()
 	gw.UtilCache.Close()
@@ -745,7 +750,7 @@ func (gw *Gateway) syncAPISpecs() (int, error) {
 	var filter []*APISpec
 	for _, v := range s {
 		if err := v.Validate(gw.GetConfig().OAS); err != nil {
-			mainLog.WithError(err).WithField("spec", v.Name).Error("Skipping loading spec because it failed validation")
+			mainLog.WithError(err).WithField("spec", v.Name).WithField("api_id", v.APIID).Error("Skipping loading spec because it failed validation")
 			continue
 		}
 		filter = append(filter, v)
