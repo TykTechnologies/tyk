@@ -54,7 +54,7 @@ tasks:
     status:
       - type lefthook
     cmds:
-      - go install github.com/evilmartians/lefthook@83ec3a9212b41d20576c45a4b5dc5bccff2d5e8a  # v2.1.4
+      - go install github.com/evilmartians/lefthook/v2@83ec3a9212b41d20576c45a4b5dc5bccff2d5e8a  # v2.1.4
 
   exp:
     internal: true
