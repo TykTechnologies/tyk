@@ -1135,6 +1135,9 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 	if err := config.WriteDefault("", &gwConfig); err != nil {
 		panic(err)
 	}
+	if gwConfig.Secret == "" {
+		gwConfig.Secret = "test-gateway-secret"
+	}
 
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	_, port, _ := net.SplitHostPort(l.Addr().String())
