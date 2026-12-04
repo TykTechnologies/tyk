@@ -1145,6 +1145,9 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 	if err := config.WriteDefault("", &gwConfig); err != nil {
 		panic(err)
 	}
+	if gwConfig.Secret == "" {
+		gwConfig.Secret = "test-gateway-secret"
+	}
 
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	_, port, _ := net.SplitHostPort(l.Addr().String())
@@ -1927,11 +1930,12 @@ func (gw *Gateway) writeOASFile(spec *APISpec, index int, appPath string) {
 }
 
 // getOASFilePath returns the file path for an OAS spec.
-// Uses -mcp.json suffix for MCP APIs, -oas.json for regular OAS APIs.
+// Uses -mcp.json suffix for MCP-managed APIs, -oas.json for regular OAS APIs,
+// matching writeOASAndAPIDefToFile.
 func (gw *Gateway) getOASFilePath(spec *APISpec, index int, appPath string) string {
 	baseName := spec.APIID + strconv.Itoa(index)
 	suffix := "-oas.json"
-	if spec.IsMCP() {
+	if spec.IsMCPManaged() {
 		suffix = "-mcp.json"
 	}
 	return filepath.Join(appPath, baseName+suffix)

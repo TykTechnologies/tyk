@@ -439,13 +439,10 @@ func (gw *Gateway) TykNewSingleHostReverseProxy(target *url.URL, spec *APISpec, 
 		TykAPISpec:    spec,
 		FlushInterval: time.Duration(spec.GlobalConfig.HttpServerOptions.FlushInterval) * time.Millisecond,
 		logger:        logger,
-		wsUpgrader: websocket.Upgrader{
-			// CheckOrigin is not needed for the upgrader as tyk already provides
-			// its own middlewares for that.
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
-		},
+		// CheckOrigin is set for each handshake in handleGraphQL, because it
+		// must check the inbound request, not the request rewritten for the
+		// upstream.
+		wsUpgrader: websocket.Upgrader{},
 		sp: sync.Pool{
 			New: func() interface{} {
 				buffer := make([]byte, 32*1024)
@@ -573,13 +570,14 @@ func augmentMCPWWWAuthenticate(res *http.Response, inboundReq *http.Request, spe
 		return
 	}
 
-	scheme := httputil.RequestScheme(inboundReq)
-	host := inboundReq.Host
-	if host == "" && inboundReq.URL != nil {
-		host = inboundReq.URL.Host
+	var origin string
+	if inboundReq.Host != "" {
+		origin = advertisedOriginForSpec(inboundReq, spec)
+	} else if inboundReq.URL != nil {
+		origin = httputil.ForwardedScheme(inboundReq) + "://" + inboundReq.URL.Host
 	}
 	listen := strings.TrimRight(spec.Proxy.ListenPath, "/")
-	prmURL := fmt.Sprintf("%s://%s/.well-known/oauth-protected-resource%s", scheme, host, listen)
+	prmURL := origin + "/.well-known/oauth-protected-resource" + listen
 
 	res.Header.Set(header.WWWAuthenticate, replaceOrAppendResourceMetadata(existing, prmURL))
 }
@@ -1264,7 +1262,7 @@ func handleInMemoryLoop(handler http.Handler, r *http.Request) (resp *http.Respo
 
 func (p *ReverseProxy) handleOutboundRequest(
 	roundTripper http.RoundTripper,
-	outreq *http.Request,
+	inreq, outreq *http.Request,
 	w http.ResponseWriter,
 ) (res *http.Response, hijacked bool, latency time.Duration, err error) {
 
@@ -1274,7 +1272,7 @@ func (p *ReverseProxy) handleOutboundRequest(
 	}()
 
 	if p.TykAPISpec.GraphQL.Enabled {
-		res, hijacked, err = p.handleGraphQL(roundTripper, outreq, w)
+		res, hijacked, err = p.handleGraphQL(roundTripper, inreq, outreq, w)
 		return
 	}
 
@@ -1286,7 +1284,9 @@ func isCORSPreflight(r *http.Request) bool {
 	return r.Method == http.MethodOptions
 }
 
-func (p *ReverseProxy) handleGraphQL(roundTripper http.RoundTripper, outreq *http.Request, w http.ResponseWriter) (res *http.Response, hijacked bool, err error) {
+// handleGraphQL serves a GraphQL request. inreq is the request as the Gateway
+// received it, and outreq is the same request rewritten for the upstream.
+func (p *ReverseProxy) handleGraphQL(roundTripper http.RoundTripper, inreq, outreq *http.Request, w http.ResponseWriter) (res *http.Response, hijacked bool, err error) {
 	isWebSocketUpgrade := ctxGetGraphQLIsWebSocketUpgrade(outreq)
 	needsEngine := needsGraphQLExecutionEngine(p.TykAPISpec)
 
@@ -1306,11 +1306,23 @@ func (p *ReverseProxy) handleGraphQL(roundTripper http.RoundTripper, outreq *htt
 		// Use the canonical format of the MIME header key.
 		requestHeadersRewrite[textproto.CanonicalMIMEHeaderKey(key)] = value
 	}
+	wsUpgrader := &p.wsUpgrader
+	if isWebSocketUpgrade {
+		// Browsers don't apply CORS to WebSocket handshakes, so Tyk's CORS
+		// middleware doesn't protect them. Check the inbound request's Origin:
+		// the outbound request carries the upstream's Host.
+		upgrader := p.wsUpgrader
+		upgrader.CheckOrigin = func(*http.Request) bool {
+			return p.TykAPISpec.webSocketOriginAllowed(inreq)
+		}
+		wsUpgrader = &upgrader
+	}
+
 	res, hijacked, err = p.TykAPISpec.GraphEngine.HandleReverseProxy(graphengine.ReverseProxyParams{
 		RoundTripper:       roundTripper,
 		ResponseWriter:     w,
 		OutRequest:         outreq,
-		WebSocketUpgrader:  &p.wsUpgrader,
+		WebSocketUpgrader:  wsUpgrader,
 		NeedsEngine:        needsEngine,
 		IsCORSPreflight:    isCORSPreflight(outreq),
 		IsWebSocketUpgrade: isWebSocketUpgrade,
@@ -1516,6 +1528,10 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 
 	}
 
+	if p.TykAPISpec.IsMCP() && mcpResponseMayBeEdited(req) {
+		restrictMCPAcceptEncoding(outreq.Header)
+	}
+
 	p.addAuthInfo(outreq, req)
 
 	// do request round trip
@@ -1547,14 +1563,14 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 		}
 		p.logger.Debug("ON REQUEST: Circuit Breaker is in CLOSED or HALF-OPEN state")
 
-		res, isHijacked, upstreamLatency, err = p.handleOutboundRequest(decoratedRoundTripper, outreq, rw)
+		res, isHijacked, upstreamLatency, err = p.handleOutboundRequest(decoratedRoundTripper, req, outreq, rw)
 		if err != nil || res.StatusCode/100 == 5 {
 			breakerConf.CB.Fail()
 		} else {
 			breakerConf.CB.Success()
 		}
 	} else {
-		res, isHijacked, upstreamLatency, err = p.handleOutboundRequest(decoratedRoundTripper, outreq, rw)
+		res, isHijacked, upstreamLatency, err = p.handleOutboundRequest(decoratedRoundTripper, req, outreq, rw)
 	}
 
 	if err != nil {
@@ -1659,6 +1675,9 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 		}
 		if filterHook := NewMCPListFilterSSEHook(p.TykAPISpec, ses, req); filterHook != nil {
 			hooks = append(hooks, filterHook)
+			// The filter edits events, so a compressed stream is decoded
+			// first. The debug logging hook alone never changes the stream.
+			decodeMCPEventStream(p.TykAPISpec, res, p.logger)
 		}
 		res.Body = NewSSETap(res.Body, hooks...)
 		// Hooks may modify event data, changing the body length. Remove

@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/internal/event"
 	"github.com/TykTechnologies/tyk/internal/oauth2common"
 )
@@ -56,6 +58,44 @@ func TestEventPayload_LogFields_SafeFields(t *testing.T) {
 	assert.Equal(t, []string{"read", "write"}, f["oauth2_scopes_requested"])
 
 	assertNoForbiddenKeys(t, f)
+}
+
+func TestEventPayload_ResourceOnlyWhenSent(t *testing.T) {
+	t.Parallel()
+
+	p := okPayload()
+	p.Resources = []string{"https://api.internal"}
+	assert.Equal(t, []string{"https://api.internal"}, p.LogFields()["oauth2_resource"])
+	assert.Equal(t, []string{"https://api.internal"}, p.AuditMeta()["oauth2_resource"])
+
+	p.Audience = "abc123"
+	p.Resources = nil
+	assert.NotContains(t, p.LogFields(), "oauth2_resource")
+	assert.NotContains(t, p.AuditMeta(), "oauth2_resource")
+}
+
+func TestEventPayload_ResourceIsBounded(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("r", oauth2common.MaxIdPErrorBodyBytes+10)
+	p := okPayload()
+	p.Resources = []string{long}
+	got := p.LogFields()["oauth2_resource"].([]string)
+	require.Len(t, got, 1)
+	assert.Equal(t, long[:oauth2common.MaxIdPErrorBodyBytes]+truncatedSuffix, got[0])
+
+	many := make([]string, maxLoggedResources+5)
+	for i := range many {
+		many[i] = fmt.Sprintf("https://r%d", i)
+	}
+	p.Resources = many
+	for _, fields := range []map[string]interface{}{p.LogFields(), p.AuditMeta()} {
+		got := fields["oauth2_resource"].([]string)
+		require.Len(t, got, maxLoggedResources+1)
+		assert.Equal(t, many[:maxLoggedResources], got[:maxLoggedResources])
+		assert.Equal(t, truncatedSuffix, got[maxLoggedResources])
+	}
+	assert.Len(t, p.Resources, maxLoggedResources+5, "capping must not mutate the payload")
 }
 
 // TestEventPayload_LogFields_FailureCarriesIdPError pins TC6's failure variant.
@@ -176,6 +216,35 @@ func TestEventPayload_AuditMeta_FailedCarriesIdPError(t *testing.T) {
 	assertNoForbiddenKeys(t, meta)
 }
 
+// TestEventPayload_UnexpectedTokenTypeFields pins that a refused token type is
+// logged and audited with both types (the issued one capped, being
+// IdP-supplied) and without the idp_error fields, which describe IdP failures.
+func TestEventPayload_UnexpectedTokenTypeFields(t *testing.T) {
+	t.Parallel()
+
+	p := okPayload()
+	p.Outcome = oauth2common.OutcomeUnexpectedTokenType
+	p.RequestedTokenType = oas.OAuth2TokenTypeAccessToken
+	p.IssuedTokenType = "urn:ietf:params:oauth:token-type:id_token"
+
+	for name, fields := range map[string]map[string]interface{}{"log": p.LogFields(), "audit": p.AuditMeta()} {
+		assert.Equal(t, "unexpected_token_type", fields["oauth2_exchange_outcome"], name)
+		assert.Equal(t, oas.OAuth2TokenTypeAccessToken, fields["oauth2_requested_token_type"], name)
+		assert.Equal(t, "urn:ietf:params:oauth:token-type:id_token", fields["oauth2_issued_token_type"], name)
+		assert.NotContains(t, fields, "oauth2_idp_error", name)
+		assertNoForbiddenKeys(t, fields)
+	}
+
+	p.IssuedTokenType = strings.Repeat("x", 4*oauth2common.MaxIdPErrorBodyBytes)
+	got, _ := p.LogFields()["oauth2_issued_token_type"].(string)
+	assert.True(t, strings.HasSuffix(got, "...(truncated)"), "issued_token_type must be capped")
+
+	// The fields only appear on this outcome.
+	ok := okPayload()
+	ok.RequestedTokenType, ok.IssuedTokenType = "a", "b"
+	assert.NotContains(t, ok.LogFields(), "oauth2_issued_token_type")
+}
+
 // TestEventPayload_AuditDecision pins TC7/TC8/TC14: ok → Succeeded; idp_error
 // and no_matching_provider → Failed; misconfig → no audit event.
 func TestEventPayload_AuditDecision(t *testing.T) {
@@ -189,6 +258,7 @@ func TestEventPayload_AuditDecision(t *testing.T) {
 		{oauth2common.OutcomeOK, event.OAuth2ExchangeSucceeded, true},
 		{oauth2common.OutcomeIdPError, event.OAuth2ExchangeFailed, true},
 		{oauth2common.OutcomeNoMatchingProvider, event.OAuth2ExchangeFailed, true},
+		{oauth2common.OutcomeUnexpectedTokenType, event.OAuth2ExchangeFailed, true},
 		{oauth2common.OutcomeMisconfig, "", false},
 	}
 	for _, tt := range tests {

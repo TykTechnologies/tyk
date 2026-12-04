@@ -2326,7 +2326,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Operator-supplied form parameters appended to every RFC 8693 exchange request. Reserved RFC 8693 / OAuth2 wire keys (grant_type, subject_token, audience, scope, actor_token, client_id, ...) are rejected at API-load time."
+          "description": "Operator-supplied form parameters appended to every RFC 8693 exchange request. Reserved RFC 8693 / OAuth2 wire keys (grant_type, subject_token, requested_token_type, audience, scope, actor_token, client_id, ...) are rejected at API-load time. requested_token_type is always sent as urn:ietf:params:oauth:token-type:access_token on the token-exchange grant."
         },
         "cache": {
           "$ref": "#/definitions/X-Tyk-OAuth2-ExchangeCache"
@@ -2402,6 +2402,12 @@
           "items": {
             "type": "string"
           }
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -2416,6 +2422,12 @@
           "type": "string"
         },
         "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "resources": {
           "type": "array",
           "items": {
             "type": "string"
@@ -2961,7 +2973,8 @@
             "type": "string",
             "enum": [
               "clientCredentials",
-              "password"
+              "password",
+              "jwtBearer"
             ]
           },
           "minItems": 0
@@ -3053,6 +3066,39 @@
             "tokenUrl",
             "username",
             "password"
+          ]
+        },
+        "jwtBearer": {
+          "type": "object",
+          "properties": {
+            "tokenUrl": {
+              "$ref": "#/definitions/X-Tyk-NonEmptyString"
+            },
+            "certId": {
+              "$ref": "#/definitions/X-Tyk-NonEmptyString"
+            },
+            "issuer": {
+              "$ref": "#/definitions/X-Tyk-NonEmptyString"
+            },
+            "subject": {
+              "$ref": "#/definitions/X-Tyk-NonEmptyString"
+            },
+            "audience": {
+              "$ref": "#/definitions/X-Tyk-NonEmptyString"
+            },
+            "expiresIn": {
+              "$ref": "#/definitions/X-Tyk-ReadableDuration"
+            },
+            "header": {
+              "$ref": "#/definitions/X-Tyk-UpstreamAuthSource"
+            }
+          },
+          "required": [
+            "tokenUrl",
+            "certId",
+            "issuer",
+            "subject",
+            "audience"
           ]
         }
       },

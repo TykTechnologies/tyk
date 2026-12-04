@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/getkin/kin-openapi/openapi3"
 
@@ -223,8 +224,10 @@ type OAuth2TokenExchangeProvider struct {
 	Timeout tyktime.ReadableDuration `bson:"timeout,omitempty" json:"timeout,omitempty"`
 
 	// CustomParams are extra form parameters appended to the exchange request.
-	// Keys in oauth2ReservedExchangeFormKeys are rejected at API-load time.
-	// Values accept env://, secrets://, vault://, consul:// prefixes.
+	// Keys in oauth2ReservedExchangeFormKeys are rejected at API-load time;
+	// requested_token_type is one of them (the token-exchange grant always asks
+	// for an access token). Values accept env://, secrets://, vault://, consul://
+	// prefixes.
 	CustomParams map[string]string `bson:"customParams,omitempty" json:"customParams,omitempty"`
 
 	// Cache controls Redis-backed caching of exchanged tokens for this provider.
@@ -282,6 +285,14 @@ type OAuth2DefaultTarget struct {
 	Audience string `bson:"audience,omitempty" json:"audience,omitempty"`
 	// Scopes is the default set of scopes requested for the exchanged token.
 	Scopes []string `bson:"scopes,omitempty" json:"scopes,omitempty"`
+	// Resources are the RFC 8707 resource indicators sent as repeated `resource`
+	// parameters. Values are sent as configured: RFC 8707 expects absolute URIs,
+	// but IdPs such as ADFS or Azure AD v1 take a non-URI value (an application
+	// ID), so any non-empty value without whitespace, control characters or a
+	// fragment (`#`) is accepted. When empty, the audience is sent as the
+	// resource only if it is an absolute http(s) URL without a fragment.
+	// Not allowed on a jwt-bearer provider, whose grant has no resource parameter.
+	Resources []string `bson:"resources,omitempty" json:"resources,omitempty"`
 }
 
 // OAuth2Exchange is the per-operation audience/scopes override for token exchange.
@@ -299,6 +310,12 @@ type OAuth2Exchange struct {
 	// Scopes is the explicit scope list for this operation; when empty the scopes
 	// are inferred from the operation's security: requirement (RFC 8693 §4.5.5).
 	Scopes []string `bson:"scopes,omitempty" json:"scopes,omitempty"`
+	// Resources are the RFC 8707 resource indicators for this operation; when
+	// non-empty they replace the provider's defaultTarget.resources. Values
+	// follow the same rules as defaultTarget.resources. Ignored when the request
+	// is served by a jwt-bearer provider, and rejected when every provider is
+	// jwt-bearer.
+	Resources []string `bson:"resources,omitempty" json:"resources,omitempty"`
 }
 
 // IsActive reports whether this per-op exchange block is active (requires explicit Enabled=true).
@@ -469,8 +486,9 @@ func (s *OAS) ValidateOAuth2Schemes() error {
 // exchangeOverride is an enabled per-operation or per-primitive exchange block,
 // labelled by the operationID or primitive name that owns it.
 type exchangeOverride struct {
-	label    string
-	audience string
+	label     string
+	audience  string
+	resources []string
 }
 
 // activeExchangeOverrides collects every enabled exchange override in the
@@ -483,7 +501,7 @@ func (s *OAS) activeExchangeOverrides() []exchangeOverride {
 	var out []exchangeOverride
 	add := func(label string, ex *OAuth2Exchange) {
 		if ex.IsActive() {
-			out = append(out, exchangeOverride{label: label, audience: ex.Audience})
+			out = append(out, exchangeOverride{label: label, audience: ex.Audience, resources: ex.Resources})
 		}
 	}
 	for label, op := range mw.Operations {
@@ -533,8 +551,57 @@ func validateOAuth2TokenExchange(schemeName string, te *OAuth2TokenExchange, ove
 			return err
 		}
 	}
+	if err := validateExchangeResources(schemeName, te.Providers, overrides); err != nil {
+		return err
+	}
 	return validateExchangeAudience(schemeName, te.Providers, overrides)
 }
+
+// validateExchangeResources requires every configured resource to be a value
+// that can be sent as a resource parameter (see IsValidResourceValue), and
+// rejects resources on a jwt-bearer provider's defaultTarget, whose grant has
+// no resource parameter. Overrides are not tied to a provider, so a jwt-bearer
+// provider simply ignores theirs, unless every provider is jwt-bearer: then an
+// override's resources could never be sent and the document is rejected.
+func validateExchangeResources(schemeName string, providers []OAuth2TokenExchangeProvider, overrides []exchangeOverride) error {
+	allJWTBearer := len(providers) > 0
+	for i := range providers {
+		p := &providers[i]
+		if !p.IsJWTBearer() {
+			allJWTBearer = false
+		}
+		if p.DefaultTarget == nil || len(p.DefaultTarget.Resources) == 0 {
+			continue
+		}
+		if p.IsJWTBearer() {
+			return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q uses the %q grant, which sends no resource; remove defaultTarget.resources",
+				schemeName, p.Name, OAuth2ProviderGrantJWTBearer)
+		}
+		for _, r := range p.DefaultTarget.Resources {
+			if !IsValidResourceValue(r) {
+				return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q defaultTarget.resources entry %q %s",
+					schemeName, p.Name, r, invalidResourceReason)
+			}
+		}
+	}
+	for _, o := range overrides {
+		if len(o.resources) > 0 && allJWTBearer {
+			return fmt.Errorf("oauth2 scheme %q: exchange on %q sets resources, but every tokenExchange provider uses the %q grant, which sends no resource; remove resources",
+				schemeName, o.label, OAuth2ProviderGrantJWTBearer)
+		}
+		for _, r := range o.resources {
+			if !IsValidResourceValue(r) {
+				return fmt.Errorf("oauth2 scheme %q: exchange on %q resources entry %q %s",
+					schemeName, o.label, r, invalidResourceReason)
+			}
+		}
+	}
+	return nil
+}
+
+// invalidResourceReason completes the validation error for a resources entry
+// rejected by IsValidResourceValue.
+const invalidResourceReason = "is empty or contains whitespace, a control character or a fragment"
 
 // validateExchangeAudience rejects a config that cannot resolve an audience
 // anywhere: every provider is RFC 8693 with no defaultTarget.audience and no
@@ -626,6 +693,29 @@ func validateExchangeTokenEndpoint(schemeName string, p *OAuth2TokenExchangeProv
 func IsAbsoluteHTTPURL(s string) bool {
 	u, err := url.Parse(s)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// IsResourceIndicator reports whether an audience is also sent as the RFC 8707
+// resource when no explicit resources are configured: only an absolute http(s)
+// URL with a host and no fragment qualifies. Logical audiences that merely
+// parse as URIs (api:orders, localhost:8080, system:serviceaccount:ns:sa) are
+// not derived; an operator who needs them sent as resource lists them in
+// resources explicitly.
+func IsResourceIndicator(s string) bool {
+	return isResourceSafe(s) && IsAbsoluteHTTPURL(s)
+}
+
+// IsValidResourceValue reports whether s may be configured in resources: any
+// non-empty value without whitespace, control characters or a fragment. It is
+// deliberately looser than an RFC 8707 absolute URI so IdPs that take a
+// non-URI resource (ADFS, Azure AD v1 application IDs) remain reachable.
+func IsValidResourceValue(s string) bool {
+	return s != "" && isResourceSafe(s)
+}
+
+// isResourceSafe rejects a fragment and any whitespace or control character.
+func isResourceSafe(s string) bool {
+	return !strings.Contains(s, "#") && strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }
 
 // validateExchangeClientAuth validates the client-authentication method.

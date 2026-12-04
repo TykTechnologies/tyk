@@ -48,6 +48,7 @@ func (m *Middleware) runExchange(r *http.Request, st *oauth2common.State) (oauth
 	}
 	out.Audience = target.Audience
 	out.Scopes = target.Scopes
+	out.Resources = target.Resources
 
 	start := time.Now()
 	exchanged, cacheHit, err := m.fetchExchangedToken(r, st, provider, target)
@@ -58,6 +59,15 @@ func (m *Middleware) runExchange(r *http.Request, st *oauth2common.State) (oauth
 		if errors.As(err, &fe) {
 			out.IdpErrorCode = fe.IdpError
 			out.IdpErrorDesc = fe.Description
+		}
+		var tt *oauth2common.UnexpectedTokenTypeError
+		if errors.As(err, &tt) {
+			out.RequestedTokenType = tt.Requested
+			out.IssuedTokenType = tt.Issued
+			if tt.Issued == "" || tt.Issued == tt.Requested {
+				// Refused for token_type N_A: log that, not an empty or matching type.
+				out.IssuedTokenType = "token_type=" + tt.TokenType
+			}
 		}
 		return out, err
 	}
@@ -136,6 +146,7 @@ func (m *Middleware) fetchExchangedToken(r *http.Request, st *oauth2common.State
 		APIID:          st.APIID,
 		Audience:       target.Audience,
 		Scopes:         target.Scopes,
+		Resources:      target.Resources,
 		ProviderName:   provider.Name,
 		TenantEndpoint: tenantEndpoint,
 	}.Build()
@@ -311,12 +322,20 @@ func (m *Middleware) exchangeAtIdP(ctx context.Context, provider *oas.OAuth2Toke
 		}
 	}
 
-	return parseExchangeResponse(body)
+	// Token exchange always asks for an access token, so the response type is
+	// checked against it; jwt-bearer (RFC 7523) has no requested_token_type.
+	requested := oas.OAuth2TokenTypeAccessToken
+	if provider.IsJWTBearer() {
+		requested = ""
+	}
+	return parseExchangeResponse(body, requested)
 }
 
 // buildExchangeForm builds the exchange request form for the provider's grant.
-// RFC 8693 (the default) sends the inbound token as subject_token with the
-// target as separate audience/resource/scope parameters; jwt-bearer (RFC 7523)
+// RFC 8693 (the default) sends the inbound token as subject_token, always asks
+// for an access token (requested_token_type, since the result is forwarded as a
+// Bearer token), and the target as separate audience/resource/scope
+// parameters; jwt-bearer (RFC 7523)
 // sends it as `assertion` with the target rendered into `scope`. When the
 // client-auth method is client_secret_post, credentials are injected into the
 // form here (basic-auth credentials are set on the request header instead).
@@ -329,9 +348,12 @@ func buildExchangeForm(provider *oas.OAuth2TokenExchangeProvider, subjectToken s
 	form.Set(oas.OAuth2FormGrantType, oas.OAuth2GrantTypeTokenExchange)
 	form.Set(oas.OAuth2FormSubjectToken, subjectToken)
 	form.Set(oas.OAuth2FormSubjectTokenType, oas.OAuth2TokenTypeAccessToken)
+	form.Set(oas.OAuth2FormRequestedTokenType, oas.OAuth2TokenTypeAccessToken)
 	if target.Audience != "" {
 		form.Set(oas.OAuth2FormAudience, target.Audience)
-		form.Set(oas.OAuth2FormResource, target.Audience)
+	}
+	for _, resource := range target.Resources {
+		form.Add(oas.OAuth2FormResource, resource)
 	}
 	if len(target.Scopes) > 0 {
 		form.Set(oas.OAuth2FormScope, strings.Join(target.Scopes, " "))
@@ -399,10 +421,18 @@ func applyClientAuth(req *http.Request, provider *oas.OAuth2TokenExchangeProvide
 
 // parseExchangeResponse decodes a successful IdP exchange response into the
 // exchanged access token and its lifetime (0 when expires_in is absent).
-func parseExchangeResponse(body []byte) (string, time.Duration, error) {
+// requested is the requested_token_type sent on the call, or "" when none was
+// (jwt-bearer). When set, only a token of exactly that type, or one whose
+// issued_token_type is absent (RFC 8693 requires it, but IdPs commonly omit it),
+// is accepted, and a token_type of N_A (RFC 8693 §2.2.1: not usable as an
+// access token) is refused. Anything else, including jwt, fails so it is never
+// forwarded upstream as a Bearer access token.
+func parseExchangeResponse(body []byte, requested string) (string, time.Duration, error) {
 	var parsed struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int64  `json:"expires_in"`
+		AccessToken     string `json:"access_token"`
+		IssuedTokenType string `json:"issued_token_type"`
+		TokenType       string `json:"token_type"`
+		ExpiresIn       int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", 0, fmt.Errorf("decoding exchange response: %w", err)
@@ -410,12 +440,26 @@ func parseExchangeResponse(body []byte) (string, time.Duration, error) {
 	if parsed.AccessToken == "" {
 		return "", 0, errors.New("exchange response missing access_token")
 	}
+	if requested != "" {
+		wrongType := parsed.IssuedTokenType != "" && parsed.IssuedTokenType != requested
+		if wrongType || strings.EqualFold(parsed.TokenType, tokenTypeNotApplicable) {
+			return "", 0, &oauth2common.UnexpectedTokenTypeError{
+				Requested: requested,
+				Issued:    parsed.IssuedTokenType,
+				TokenType: parsed.TokenType,
+			}
+		}
+	}
 	var expiresIn time.Duration
 	if parsed.ExpiresIn > 0 {
 		expiresIn = time.Duration(parsed.ExpiresIn) * time.Second
 	}
 	return parsed.AccessToken, expiresIn, nil
 }
+
+// tokenTypeNotApplicable is the RFC 8693 §2.2.1 token_type for an issued token
+// that is not an access token and cannot be used as one.
+const tokenTypeNotApplicable = "N_A"
 
 // writeJSONError writes a JSON error response with the given status and Bearer challenge.
 func (m *Middleware) writeJSONError(w http.ResponseWriter, r *http.Request, status int, wwwParams [][2]string, body map[string]string) {
