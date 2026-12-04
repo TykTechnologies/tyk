@@ -31,7 +31,6 @@ import (
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/certs"
 	"github.com/TykTechnologies/tyk/config"
-	"github.com/TykTechnologies/tyk/header"
 	internalmodel "github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/internal/uuid"
 	"github.com/TykTechnologies/tyk/pkg/identifier"
@@ -1206,7 +1205,7 @@ func TestKeyHandler_DefaultMinTokenLengthFloorOnCreate(t *testing.T) {
 	}
 }
 
-func TestKeyHandler_KeyHashHeader(t *testing.T) {
+func TestKeyHandler_KeyHash(t *testing.T) {
 	const orgID = "default"
 
 	setup := func(t *testing.T, hashKeys bool) (*Test, string, string) {
@@ -1242,26 +1241,33 @@ func TestKeyHandler_KeyHashHeader(t *testing.T) {
 		return ts, key, certID
 	}
 
-	getKeyHashHeader := func(t *testing.T, ts *Test, path string) string {
+	getKeyHash := func(t *testing.T, ts *Test, path string) string {
 		t.Helper()
 		resp, err := ts.Run(t, test.TestCase{Method: http.MethodGet, Path: path, AdminAuth: true, Code: http.StatusOK})
 		require.NoError(t, err)
-		return resp.Header.Get(header.XTykKeyHash)
+		defer resp.Body.Close()
+		var body struct {
+			OrgID   string `json:"org_id"`
+			KeyHash string `json:"key_hash"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		require.Equal(t, orgID, body.OrgID, "session fields are still returned")
+		return body.KeyHash
 	}
 
 	t.Run("hashed keys: same stored hash whatever the lookup identifier", func(t *testing.T) {
 		ts, key, certID := setup(t, true)
 		storedHash := storage.HashKey(key, true)
 
-		assert.Equal(t, storedHash, getKeyHashHeader(t, ts, "/tyk/keys/"+key))
-		assert.Equal(t, storedHash, getKeyHashHeader(t, ts, "/tyk/keys/"+certID+"?username=true&org_id="+orgID))
-		assert.Empty(t, getKeyHashHeader(t, ts, "/tyk/keys/"+storedHash+"?hashed=true"), "caller already has the hash")
+		assert.Equal(t, storedHash, getKeyHash(t, ts, "/tyk/keys/"+key))
+		assert.Equal(t, storedHash, getKeyHash(t, ts, "/tyk/keys/"+certID+"?username=true&org_id="+orgID))
+		assert.Empty(t, getKeyHash(t, ts, "/tyk/keys/"+storedHash+"?hashed=true"), "caller already has the hash")
 	})
 
-	t.Run("hashing disabled: no header", func(t *testing.T) {
+	t.Run("hashing disabled: no key_hash", func(t *testing.T) {
 		ts, key, _ := setup(t, false)
 
-		assert.Empty(t, getKeyHashHeader(t, ts, "/tyk/keys/"+key))
+		assert.Empty(t, getKeyHash(t, ts, "/tyk/keys/"+key))
 	})
 }
 
