@@ -1932,7 +1932,7 @@ func (gw *Gateway) keyHandler(w http.ResponseWriter, r *http.Request) {
 				obj, code = gw.handleGetDetail(origKeyName, apiID, orgID, isHashed)
 			}
 			if code == http.StatusOK && !isHashed && gwConfig.HashKeys {
-				gw.setKeyHashHeader(w, obj)
+				obj = withKeyHash(obj)
 			}
 		} else {
 			// Return list of keys
@@ -1973,14 +1973,20 @@ func (gw *Gateway) keyHandler(w http.ResponseWriter, r *http.Request) {
 	doJSONWrite(w, code, obj)
 }
 
-// setKeyHashHeader exposes the stored hash of a key found by a non-hash identifier (raw key, username, certificate ID),
+// keyDetailWithHash is the single key response extended with the hash the key is stored under.
+type keyDetailWithHash struct {
+	user.SessionState
+	KeyHash string `json:"key_hash,omitempty"`
+}
+
+// withKeyHash adds the stored hash of a key found by a non-hash identifier (raw key, username, certificate ID),
 // so clients do not have to derive it from the identifier they searched with.
-func (gw *Gateway) setKeyHashHeader(w http.ResponseWriter, obj interface{}) {
+func withKeyHash(obj interface{}) interface{} {
 	session, ok := obj.(user.SessionState)
 	if !ok || session.KeyID == "" {
-		return
+		return obj
 	}
-	w.Header().Set(header.XTykKeyHash, storage.HashKey(session.KeyID, true))
+	return keyDetailWithHash{SessionState: session, KeyHash: storage.HashKey(session.KeyID, true)}
 }
 
 type PolicyUpdateObj struct {

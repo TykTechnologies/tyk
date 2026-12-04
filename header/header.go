@@ -48,7 +48,6 @@ const (
 	XTykAuthorization     = "X-Tyk-Authorization"
 	XTykAcceptExampleName = "X-Tyk-Accept-Example-Name"
 	XTykAcceptExampleCode = "X-Tyk-Accept-Example-Code"
-	XTykKeyHash           = "X-Tyk-Key-Hash"
 )
 
 // Node metadata the gateway sends to the Dashboard on every register

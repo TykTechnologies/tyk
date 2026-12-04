@@ -2528,7 +2528,7 @@ paths:
                 throttle_interval: 10
                 throttle_retry_limit: 10
               schema:
-                $ref: '#/components/schemas/SessionState'
+                $ref: '#/components/schemas/KeyDetail'
           description: Key fetched.
         "400":
           content:
@@ -8018,6 +8018,16 @@ components:
         storage_engine:
           type: string
       type: object
+    KeyDetail:
+      allOf:
+      - $ref: '#/components/schemas/SessionState'
+      - properties:
+          key_hash:
+            description: Hash the key is stored under. Returned only when key hashing
+              is enabled and the key was not requested by hash.
+            example: 5e9d9544a1dcd60001d0ed20e7f75f9e03534825b7aef9df749582e5
+            type: string
+        type: object
     SessionState:
       properties:
         access_rights:
