@@ -113,14 +113,14 @@ func TestBuildExchangeForm(t *testing.T) {
 	target := &oauth2common.Target{Audience: "https://upstream", Scopes: []string{"read", "write"}}
 
 	t.Run("sets RFC 8693 grant + subject token fields", func(t *testing.T) {
-		form := buildExchangeForm(provider, "subject-token", target, oas.OAuth2ClientAuthBasic)
+		form := buildExchangeForm(provider, "subject-token", "", target, oas.OAuth2ClientAuthBasic)
 		assert.Equal(t, oas.OAuth2GrantTypeTokenExchange, form.Get(oas.OAuth2FormGrantType))
 		assert.Equal(t, "subject-token", form.Get(oas.OAuth2FormSubjectToken))
 		assert.Equal(t, oas.OAuth2TokenTypeAccessToken, form.Get(oas.OAuth2FormSubjectTokenType))
 	})
 
 	t.Run("always requests an access token", func(t *testing.T) {
-		form := buildExchangeForm(provider, "s", target, oas.OAuth2ClientAuthBasic)
+		form := buildExchangeForm(provider, "s", "", target, oas.OAuth2ClientAuthBasic)
 		assert.Equal(t, oas.OAuth2TokenTypeAccessToken, form.Get(oas.OAuth2FormRequestedTokenType))
 	})
 
@@ -144,7 +144,7 @@ func TestBuildExchangeForm(t *testing.T) {
 				p := &oas.OAuth2TokenExchangeProvider{DefaultTarget: &oas.OAuth2DefaultTarget{Audience: tc.audience}}
 				target := oauth2common.MergeTargetForProvider(nil, p, nil)
 				require.NotNil(t, target)
-				form := buildExchangeForm(provider, "s", target, oas.OAuth2ClientAuthBasic)
+				form := buildExchangeForm(provider, "s", "", target, oas.OAuth2ClientAuthBasic)
 				assert.Equal(t, tc.audience, form.Get(oas.OAuth2FormAudience))
 				assert.Equal(t, tc.wantResource, form[oas.OAuth2FormResource])
 			})
@@ -164,7 +164,7 @@ func TestBuildExchangeForm(t *testing.T) {
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
-				form := buildExchangeForm(provider, "s", &oauth2common.Target{Audience: tc.audience, Resources: tc.resources}, oas.OAuth2ClientAuthBasic)
+				form := buildExchangeForm(provider, "s", "", &oauth2common.Target{Audience: tc.audience, Resources: tc.resources}, oas.OAuth2ClientAuthBasic)
 				assert.Equal(t, tc.audience, form.Get(oas.OAuth2FormAudience))
 				assert.Equal(t, tc.resources, form[oas.OAuth2FormResource])
 			})
@@ -172,25 +172,25 @@ func TestBuildExchangeForm(t *testing.T) {
 	})
 
 	t.Run("scopes are space-joined and customParams included", func(t *testing.T) {
-		form := buildExchangeForm(provider, "s", target, oas.OAuth2ClientAuthBasic)
+		form := buildExchangeForm(provider, "s", "", target, oas.OAuth2ClientAuthBasic)
 		assert.Equal(t, "read write", form.Get(oas.OAuth2FormScope))
 		assert.Equal(t, "broker", form.Get("requested_issuer"))
 	})
 
 	t.Run("client_secret_post injects credentials into the form", func(t *testing.T) {
-		form := buildExchangeForm(provider, "s", target, oas.OAuth2ClientAuthPost)
+		form := buildExchangeForm(provider, "s", "", target, oas.OAuth2ClientAuthPost)
 		assert.Equal(t, "cid", form.Get(oas.OAuth2FormClientID))
 		assert.Equal(t, "secret", form.Get(oas.OAuth2FormClientSecret))
 	})
 
 	t.Run("basic auth keeps credentials out of the form", func(t *testing.T) {
-		form := buildExchangeForm(provider, "s", target, oas.OAuth2ClientAuthBasic)
+		form := buildExchangeForm(provider, "s", "", target, oas.OAuth2ClientAuthBasic)
 		assert.Empty(t, form.Get(oas.OAuth2FormClientID))
 		assert.Empty(t, form.Get(oas.OAuth2FormClientSecret))
 	})
 
 	t.Run("empty audience and scopes omit those fields", func(t *testing.T) {
-		form := buildExchangeForm(provider, "s", &oauth2common.Target{}, oas.OAuth2ClientAuthBasic)
+		form := buildExchangeForm(provider, "s", "", &oauth2common.Target{}, oas.OAuth2ClientAuthBasic)
 		assert.Empty(t, form.Get(oas.OAuth2FormAudience))
 		assert.Empty(t, form.Get(oas.OAuth2FormScope))
 	})
@@ -321,7 +321,7 @@ func TestExchangeAtIdP(t *testing.T) {
 			ClientAuth:    &oas.OAuth2ClientAuth{Method: oas.OAuth2ClientAuthBasic, ClientID: "cid", ClientSecret: "secret"},
 		}
 
-		tok, ttl, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), provider, "inbound-token", target)
+		tok, ttl, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), provider, "inbound-token", "", target)
 		require.NoError(t, err)
 		assert.Equal(t, "exchanged", tok)
 		assert.Equal(t, 120*time.Second, ttl)
@@ -340,7 +340,7 @@ func TestExchangeAtIdP(t *testing.T) {
 		defer idp.Close()
 
 		provider := &oas.OAuth2TokenExchangeProvider{Name: "p", TokenEndpoint: idp.URL}
-		_, _, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), provider, "inbound", target)
+		_, _, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), provider, "inbound", "", target)
 		require.Error(t, err)
 		var failed *oauth2common.ExchangeFailedError
 		require.ErrorAs(t, err, &failed)
@@ -349,7 +349,7 @@ func TestExchangeAtIdP(t *testing.T) {
 	})
 
 	t.Run("empty tokenEndpoint is rejected before any call", func(t *testing.T) {
-		_, _, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), &oas.OAuth2TokenExchangeProvider{Name: "p"}, "inbound", target)
+		_, _, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), &oas.OAuth2TokenExchangeProvider{Name: "p"}, "inbound", "", target)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "tokenEndpoint is empty")
 	})
@@ -452,7 +452,7 @@ func TestExchangeAtIdP_RequestedTokenType(t *testing.T) {
 			var sawField bool
 			idp := fakeIdP(t, tc.issued, tc.tokenType, &gotRequested, &sawField)
 
-			tok, _, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), provider(idp.URL, tc.grant), "inbound", target)
+			tok, _, err := mwWithoutTykOps().exchangeAtIdP(context.Background(), provider(idp.URL, tc.grant), "inbound", "", target)
 
 			assert.Equal(t, tc.wantField, sawField)
 			if tc.wantField {
