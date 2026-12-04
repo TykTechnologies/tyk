@@ -1205,6 +1205,72 @@ func TestKeyHandler_DefaultMinTokenLengthFloorOnCreate(t *testing.T) {
 	}
 }
 
+func TestKeyHandler_KeyHash(t *testing.T) {
+	const orgID = "default"
+
+	setup := func(t *testing.T, hashKeys bool) (*Test, string, string) {
+		t.Helper()
+		ts := StartTest(func(c *config.Config) {
+			c.HashKeys = hashKeys
+			c.HashKeyFunction = storage.HashSha256
+		})
+		t.Cleanup(ts.Close)
+
+		ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+			spec.APIID = "cert-api"
+			spec.OrgID = orgID
+			spec.UseKeylessAccess = false
+			spec.UseStandardAuth = true
+			spec.AuthConfigs = map[string]apidef.AuthConfig{
+				apidef.AuthTokenType: {UseCertificate: true},
+			}
+		})
+
+		certPem, _, _, _ := certs.GenCertificate(&x509.Certificate{}, false)
+		certID, err := ts.Gw.CertificateManager.Add(certPem, "")
+		require.NoError(t, err)
+		t.Cleanup(func() { ts.Gw.CertificateManager.Delete(certID, "") })
+
+		_, key := ts.CreateSession(func(s *user.SessionState) {
+			s.OrgID = orgID
+			s.Certificate = certID
+			s.AccessRights = map[string]user.AccessDefinition{"cert-api": {APIID: "cert-api", Versions: []string{"v1"}}}
+		})
+		require.NotEmpty(t, key)
+
+		return ts, key, certID
+	}
+
+	getKeyHash := func(t *testing.T, ts *Test, path string) string {
+		t.Helper()
+		resp, err := ts.Run(t, test.TestCase{Method: http.MethodGet, Path: path, AdminAuth: true, Code: http.StatusOK})
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		var body struct {
+			OrgID   string `json:"org_id"`
+			KeyHash string `json:"key_hash"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		require.Equal(t, orgID, body.OrgID, "session fields are still returned")
+		return body.KeyHash
+	}
+
+	t.Run("hashed keys: same stored hash whatever the lookup identifier", func(t *testing.T) {
+		ts, key, certID := setup(t, true)
+		storedHash := storage.HashKey(key, true)
+
+		assert.Equal(t, storedHash, getKeyHash(t, ts, "/tyk/keys/"+key))
+		assert.Equal(t, storedHash, getKeyHash(t, ts, "/tyk/keys/"+certID+"?username=true&org_id="+orgID))
+		assert.Empty(t, getKeyHash(t, ts, "/tyk/keys/"+storedHash+"?hashed=true"), "caller already has the hash")
+	})
+
+	t.Run("hashing disabled: no key_hash", func(t *testing.T) {
+		ts, key, _ := setup(t, false)
+
+		assert.Empty(t, getKeyHash(t, ts, "/tyk/keys/"+key))
+	})
+}
+
 func TestHashKeyHandler(t *testing.T) {
 	t.Skip() // DeleteAllKeys interferes with other tests.
 
