@@ -178,23 +178,8 @@ func (r *ReloadMachinery) Queued() bool {
 // 100ms
 func (r *ReloadMachinery) EnsureQueued(t *testing.T) {
 	t.Helper()
-	tick := time.NewTicker(time.Millisecond)
-	defer tick.Stop()
-
-	for {
-		timeout := time.NewTimer(100 * time.Millisecond)
-
-		select {
-		case <-timeout.C:
-			t.Fatal("Timedout waiting for reload to be queued")
-		case <-tick.C:
-			if !timeout.Stop() {
-				<-timeout.C
-			}
-			if r.Queued() {
-				return
-			}
-		}
+	if !waitForReload(r.Queued, 100*time.Millisecond) {
+		t.Fatal("Timed out waiting for reload to be queued")
 	}
 }
 
@@ -202,24 +187,25 @@ func (r *ReloadMachinery) EnsureQueued(t *testing.T) {
 // 200ms
 func (r *ReloadMachinery) EnsureReloaded(t *testing.T) {
 	t.Helper()
+	if !waitForReload(r.Reloaded, 200*time.Millisecond) {
+		t.Fatal("Timed out waiting for reload to complete")
+	}
+}
 
+func waitForReload(ready func() bool, timeout time.Duration) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
-	for {
-		timeout := time.NewTimer(200 * time.Millisecond)
 
+	for !ready() {
 		select {
-		case <-timeout.C:
-			t.Fatal("Timedout waiting for reload to be queued")
+		case <-deadline.C:
+			return ready()
 		case <-tick.C:
-			if !timeout.Stop() {
-				<-timeout.C
-			}
-			if r.Reloaded() {
-				return
-			}
 		}
 	}
+	return true
 }
 
 // Tick triggers reload
