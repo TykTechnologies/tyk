@@ -1887,7 +1887,7 @@ func (gw *Gateway) keyHandler(w http.ResponseWriter, r *http.Request) {
 			if gwConfig.HashKeys {
 				// get all keys is disabled by default
 				if !gwConfig.EnableHashedKeysListing {
-					doJSONWrite(w, http.StatusNotFound, apiError("Hashed key listing is disabled in config (enable_hashed_keys_listing)"))
+					doJSONWrite(w, http.StatusNotFound, apiError("Hashed key listing is disabled in the Gateway config: set enable_hashed_keys_listing to true in tyk.conf (or TYK_GW_ENABLEHASHEDKEYSLISTING)"))
 					return
 				}
 				obj, code = gw.handleGetAllKeys(r.Context(), "", apiID, true)
@@ -3411,6 +3411,30 @@ func ctxGetVersionName(r *http.Request) *string {
 
 func ctxSetVersionName(r *http.Request, vName *string) {
 	setCtxValue(r, ctx.VersionName, vName)
+}
+
+func ctxGetURLVersionSegment(r *http.Request) string {
+	if v, ok := r.Context().Value(ctx.URLVersionSegment).(string); ok {
+		return v
+	}
+
+	return ""
+}
+
+func ctxSetURLVersionSegment(r *http.Request, segment string) {
+	setCtxValue(r, ctx.URLVersionSegment, segment)
+}
+
+func ctxGetBaseListenPath(r *http.Request) string {
+	if v, ok := r.Context().Value(ctx.BaseListenPath).(string); ok {
+		return v
+	}
+
+	return ""
+}
+
+func ctxSetBaseListenPath(r *http.Request, listenPath string) {
+	setCtxValue(r, ctx.BaseListenPath, listenPath)
 }
 
 func ctxSetOrigRequestURL(r *http.Request, url *url.URL) {
