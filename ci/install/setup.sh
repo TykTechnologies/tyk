@@ -117,5 +117,14 @@ fi
 #sed -i 's#TYK_GATEWAY_DOMAIN#'$TYK_GATEWAY_DOMAIN'#g' $DIR/tyk.conf
 
 echo "==> File written to ./tyk.conf"
-sudo cp $DIR/tyk.conf $DIR/../tyk.conf
+# Root needs no sudo, and containers often do not have it. The Gateway will
+# not start with the packaged tyk.conf, so a failed copy must stop here.
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+	SUDO="sudo"
+fi
+if ! $SUDO cp "$DIR/tyk.conf" "$DIR/../tyk.conf"; then
+	echo "==> Could not copy tyk.conf to $DIR/../tyk.conf" >&2
+	exit 1
+fi
 echo "==> File copied to $DIR/../tyk.conf"
