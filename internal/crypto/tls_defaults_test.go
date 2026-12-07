@@ -201,3 +201,40 @@ func TestSetLegacyTLSDefaultsConcurrent(t *testing.T) {
 		assert.Same(t, orig, http.DefaultTransport)
 	}
 }
+
+func TestSetLegacyTLSDefaultsReportsChange(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	setLegacyTLSDefaultsForTest(t, false)
+
+	assert.False(t, SetLegacyTLSDefaults(false), "unchanged")
+	assert.True(t, SetLegacyTLSDefaults(true), "off -> on")
+	assert.False(t, SetLegacyTLSDefaults(true), "unchanged")
+	assert.True(t, SetLegacyTLSDefaults(false), "on -> off")
+}
+
+// With the setting off, http.DefaultTransport is never written, so nothing can race
+// with requests already using it.
+func TestSetLegacyTLSDefaultsOffLeavesDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	setLegacyTLSDefaultsForTest(t, false)
+
+	defaultTransportMu.Lock()
+	savedOrig, savedInstalled := originalDefaultTransport, installedDefaultTransport
+	defaultTransportMu.Unlock()
+	t.Cleanup(func() {
+		defaultTransportMu.Lock()
+		originalDefaultTransport, installedDefaultTransport = savedOrig, savedInstalled
+		defaultTransportMu.Unlock()
+		http.DefaultTransport = orig
+	})
+
+	marker := &http.Transport{}
+	http.DefaultTransport = marker
+	defaultTransportMu.Lock()
+	originalDefaultTransport, installedDefaultTransport = marker, nil
+	defaultTransportMu.Unlock()
+	SetLegacyTLSDefaults(false)
+	assert.Same(t, marker, http.DefaultTransport)
+}

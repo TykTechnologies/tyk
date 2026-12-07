@@ -43,17 +43,25 @@ var legacyDefaultCipherSuites = []uint16{
 // config file and environment, so in practice that happens once, at start-up; setting
 // the config again with the same value (as config reloads do) returns early.
 // Calls are serialised, so the setting and the transport cannot get out of step.
-func SetLegacyTLSDefaults(on bool) {
+// It reports whether the setting changed (the first call always counts as a change),
+// so the caller can log it once.
+func SetLegacyTLSDefaults(on bool) (changed bool) {
 	defaultTransportMu.Lock()
 	defer defaultTransportMu.Unlock()
 
 	prev := legacyTLSDefaults.Swap(on)
 	first := !legacyTLSDefaultsSet.Swap(true)
 	if prev == on && !first {
-		return
+		return false
 	}
 	applyDefaultTransportLocked(on)
+	return true
 }
+
+// LegacyTLSDefaultsWarning is the message to log when the legacy TLS defaults are on.
+const LegacyTLSDefaultsWarning = "legacy_tls_defaults is enabled: where TLS settings leave them unset, " +
+	"the 3DES and RSA key exchange cipher suites (and TLS 1.0/1.1 on listeners without a minimum version) are accepted and offered. " +
+	"These are weak; set legacy_tls_defaults to false once old clients and servers are upgraded."
 
 // legacyTLSDefaultsSet is true once SetLegacyTLSDefaults has run.
 var legacyTLSDefaultsSet atomic.Bool
@@ -141,7 +149,11 @@ func applyDefaultTransportLocked(on bool) {
 		return
 	}
 	if !on {
-		http.DefaultTransport = originalDefaultTransport
+		// Write only when something was installed: with the setting off (the default on
+		// master) http.DefaultTransport is never written.
+		if current != originalDefaultTransport {
+			http.DefaultTransport = originalDefaultTransport
+		}
 		installedDefaultTransport = nil
 		return
 	}

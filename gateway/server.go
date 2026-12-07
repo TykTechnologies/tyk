@@ -2702,7 +2702,9 @@ func (gw *Gateway) SetConfig(conf config.Config, skipReload ...bool) {
 	gw.config.Store(conf)
 	gw.configMu.Unlock()
 
-	crypto.SetLegacyTLSDefaults(conf.LegacyTLSDefaultsEnabled())
+	if crypto.SetLegacyTLSDefaults(conf.LegacyTLSDefaultsEnabled()) && conf.LegacyTLSDefaultsEnabled() {
+		mainLog.Warn(crypto.LegacyTLSDefaultsWarning)
+	}
 
 	// Invalidate cached config viewer so the next request rebuilds it
 	// with the updated configuration.
