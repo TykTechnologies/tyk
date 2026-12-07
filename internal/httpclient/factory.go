@@ -414,57 +414,57 @@ func (f *ExternalHTTPClientFactory) getServiceTransport(serviceType string) *htt
 	switch serviceType {
 	case config.ServiceTypeOAuth:
 		// OAuth/JWT needs reliable connections for authentication
-		return crypto.TransportTLSDefaults(&http.Transport{
+		return &http.Transport{
 			MaxIdleConns:          50,
 			MaxIdleConnsPerHost:   10,
 			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-		})
+		}
 	case config.ServiceTypeWebhook:
 		// Webhooks need reliable delivery
-		return crypto.TransportTLSDefaults(&http.Transport{
+		return &http.Transport{
 			MaxIdleConns:          50,
 			MaxIdleConnsPerHost:   10,
 			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-		})
+		}
 	case config.ServiceTypeHealth:
 		// Health checks need quick, frequent connections
-		return crypto.TransportTLSDefaults(&http.Transport{
+		return &http.Transport{
 			MaxIdleConns:          20,
 			MaxIdleConnsPerHost:   5,
 			IdleConnTimeout:       15 * time.Second,
 			TLSHandshakeTimeout:   5 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-		})
+		}
 	case config.ServiceTypeDiscovery:
 		// Service discovery needs quick responses
-		return crypto.TransportTLSDefaults(&http.Transport{
+		return &http.Transport{
 			MaxIdleConns:          30,
 			MaxIdleConnsPerHost:   5,
 			IdleConnTimeout:       20 * time.Second,
 			TLSHandshakeTimeout:   5 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-		})
+		}
 	case config.ServiceTypeStorage:
 		// Storage may need longer-lived connections
-		return crypto.TransportTLSDefaults(&http.Transport{
+		return &http.Transport{
 			MaxIdleConns:          50,
 			MaxIdleConnsPerHost:   15,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-		})
+		}
 	default:
 		// Default transport configuration
-		return crypto.TransportTLSDefaults(&http.Transport{
+		return &http.Transport{
 			MaxIdleConns:          100,
 			MaxIdleConnsPerHost:   10,
 			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-		})
+		}
 	}
 }

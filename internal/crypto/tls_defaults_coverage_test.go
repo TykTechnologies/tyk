@@ -22,6 +22,10 @@ var tlsDefaultsExceptions = map[string]string{
 	"gateway/reverse_proxy.go:defaultTransport:http.Transport": "TLS config set by the caller (httpTransport)",
 	// In-memory connections to internal APIs, no TLS.
 	"gateway/reverse_proxy.go:memConnClient:http.Transport": "in-memory transport, no TLS",
+	// CreateClient sets the TLS config of these transports from getTLSConfig, which applies
+	// ClientTLSDefaults. Wrapping them as well would turn on HTTP/2, which these clients
+	// never used.
+	"internal/httpclient/factory.go:getServiceTransport:http.Transport": "TLS config set by CreateClient (getTLSConfig)",
 }
 
 // skipTLSDefaultsDir reports directories that hold only test helpers or other modules.
