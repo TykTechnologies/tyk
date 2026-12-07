@@ -160,9 +160,9 @@ func (k *JWTMiddleware) legacyGetSecretFromURL(url, kid, keyType string) (interf
 	if err != nil {
 		// Fallback to original client
 		client = &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: crypto.ClientTLSDefaults(&tls.Config{InsecureSkipVerify: k.Gw.GetConfig().JWTSSLInsecureSkipVerify}),
-			},
+			Transport: crypto.TransportTLSDefaults(&http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: k.Gw.GetConfig().JWTSSLInsecureSkipVerify},
+			}),
 		}
 	}
 
@@ -1907,9 +1907,9 @@ func parseJWTKey(signingMethod string, secret interface{}) (interface{}, error) 
 // getJWK gets the JWK from URL.
 func getJWK(url string, jwtSSLInsecureSkipVerify bool) (*jose.JSONWebKeySet, error) {
 	client := http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: crypto.ClientTLSDefaults(&tls.Config{InsecureSkipVerify: jwtSSLInsecureSkipVerify}),
-		},
+		Transport: crypto.TransportTLSDefaults(&http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: jwtSSLInsecureSkipVerify},
+		}),
 	}
 
 	return getJWKWithClient(url, &client)

@@ -105,11 +105,13 @@ func checkTLSDefaultsFile(t *testing.T, root, rel string) []string {
 			case *ast.CompositeLit:
 				switch {
 				case isSel(x.Type, tlsName, "Config"):
-					if !wrappedBy(stack, "ServerTLSDefaults", "ClientTLSDefaults") && !isServerConfigVar(parent, stack) {
+					if !wrappedBy(stack, "ServerTLSDefaults", "ClientTLSDefaults") &&
+						!passedLater(parent, stack, "ServerTLSDefaults", "ClientTLSDefaults") &&
+						!inWrappedTransport(stack, httpName) {
 						report(x, owner, "tls.Config", "tls.Config without the legacy TLS defaults")
 					}
 				case isSel(x.Type, httpName, "Transport"):
-					if !wrappedBy(stack, "TransportTLSDefaults") && !hasField(x, "TLSClientConfig") {
+					if !transportWrapped(stack) && !hasField(x, "TLSClientConfig") {
 						report(x, owner, "http.Transport", "http.Transport without a TLS config")
 					}
 				}
@@ -129,9 +131,14 @@ func checkTLSDefaultsFile(t *testing.T, root, rel string) []string {
 	return problems
 }
 
-// isServerConfigVar accepts `cfg := tls.Config{...}` when a later statement of the same
-// block passes &cfg to ServerTLSDefaults (the Gateway listener builds its config this way).
-func isServerConfigVar(parent ast.Node, stack []ast.Node) bool {
+// passedLater accepts `v := <literal>` (or `v := &<literal>`) when a later statement of
+// the same block passes v or &v to one of the helpers (the Gateway and Dashboard
+// listeners build their config this way, dcrp its transports).
+func passedLater(parent ast.Node, stack []ast.Node, helpers ...string) bool {
+	// The literal may sit under a & operator: v := &T{...}.
+	if u, ok := parent.(*ast.UnaryExpr); ok && u.Op == token.AND && len(stack) >= 3 {
+		parent = stack[len(stack)-3]
+	}
 	assign, ok := parent.(*ast.AssignStmt)
 	if !ok || len(assign.Lhs) != 1 {
 		return false
@@ -148,10 +155,14 @@ func isServerConfigVar(parent ast.Node, stack []ast.Node) bool {
 		found := false
 		ast.Inspect(block, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
-			if !ok || !calls(call, "ServerTLSDefaults", "ClientTLSDefaults") || len(call.Args) != 1 {
+			if !ok || !calls(call, helpers...) || len(call.Args) != 1 {
 				return true
 			}
-			if u, ok := call.Args[0].(*ast.UnaryExpr); ok && u.Op == token.AND && isIdent(u.X, name.Name) {
+			arg := call.Args[0]
+			if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				arg = u.X
+			}
+			if isIdent(arg, name.Name) {
 				found = true
 			}
 			return true
@@ -159,6 +170,42 @@ func isServerConfigVar(parent ast.Node, stack []ast.Node) bool {
 		return found
 	}
 	return false
+}
+
+// transportWrapped reports whether the http.Transport literal at the end of stack
+// goes through TransportTLSDefaults, directly or through a variable.
+func transportWrapped(stack []ast.Node) bool {
+	parent := ast.Node(nil)
+	if len(stack) >= 2 {
+		parent = stack[len(stack)-2]
+	}
+	return wrappedBy(stack, "TransportTLSDefaults") || passedLater(parent, stack, "TransportTLSDefaults")
+}
+
+// inWrappedTransport accepts a tls.Config literal that is the TLSClientConfig of an
+// http.Transport literal going through TransportTLSDefaults, which applies the
+// client defaults to it. This keeps lines such as InsecureSkipVerify unchanged.
+func inWrappedTransport(stack []ast.Node, httpName string) bool {
+	n := len(stack)
+	// ... Transport{TLSClientConfig: &tls.Config{...}} or TLSClientConfig: tls.Config literal
+	i := n - 2
+	if i >= 0 {
+		if u, ok := stack[i].(*ast.UnaryExpr); ok && u.Op == token.AND {
+			i--
+		}
+	}
+	if i < 1 {
+		return false
+	}
+	kv, ok := stack[i].(*ast.KeyValueExpr)
+	if !ok || !isIdent(kv.Key, "TLSClientConfig") {
+		return false
+	}
+	tr, ok := stack[i-1].(*ast.CompositeLit)
+	if !ok || !isSel(tr.Type, httpName, "Transport") {
+		return false
+	}
+	return transportWrapped(stack[:i])
 }
 
 func wrappedBy(stack []ast.Node, names ...string) bool {
