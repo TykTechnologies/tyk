@@ -403,9 +403,17 @@ type HealthCheckConfig struct {
 }
 
 type LivenessCheckConfig struct {
-	// Frequencies of performing interval healthchecks for Redis, Dashboard, and RPC layer.
-	// Expressed in Nanoseconds. For example: 1000000000 -> 1s.
-	// Default: 10 seconds.
+	// The interval between health checks of Gateway dependencies reported in the liveness and readiness endpoints:
+	// Redis, Tyk Dashboard and the RPC layer (Tyk MDCB).
+	// The accepted format depends on how the option is set:
+	//
+	// * In `tyk.conf`: an integer number of nanoseconds.
+	//   For example, `10000000000` means 10 seconds and `10` means 10 nanoseconds.
+	//   A duration string such as `"10s"` is not accepted.
+	// * In the environment variable `TYK_GW_LIVENESSCHECK_CHECKDURATION`: a Go duration string.
+	//   For example, `10s` or `500ms`. A bare integer is not accepted.
+	//
+	// Default: 10 seconds, also used when the value is 0 or negative.
 	CheckDuration time.Duration `json:"check_duration"`
 }
 
@@ -1175,12 +1183,14 @@ type Config struct {
 	// This section enables the configuration of the health-check API endpoint and the size of the sample data cache (in seconds).
 	HealthCheck HealthCheckConfig `json:"health_check"`
 
-	// HealthCheckEndpointName Enables you to change the liveness endpoint.
-	// Default is "/hello"
+	// The name of the liveness endpoint, without the leading slash.
+	// A leading slash makes the endpoint return `404`.
+	// Default: "hello", served at `/hello`.
 	HealthCheckEndpointName string `json:"health_check_endpoint_name"`
 
-	// ReadinessCheckEndpointName Enables you to change the readiness endpoint
-	// Default is "/ready"
+	// The name of the readiness endpoint, without the leading slash.
+	// A leading slash makes the endpoint return `404`.
+	// Default: "ready", served at `/ready`.
 	ReadinessCheckEndpointName string `json:"readiness_check_endpoint_name"`
 
 	// GracefulShutdownTimeoutDuration sets how many seconds the gateway should wait for an existing connection
