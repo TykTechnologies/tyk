@@ -51,6 +51,13 @@ var tests = []struct {
 		"Additional property enable_jsvmm is not allowed",
 	},
 	{"Empty", `{}`, nil},
+	{"LegacyTLSDefaultsTrue", `{"legacy_tls_defaults": true}`, nil},
+	{"LegacyTLSDefaultsFalse", `{"legacy_tls_defaults": false}`, nil},
+	{"LegacyTLSDefaultsNull", `{"legacy_tls_defaults": null}`, nil},
+	{
+		"LegacyTLSDefaultsWrongType", `{"legacy_tls_defaults": "yes"}`,
+		"legacy_tls_defaults of type bool",
+	},
 	{"Default", onDefaults(`{}`), nil},
 	{
 		"TrustedProxyCIDRs", `{"http_server_options":{"trusted_proxy_cidrs":["10.0.0.0/8","2001:db8::/32"]}}`, nil,

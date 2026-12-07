@@ -797,7 +797,8 @@ func proxyFromAPI(api *APISpec) func(*http.Request) (*url.URL, error) {
 }
 
 func tlsClientConfig(s *APISpec, gw *Gateway) *tls.Config {
-	config := &tls.Config{}
+	// Explicit cipher settings below overwrite the legacy defaults.
+	config := crypto.ClientTLSDefaults(&tls.Config{})
 
 	if s.Protocol == "tls" || s.Protocol == "tcp" {
 		targetURL, err := url.Parse(s.Proxy.TargetURL)
@@ -861,7 +862,8 @@ func tlsClientConfig(s *APISpec, gw *Gateway) *tls.Config {
 func (p *ReverseProxy) httpTransport(dialTimeout float64, req *http.Request, outReq *http.Request) *TykRoundTripper {
 	p.logger.Debug("Creating new transport")
 	transport := p.defaultTransport(dialTimeout) // modifies a newly created transport
-	transport.TLSClientConfig = &tls.Config{}
+	// Explicit cipher settings below overwrite the legacy defaults.
+	transport.TLSClientConfig = crypto.ClientTLSDefaults(&tls.Config{})
 	transport.Proxy = proxyFromAPI(p.TykAPISpec)
 
 	if p.Gw.GetConfig().ProxySSLInsecureSkipVerify {

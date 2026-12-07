@@ -151,13 +151,12 @@ func (t *SSETap) Read(p []byte) (int, error) {
 				t.failStrictFiltering(io.EOF)
 			}
 		}
-		if t.outputBuffer.Len() == 0 && t.upstreamEOF {
-			if len(t.inputBuffer) > 0 {
-				// Forward leftover bytes unchanged (incomplete event
-				// at stream end).
-				t.outputBuffer.Write(t.inputBuffer)
-				t.inputBuffer = nil
-			}
+		if t.upstreamEOF && len(t.inputBuffer) > 0 {
+			// Forward leftover bytes unchanged (incomplete event at stream
+			// end), after any events completed by the same read: once
+			// upstreamEOF is set, nothing else would send them.
+			t.outputBuffer.Write(t.inputBuffer)
+			t.inputBuffer = nil
 		}
 
 		// Loop continues; next iteration will either return output or EOF.
