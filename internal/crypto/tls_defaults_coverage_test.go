@@ -16,12 +16,12 @@ import (
 )
 
 // tlsDefaultsExceptions lists code that builds a TLS config or an HTTP transport
-// without the legacy TLS defaults helpers, keyed by "path:function", with the reason.
+// without the legacy TLS defaults helpers, keyed by "path:function:construct", with the reason.
 var tlsDefaultsExceptions = map[string]string{
 	// The transport gets its TLS config from httpTransport, which applies the defaults.
-	"gateway/reverse_proxy.go:defaultTransport": "TLS config set by the caller (httpTransport)",
+	"gateway/reverse_proxy.go:defaultTransport:http.Transport": "TLS config set by the caller (httpTransport)",
 	// In-memory connections to internal APIs, no TLS.
-	"gateway/reverse_proxy.go:memConnClient": "in-memory transport, no TLS",
+	"gateway/reverse_proxy.go:memConnClient:http.Transport": "in-memory transport, no TLS",
 }
 
 // skipTLSDefaultsDir reports directories that hold only test helpers or other modules.
@@ -79,8 +79,8 @@ func checkTLSDefaultsFile(t *testing.T, root, rel string) []string {
 	}
 
 	var problems []string
-	report := func(n ast.Node, owner, what string) {
-		key := rel + ":" + owner
+	report := func(n ast.Node, owner, construct, what string) {
+		key := rel + ":" + owner + ":" + construct
 		if _, ok := tlsDefaultsExceptions[key]; ok {
 			return
 		}
@@ -106,11 +106,11 @@ func checkTLSDefaultsFile(t *testing.T, root, rel string) []string {
 				switch {
 				case isSel(x.Type, tlsName, "Config"):
 					if !wrappedBy(stack, "ServerTLSDefaults", "ClientTLSDefaults") && !isServerConfigVar(parent, stack) {
-						report(x, owner, "tls.Config without the legacy TLS defaults")
+						report(x, owner, "tls.Config", "tls.Config without the legacy TLS defaults")
 					}
 				case isSel(x.Type, httpName, "Transport"):
 					if !wrappedBy(stack, "TransportTLSDefaults") && !hasField(x, "TLSClientConfig") {
-						report(x, owner, "http.Transport without a TLS config")
+						report(x, owner, "http.Transport", "http.Transport without a TLS config")
 					}
 				}
 			case *ast.CallExpr:
@@ -118,7 +118,7 @@ func checkTLSDefaultsFile(t *testing.T, root, rel string) []string {
 					switch sel.Sel.Name {
 					case "Dial", "DialWithDialer", "Client", "Server", "Listen":
 						if last := x.Args[len(x.Args)-1]; isIdent(last, "nil") {
-							report(x, owner, "tls."+sel.Sel.Name+" with a nil config")
+							report(x, owner, "tls."+sel.Sel.Name, "tls."+sel.Sel.Name+" with a nil config")
 						}
 					}
 				}

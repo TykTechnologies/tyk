@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -79,15 +80,13 @@ func handshake(server, client *tls.Config) bool {
 	sc, cc := net.Pipe()
 	defer sc.Close()
 	defer cc.Close()
-	deadline := time.Now().Add(5 * time.Second)
-	if sc.SetDeadline(deadline) != nil || cc.SetDeadline(deadline) != nil {
-		return false
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	srv := tls.Server(sc, server)
 	errc := make(chan error, 1)
-	go func() { errc <- srv.Handshake() }()
+	go func() { errc <- srv.HandshakeContext(ctx) }()
 	cli := tls.Client(cc, client)
-	cerr := cli.Handshake()
+	cerr := cli.HandshakeContext(ctx)
 	if cerr != nil {
 		cc.Close()
 	}

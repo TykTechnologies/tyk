@@ -161,13 +161,16 @@ func TestSetLegacyTLSDefaultsAfterDefaultTransportWasUsed(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = orig })
 	setLegacyTLSDefaultsForTest(t, false)
 
-	res, err := http.Get("http://127.0.0.1:1") // connection refused is fine; it initialises the transport
-	if err == nil {
-		res.Body.Close()
+	// Connection refused is fine; the request initialises the transport.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:1", nil)
+	require.NoError(t, err)
+	if res, err := http.DefaultClient.Do(req); err == nil {
+		require.NoError(t, res.Body.Close())
 	}
 
 	SetLegacyTLSDefaults(true)
-	tr := http.DefaultTransport.(*http.Transport)
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	require.True(t, ok)
 	require.NotNil(t, tr.TLSClientConfig)
 	assert.Equal(t, legacyDefaultCipherSuites, tr.TLSClientConfig.CipherSuites)
 }
