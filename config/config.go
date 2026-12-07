@@ -1852,7 +1852,7 @@ const DefaultLegacyTLSDefaults = false
 // LegacyTLSDefaultsEnabled returns legacy_tls_defaults, or the release default
 // when it is not set.
 func (c *Config) LegacyTLSDefaultsEnabled() bool {
-	if c.LegacyTLSDefaults == nil {
+	if c == nil || c.LegacyTLSDefaults == nil {
 		return DefaultLegacyTLSDefaults
 	}
 	return *c.LegacyTLSDefaults

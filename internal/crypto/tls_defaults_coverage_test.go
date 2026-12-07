@@ -79,6 +79,42 @@ func checkTLSDefaultsFile(t *testing.T, root, rel string) []string {
 	}
 
 	var problems []string
+
+	// The setting is only known once the configuration is loaded, so the helpers must
+	// not run at package initialisation: not in a package-level var, and not in a
+	// function of this file that a package-level var calls.
+	helpers := []string{"ServerTLSDefaults", "ClientTLSDefaults", "TransportTLSDefaults"}
+	initCalls := map[string]bool{}
+	for _, decl := range f.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		ast.Inspect(gd, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok {
+					initCalls[id.Name] = true
+				}
+				if calls(call, helpers...) {
+					problems = append(problems, fset.Position(call.Pos()).String()+": legacy TLS helper called at package initialisation")
+				}
+			}
+			return true
+		})
+	}
+	for _, decl := range f.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Recv != nil || !initCalls[fd.Name.Name] {
+			continue
+		}
+		ast.Inspect(fd, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && calls(call, helpers...) {
+				problems = append(problems, fset.Position(call.Pos()).String()+" ("+fd.Name.Name+"): legacy TLS helper in a function called at package initialisation")
+			}
+			return true
+		})
+	}
+
 	report := func(n ast.Node, owner, construct, what string) {
 		key := rel + ":" + owner + ":" + construct
 		if _, ok := tlsDefaultsExceptions[key]; ok {
@@ -119,7 +155,7 @@ func checkTLSDefaultsFile(t *testing.T, root, rel string) []string {
 				if sel, ok := x.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, tlsName) {
 					switch sel.Sel.Name {
 					case "Dial", "DialWithDialer", "Client", "Server", "Listen":
-						if last := x.Args[len(x.Args)-1]; isIdent(last, "nil") {
+						if len(x.Args) > 0 && isIdent(x.Args[len(x.Args)-1], "nil") {
 							report(x, owner, "tls."+sel.Sel.Name, "tls."+sel.Sel.Name+" with a nil config")
 						}
 					}

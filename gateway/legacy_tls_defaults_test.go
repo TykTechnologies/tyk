@@ -83,6 +83,9 @@ func TestLegacyTLSDefaultsOutgoing(t *testing.T) {
 	connections := []struct {
 		name string
 		do   connect
+		// usesDefaultTransport: the connection goes through http.DefaultTransport, which
+		// verifies certificates, so it must trust the test server's certificate.
+		usesDefaultTransport bool
 	}{
 		{name: "upstream transport (tlsClientConfig)", do: func(t *testing.T, url string) error {
 			t.Helper()
@@ -96,7 +99,7 @@ func TestLegacyTLSDefaultsOutgoing(t *testing.T) {
 			_, err := getJWK(url, true)
 			return err
 		}},
-		{name: "Go default client (webhooks, OAuth introspection, service discovery)", do: func(t *testing.T, url string) error {
+		{name: "Go default client (webhooks, OAuth introspection, service discovery)", usesDefaultTransport: true, do: func(t *testing.T, url string) error {
 			t.Helper()
 			// http.DefaultTransport verifies certificates; trust the test server instead
 			// of skipping verification, so only the cipher suites decide.
@@ -117,7 +120,7 @@ func TestLegacyTLSDefaultsOutgoing(t *testing.T) {
 					}
 					setLegacyTLSDefaults(t, on)
 					srv := legacyTLSUpstream(t, peer.config(), `{"keys":[]}`)
-					if c.name == connections[2].name {
+					if c.usesDefaultTransport {
 						trustTestServer(t, srv)
 					}
 					err := c.do(t, srv.URL)
