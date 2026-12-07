@@ -21,14 +21,14 @@ import (
 )
 
 const (
-	tt18239MockHeader    = "X-Mock"
-	tt18239VirtualHeader = "X-Virtual"
-	tt18239VirtualPath   = "/tt18239-virtual"
-	tt18239MockPath      = "/tt18239-mock"
+	rawRespMockHeader    = "X-Mock"
+	rawRespVirtualHeader = "X-Virtual"
+	rawRespVirtualPath   = "/raw-resp-virtual"
+	rawRespMockPath      = "/raw-resp-mock"
 )
 
-const tt18239VirtualJS = `
-function tt18239Virtual(request, session, config) {
+const rawRespVirtualJS = `
+function rawRespVirtual(request, session, config) {
 	var resp = {
 		Body: "{\"virtual\":true}",
 		Headers: {
@@ -41,10 +41,10 @@ function tt18239Virtual(request, session, config) {
 }
 `
 
-func tt18239MockOAS(t *testing.T) oas.OAS {
+func rawRespMockOAS(t *testing.T) oas.OAS {
 	t.Helper()
 
-	const operationID = "tt18239Mock"
+	const operationID = "rawRespMock"
 
 	oasDoc := oas.OAS{}
 	oasDoc.OpenAPI = "3.0.3"
@@ -56,7 +56,7 @@ func tt18239MockOAS(t *testing.T) oas.OAS {
 	responses.Set("200", &openapi3.ResponseRef{Value: &openapi3.Response{Description: &desc}})
 
 	paths := openapi3.NewPaths()
-	paths.Set(tt18239MockPath, &openapi3.PathItem{
+	paths.Set(rawRespMockPath, &openapi3.PathItem{
 		Get: &openapi3.Operation{OperationID: operationID, Responses: responses},
 	})
 	oasDoc.Paths = paths
@@ -65,9 +65,9 @@ func tt18239MockOAS(t *testing.T) oas.OAS {
 	cors := &oas.CORS{}
 	cors.Fill(apidef.CORSConfig{
 		Enable:         true,
-		AllowedOrigins: []string{tt18239Origin},
+		AllowedOrigins: []string{rawRespOrigin},
 		AllowedMethods: []string{http.MethodGet},
-		ExposedHeaders: []string{tt18239MockHeader},
+		ExposedHeaders: []string{rawRespMockHeader},
 	})
 
 	oasDoc.SetTykExtension(&oas.XTykAPIGateway{
@@ -81,7 +81,7 @@ func tt18239MockOAS(t *testing.T) oas.OAS {
 						Body:    `{"mock":true}`,
 						Headers: []oas.Header{
 							{Name: header.ContentType, Value: header.ApplicationJSON},
-							{Name: tt18239MockHeader, Value: "mock-value"},
+							{Name: rawRespMockHeader, Value: "mock-value"},
 						},
 					},
 				},
@@ -95,25 +95,25 @@ func tt18239MockOAS(t *testing.T) oas.OAS {
 // TestAnalyticsRawResponse_MockResponse covers OAS mock responses, which are
 // recorded by mockResponseMiddleware (realHitRecorder.hit).
 func TestAnalyticsRawResponse_MockResponse(t *testing.T) {
-	ts := startTT18239Test(t)
+	ts := startRawRespTest(t)
 	records := captureAnalyticsRecords(t, ts)
 
-	oasDoc := tt18239MockOAS(t)
+	oasDoc := rawRespMockOAS(t)
 	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
-		spec.APIID = "tt18239-mock"
+		spec.APIID = "raw-resp-mock"
 		spec.Proxy.ListenPath = "/"
 		spec.UseKeylessAccess = true
 		spec.EnableDetailedRecording = true
 		spec.IsOAS = true
 		spec.OAS = oasDoc
 		// keep the classic definition in line with the OAS one
-		tt18239CORS(spec)
-		spec.CORS.ExposedHeaders = []string{tt18239MockHeader}
+		rawRespCORS(spec)
+		spec.CORS.ExposedHeaders = []string{rawRespMockHeader}
 	})
 	records.reset()
 
 	resp, err := ts.Run(t, test.TestCase{
-		Path:      tt18239MockPath,
+		Path:      rawRespMockPath,
 		Headers:   originHeaders(),
 		Code:      http.StatusTeapot,
 		BodyMatch: `{"mock":true}`,
@@ -126,28 +126,28 @@ func TestAnalyticsRawResponse_MockResponse(t *testing.T) {
 
 	assertHeaderRecorded(t, "Access-Control-Allow-Origin", resp.Header, recorded.Header)
 	assertHeaderRecorded(t, "Access-Control-Expose-Headers", resp.Header, recorded.Header)
-	assertHeaderRecorded(t, tt18239MockHeader, resp.Header, recorded.Header)
+	assertHeaderRecorded(t, rawRespMockHeader, resp.Header, recorded.Header)
 	assertRecordedHeadersMatchClient(t, resp.Header, recorded.Header)
 }
 
 // TestAnalyticsRawResponse_VirtualEndpoint covers virtual endpoints, which are
 // recorded by VirtualEndpoint.ServeHTTPForCache.
 func TestAnalyticsRawResponse_VirtualEndpoint(t *testing.T) {
-	ts := startTT18239Test(t)
+	ts := startRawRespTest(t)
 	records := captureAnalyticsRecords(t, ts)
 
-	ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, tt18239CORS, func(spec *APISpec) {
+	ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, rawRespCORS, func(spec *APISpec) {
 		spec.Proxy.ListenPath = "/"
 		spec.Proxy.StripListenPath = false
-		spec.CORS.ExposedHeaders = []string{tt18239VirtualHeader}
+		spec.CORS.ExposedHeaders = []string{rawRespVirtualHeader}
 		spec.CustomMiddleware.Driver = apidef.OttoDriver
 		UpdateAPIVersion(spec, "v1", func(v *apidef.VersionInfo) {
 			v.UseExtendedPaths = true
 			v.ExtendedPaths.Virtual = []apidef.VirtualMeta{{
-				ResponseFunctionName: "tt18239Virtual",
+				ResponseFunctionName: "rawRespVirtual",
 				FunctionSourceType:   apidef.UseBlob,
-				FunctionSourceURI:    base64.StdEncoding.EncodeToString([]byte(tt18239VirtualJS)),
-				Path:                 tt18239VirtualPath,
+				FunctionSourceURI:    base64.StdEncoding.EncodeToString([]byte(rawRespVirtualJS)),
+				Path:                 rawRespVirtualPath,
 				Method:               http.MethodGet,
 			}}
 		})
@@ -155,7 +155,7 @@ func TestAnalyticsRawResponse_VirtualEndpoint(t *testing.T) {
 	records.reset()
 
 	resp, err := ts.Run(t, test.TestCase{
-		Path:      tt18239VirtualPath,
+		Path:      rawRespVirtualPath,
 		Headers:   originHeaders(),
 		Code:      http.StatusAccepted,
 		BodyMatch: `{"virtual":true}`,
@@ -168,7 +168,7 @@ func TestAnalyticsRawResponse_VirtualEndpoint(t *testing.T) {
 
 	assertHeaderRecorded(t, "Access-Control-Allow-Origin", resp.Header, recorded.Header)
 	assertHeaderRecorded(t, "Access-Control-Expose-Headers", resp.Header, recorded.Header)
-	assertHeaderRecorded(t, tt18239VirtualHeader, resp.Header, recorded.Header)
+	assertHeaderRecorded(t, rawRespVirtualHeader, resp.Header, recorded.Header)
 	assertRecordedHeadersMatchClient(t, resp.Header, recorded.Header)
 
 	var body bytes.Buffer

@@ -34,15 +34,15 @@ import (
 )
 
 const (
-	tt18239AnalyticsKey = "tyk-system-analytics"
-	tt18239Upstream     = "tt18239-goplugin-upstream"
+	rawRespAnalyticsKey = "tyk-system-analytics"
+	rawRespUpstream     = "raw-resp-goplugin-upstream"
 )
 
 // headers added by net/http on the wire or written by http.Response.Write
 // from struct fields; not part of the header set controlled by the Gateway.
-var tt18239WireOnlyHeaders = []string{"Date", "Content-Length", "Transfer-Encoding", "Trailer", "Connection", "Keep-Alive"}
+var rawRespWireOnlyHeaders = []string{"Date", "Content-Length", "Transfer-Encoding", "Trailer", "Connection", "Keep-Alive"}
 
-func tt18239WaitForRecords(t *testing.T, ts *gateway.Test, n int) []analytics.AnalyticsRecord {
+func rawRespWaitForRecords(t *testing.T, ts *gateway.Test, n int) []analytics.AnalyticsRecord {
 	t.Helper()
 
 	// RecordHit happens after the response was written; give it a moment
@@ -52,7 +52,7 @@ func tt18239WaitForRecords(t *testing.T, ts *gateway.Test, n int) []analytics.An
 	var records []analytics.AnalyticsRecord
 	require.Eventually(t, func() bool {
 		ts.Gw.Analytics.Flush()
-		for _, raw := range ts.Gw.Analytics.Store.GetAndDeleteSet(tt18239AnalyticsKey) {
+		for _, raw := range ts.Gw.Analytics.Store.GetAndDeleteSet(rawRespAnalyticsKey) {
 			var record analytics.AnalyticsRecord
 			if err := msgpack.Unmarshal([]byte(raw.(string)), &record); err == nil {
 				records = append(records, record)
@@ -64,7 +64,7 @@ func tt18239WaitForRecords(t *testing.T, ts *gateway.Test, n int) []analytics.An
 	return records
 }
 
-func tt18239RecordedResponse(t *testing.T, record analytics.AnalyticsRecord) *http.Response {
+func rawRespRecordedResponse(t *testing.T, record analytics.AnalyticsRecord) *http.Response {
 	t.Helper()
 
 	require.NotEmpty(t, record.RawResponse, "detailed recording is enabled, RawResponse must not be empty")
@@ -78,32 +78,32 @@ func tt18239RecordedResponse(t *testing.T, record analytics.AnalyticsRecord) *ht
 	return res
 }
 
-func tt18239WithoutWireOnly(h http.Header) http.Header {
+func rawRespWithoutWireOnly(h http.Header) http.Header {
 	out := h.Clone()
 	if out == nil {
 		out = http.Header{}
 	}
-	for _, k := range tt18239WireOnlyHeaders {
+	for _, k := range rawRespWireOnlyHeaders {
 		out.Del(k)
 	}
 	return out
 }
 
-// tt18239RunAndCompare sends a request, waits for its analytics record and
+// rawRespRunAndCompare sends a request, waits for its analytics record and
 // asserts that every header in expectHeaders, and the full header set, match
 // between the client response and the recorded RawResponse.
-func tt18239RunAndCompare(t *testing.T, ts *gateway.Test, tc test.TestCase, expectHeaders ...string) {
+func rawRespRunAndCompare(t *testing.T, ts *gateway.Test, tc test.TestCase, expectHeaders ...string) {
 	t.Helper()
 
 	ts.Gw.Analytics.Flush()
-	ts.Gw.Analytics.Store.GetAndDeleteSet(tt18239AnalyticsKey)
+	ts.Gw.Analytics.Store.GetAndDeleteSet(rawRespAnalyticsKey)
 
 	resp, err := ts.Run(t, tc)
 	require.NoError(t, err)
 
-	records := tt18239WaitForRecords(t, ts, 1)
+	records := rawRespWaitForRecords(t, ts, 1)
 	require.Len(t, records, 1)
-	recorded := tt18239RecordedResponse(t, records[0])
+	recorded := rawRespRecordedResponse(t, records[0])
 
 	for _, name := range expectHeaders {
 		require.NotEmpty(t, resp.Header.Values(name), "precondition: client must receive header %q", name)
@@ -111,11 +111,11 @@ func tt18239RunAndCompare(t *testing.T, ts *gateway.Test, tc test.TestCase, expe
 			"header %q received by the client must be recorded in analytics RawResponse", name)
 	}
 
-	assert.Equal(t, tt18239WithoutWireOnly(resp.Header), tt18239WithoutWireOnly(recorded.Header),
+	assert.Equal(t, rawRespWithoutWireOnly(resp.Header), rawRespWithoutWireOnly(recorded.Header),
 		"response headers recorded in analytics (actual) must match the headers received by the client (expected)")
 }
 
-func startTT18239GoPluginTest(t *testing.T) *gateway.Test {
+func startRawRespGoPluginTest(t *testing.T) *gateway.Test {
 	t.Helper()
 
 	ts := gateway.StartTest(func(c *config.Config) {
@@ -132,17 +132,17 @@ func startTT18239GoPluginTest(t *testing.T) *gateway.Test {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"upstream":true}`))
 	}
-	ts.AddDynamicHandler(tt18239Upstream, upstream)
-	ts.AddDynamicHandler(tt18239Upstream+"/bar", upstream)
+	ts.AddDynamicHandler(rawRespUpstream, upstream)
+	ts.AddDynamicHandler(rawRespUpstream+"/bar", upstream)
 
 	return ts
 }
 
-func tt18239GoPluginAPI(apiID string, mod func(spec *gateway.APISpec)) func(spec *gateway.APISpec) {
+func rawRespGoPluginAPI(apiID string, mod func(spec *gateway.APISpec)) func(spec *gateway.APISpec) {
 	return func(spec *gateway.APISpec) {
 		spec.APIID = apiID
 		spec.Proxy.ListenPath = "/" + apiID
-		spec.Proxy.TargetURL = gateway.TestHttpAny + "/" + tt18239Upstream
+		spec.Proxy.TargetURL = gateway.TestHttpAny + "/" + rawRespUpstream
 		spec.Proxy.StripListenPath = true
 		spec.UseKeylessAccess = true
 		spec.UseStandardAuth = false
@@ -151,7 +151,7 @@ func tt18239GoPluginAPI(apiID string, mod func(spec *gateway.APISpec)) func(spec
 	}
 }
 
-func tt18239GoPluginAuth(spec *gateway.APISpec) {
+func rawRespGoPluginAuth(spec *gateway.APISpec) {
 	spec.UseKeylessAccess = false
 	spec.UseGoPluginAuth = true
 	spec.CustomMiddleware.Driver = apidef.GoPluginDriver
@@ -163,30 +163,30 @@ func tt18239GoPluginAuth(spec *gateway.APISpec) {
 
 // TestGoPlugin_RequestPhaseHeadersRecordedInAnalytics covers AC1, AC2 and AC3.
 func TestGoPlugin_RequestPhaseHeadersRecordedInAnalytics(t *testing.T) {
-	ts := startTT18239GoPluginTest(t)
+	ts := startRawRespGoPluginTest(t)
 
 	ts.Gw.BuildAndLoadAPI(
-		tt18239GoPluginAPI("tt18239-pre", func(spec *gateway.APISpec) {
+		rawRespGoPluginAPI("raw-resp-pre", func(spec *gateway.APISpec) {
 			spec.CustomMiddleware = apidef.MiddlewareSection{
 				Driver: apidef.GoPluginDriver,
 				Pre:    []apidef.MiddlewareDefinition{{Name: "MyPluginPre", Path: goPluginFilename()}},
 			}
 		}),
-		tt18239GoPluginAPI("tt18239-auth-check", tt18239GoPluginAuth),
-		tt18239GoPluginAPI("tt18239-post-key-auth", func(spec *gateway.APISpec) {
-			tt18239GoPluginAuth(spec)
+		rawRespGoPluginAPI("raw-resp-auth-check", rawRespGoPluginAuth),
+		rawRespGoPluginAPI("raw-resp-post-key-auth", func(spec *gateway.APISpec) {
+			rawRespGoPluginAuth(spec)
 			spec.CustomMiddleware.PostKeyAuth = []apidef.MiddlewareDefinition{
 				{Name: "MyPluginPostKeyAuth", Path: goPluginFilename()},
 			}
 		}),
-		tt18239GoPluginAPI("tt18239-post", func(spec *gateway.APISpec) {
+		rawRespGoPluginAPI("raw-resp-post", func(spec *gateway.APISpec) {
 			spec.CustomMiddleware = apidef.MiddlewareSection{
 				Driver: apidef.GoPluginDriver,
 				// MyPluginPerPathFoo adds "X-Foo: foo" and lets the request continue
 				Post: []apidef.MiddlewareDefinition{{Name: "MyPluginPerPathFoo", Path: goPluginFilename()}},
 			}
 		}),
-		tt18239GoPluginAPI("tt18239-per-path", func(spec *gateway.APISpec) {
+		rawRespGoPluginAPI("raw-resp-per-path", func(spec *gateway.APISpec) {
 			v := spec.VersionData.Versions["v1"]
 			v.UseExtendedPaths = true
 			v.ExtendedPaths.GoPlugin = []apidef.GoPluginMeta{{
@@ -197,8 +197,8 @@ func TestGoPlugin_RequestPhaseHeadersRecordedInAnalytics(t *testing.T) {
 			}}
 			spec.VersionData.Versions["v1"] = v
 		}),
-		tt18239GoPluginAPI("tt18239-all-hooks", func(spec *gateway.APISpec) {
-			tt18239GoPluginAuth(spec)
+		rawRespGoPluginAPI("raw-resp-all-hooks", func(spec *gateway.APISpec) {
+			rawRespGoPluginAuth(spec)
 			spec.CustomMiddleware.Pre = []apidef.MiddlewareDefinition{
 				{Name: "MyPluginPre", Path: goPluginFilename()},
 			}
@@ -214,33 +214,33 @@ func TestGoPlugin_RequestPhaseHeadersRecordedInAnalytics(t *testing.T) {
 	auth := map[string]string{header.Authorization: "abc"}
 
 	t.Run("pre hook", func(t *testing.T) {
-		tt18239RunAndCompare(t, ts, test.TestCase{Path: "/tt18239-pre", Code: http.StatusOK},
+		rawRespRunAndCompare(t, ts, test.TestCase{Path: "/raw-resp-pre", Code: http.StatusOK},
 			header.XInitialURI, "X-Upstream")
 	})
 
 	t.Run("auth_check hook", func(t *testing.T) {
-		tt18239RunAndCompare(t, ts, test.TestCase{Path: "/tt18239-auth-check", Headers: auth, Code: http.StatusOK},
+		rawRespRunAndCompare(t, ts, test.TestCase{Path: "/raw-resp-auth-check", Headers: auth, Code: http.StatusOK},
 			header.XAuthResult, "X-Upstream")
 	})
 
 	t.Run("post_key_auth hook", func(t *testing.T) {
-		tt18239RunAndCompare(t, ts, test.TestCase{Path: "/tt18239-post-key-auth", Headers: auth, Code: http.StatusOK},
+		rawRespRunAndCompare(t, ts, test.TestCase{Path: "/raw-resp-post-key-auth", Headers: auth, Code: http.StatusOK},
 			header.XSessionAlias, "X-Upstream")
 	})
 
 	t.Run("post hook, header also sent by upstream is merged (AC3)", func(t *testing.T) {
 		// client receives both values: the plugin one first, then the upstream one
-		tt18239RunAndCompare(t, ts, test.TestCase{Path: "/tt18239-post", Code: http.StatusOK},
+		rawRespRunAndCompare(t, ts, test.TestCase{Path: "/raw-resp-post", Code: http.StatusOK},
 			"X-Foo", "X-Upstream")
 	})
 
 	t.Run("endpoint-level go_plugin", func(t *testing.T) {
-		tt18239RunAndCompare(t, ts, test.TestCase{Path: "/tt18239-per-path/bar", Method: http.MethodGet, Code: http.StatusOK},
+		rawRespRunAndCompare(t, ts, test.TestCase{Path: "/raw-resp-per-path/bar", Method: http.MethodGet, Code: http.StatusOK},
 			"X-Bar", "X-Upstream")
 	})
 
 	t.Run("all request-phase hooks together", func(t *testing.T) {
-		tt18239RunAndCompare(t, ts, test.TestCase{Path: "/tt18239-all-hooks", Headers: auth, Code: http.StatusOK},
+		rawRespRunAndCompare(t, ts, test.TestCase{Path: "/raw-resp-all-hooks", Headers: auth, Code: http.StatusOK},
 			header.XInitialURI, header.XAuthResult, header.XSessionAlias, "X-Foo", "X-Upstream")
 	})
 }
@@ -248,7 +248,7 @@ func TestGoPlugin_RequestPhaseHeadersRecordedInAnalytics(t *testing.T) {
 // TestGoPlugin_OASRequestPhaseHeadersRecordedInAnalytics is the reproduction
 // from the ticket (OAS API, plugin adding headers with rw.Header().Add).
 func TestGoPlugin_OASRequestPhaseHeadersRecordedInAnalytics(t *testing.T) {
-	ts := startTT18239GoPluginTest(t)
+	ts := startRawRespGoPluginTest(t)
 
 	const oasDocTitle = "TT-18239 OAS Documentation"
 
@@ -265,7 +265,7 @@ func TestGoPlugin_OASRequestPhaseHeadersRecordedInAnalytics(t *testing.T) {
 	ts.Gw.BuildAndLoadAPI(func(spec *gateway.APISpec) {
 		spec.IsOAS = true
 		spec.OAS = oasDoc
-		spec.Proxy.ListenPath = "/tt18239-oas-goplugin/"
+		spec.Proxy.ListenPath = "/raw-resp-oas-goplugin/"
 		spec.UseKeylessAccess = true
 		spec.UseStandardAuth = false
 		spec.EnableDetailedRecording = true
@@ -277,7 +277,7 @@ func TestGoPlugin_OASRequestPhaseHeadersRecordedInAnalytics(t *testing.T) {
 		}
 	})
 
-	tt18239RunAndCompare(t, ts, test.TestCase{Path: "/tt18239-oas-goplugin/get", Code: http.StatusOK},
+	rawRespRunAndCompare(t, ts, test.TestCase{Path: "/raw-resp-oas-goplugin/get", Code: http.StatusOK},
 		"X-OAS-Doc-Title", "X-My-Plugin-Accessing-OAS-API")
 }
 
@@ -285,9 +285,9 @@ func TestGoPlugin_OASRequestPhaseHeadersRecordedInAnalytics(t *testing.T) {
 // the Go plugin early-exit path which already records rw.Header()
 // (customResponseWriter.getHttpResponse). Expected to pass before the fix.
 func TestGoPlugin_EarlyResponseHeadersRecordedInAnalytics_Regression(t *testing.T) {
-	ts := startTT18239GoPluginTest(t)
+	ts := startRawRespGoPluginTest(t)
 
-	ts.Gw.BuildAndLoadAPI(tt18239GoPluginAPI("tt18239-early-exit", func(spec *gateway.APISpec) {
+	ts.Gw.BuildAndLoadAPI(rawRespGoPluginAPI("raw-resp-early-exit", func(spec *gateway.APISpec) {
 		spec.CustomMiddleware = apidef.MiddlewareSection{
 			Driver: apidef.GoPluginDriver,
 			Pre:    []apidef.MiddlewareDefinition{{Name: "MyPluginPre", Path: goPluginFilename()}},
@@ -296,6 +296,6 @@ func TestGoPlugin_EarlyResponseHeadersRecordedInAnalytics_Regression(t *testing.
 		}
 	}))
 
-	tt18239RunAndCompare(t, ts, test.TestCase{Path: "/tt18239-early-exit", Code: http.StatusOK},
+	rawRespRunAndCompare(t, ts, test.TestCase{Path: "/raw-resp-early-exit", Code: http.StatusOK},
 		header.XInitialURI, "X-Plugin-Data", header.ContentType)
 }

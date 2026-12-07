@@ -18,15 +18,15 @@ import (
 )
 
 func TestGoPlugin_ErrorResponseRecordedInAnalytics(t *testing.T) {
-	ts := startTT18239GoPluginTest(t)
+	ts := startRawRespGoPluginTest(t)
 
 	ts.Gw.BuildAndLoadAPI(
 		// MyPluginAuthCheck writes 401/403 with "X-Auth-Result: failed" and body
 		// "auth failed" for an invalid token, without setting a Content-Type.
-		tt18239GoPluginAPI("tt18239-auth-check-fail", tt18239GoPluginAuth),
+		rawRespGoPluginAPI("raw-resp-auth-check-fail", rawRespGoPluginAuth),
 		// same, with a header added by an earlier (pre) hook
-		tt18239GoPluginAPI("tt18239-pre-auth-check-fail", func(spec *gateway.APISpec) {
-			tt18239GoPluginAuth(spec)
+		rawRespGoPluginAPI("raw-resp-pre-auth-check-fail", func(spec *gateway.APISpec) {
+			rawRespGoPluginAuth(spec)
 			spec.CustomMiddleware.Pre = []apidef.MiddlewareDefinition{
 				{Name: "MyPluginPre", Path: goPluginFilename()},
 			}
@@ -42,21 +42,21 @@ func TestGoPlugin_ErrorResponseRecordedInAnalytics(t *testing.T) {
 	}{
 		{
 			name:          "auth_check plugin rejects with 401",
-			path:          "/tt18239-auth-check-fail",
+			path:          "/raw-resp-auth-check-fail",
 			token:         "unauthorized_token",
 			code:          http.StatusUnauthorized,
 			expectHeaders: []string{header.XAuthResult},
 		},
 		{
 			name:          "auth_check plugin rejects with 403",
-			path:          "/tt18239-auth-check-fail",
+			path:          "/raw-resp-auth-check-fail",
 			token:         "invalid",
 			code:          http.StatusForbidden,
 			expectHeaders: []string{header.XAuthResult},
 		},
 		{
 			name:          "auth_check plugin rejects, header from pre hook is recorded too",
-			path:          "/tt18239-pre-auth-check-fail",
+			path:          "/raw-resp-pre-auth-check-fail",
 			token:         "unauthorized_token",
 			code:          http.StatusUnauthorized,
 			expectHeaders: []string{header.XAuthResult, header.XInitialURI},
@@ -66,7 +66,7 @@ func TestGoPlugin_ErrorResponseRecordedInAnalytics(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ts.Gw.Analytics.Flush()
-			ts.Gw.Analytics.Store.GetAndDeleteSet(tt18239AnalyticsKey)
+			ts.Gw.Analytics.Store.GetAndDeleteSet(rawRespAnalyticsKey)
 
 			resp, err := ts.Run(t, test.TestCase{
 				Path:      tc.path,
@@ -76,11 +76,11 @@ func TestGoPlugin_ErrorResponseRecordedInAnalytics(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			records := tt18239WaitForRecords(t, ts, 1)
+			records := rawRespWaitForRecords(t, ts, 1)
 			require.Len(t, records, 1)
 			assert.Equal(t, tc.code, records[0].ResponseCode)
 
-			recorded := tt18239RecordedResponse(t, records[0])
+			recorded := rawRespRecordedResponse(t, records[0])
 
 			assert.Equal(t, tc.code, recorded.StatusCode, "recorded status must be the one the plugin sent")
 
@@ -98,7 +98,7 @@ func TestGoPlugin_ErrorResponseRecordedInAnalytics(t *testing.T) {
 			assert.Equal(t, resp.Header.Values(header.ContentType), recorded.Header.Values(header.ContentType),
 				"sniffed Content-Type received by the client must be recorded")
 
-			assert.Equal(t, tt18239WithoutWireOnly(resp.Header), tt18239WithoutWireOnly(recorded.Header),
+			assert.Equal(t, rawRespWithoutWireOnly(resp.Header), rawRespWithoutWireOnly(recorded.Header),
 				"response headers recorded in analytics (actual) must match the headers received by the client (expected)")
 		})
 	}

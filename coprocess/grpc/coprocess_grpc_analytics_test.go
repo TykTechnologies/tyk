@@ -22,13 +22,13 @@ import (
 	"github.com/TykTechnologies/tyk/test"
 )
 
-const tt18239AnalyticsKey = "tyk-system-analytics"
+const rawRespAnalyticsKey = "tyk-system-analytics"
 
 // headers added by net/http on the wire or written by http.Response.Write
 // from struct fields; not part of the header set controlled by the Gateway.
-var tt18239WireOnlyHeaders = []string{"Date", "Content-Length", "Transfer-Encoding", "Trailer", "Connection", "Keep-Alive"}
+var rawRespWireOnlyHeaders = []string{"Date", "Content-Length", "Transfer-Encoding", "Trailer", "Connection", "Keep-Alive"}
 
-func tt18239WaitForRecords(t *testing.T, ts *gateway.Test, n int) []analytics.AnalyticsRecord {
+func rawRespWaitForRecords(t *testing.T, ts *gateway.Test, n int) []analytics.AnalyticsRecord {
 	t.Helper()
 
 	// RecordHit happens after the response was written; give it a moment
@@ -38,7 +38,7 @@ func tt18239WaitForRecords(t *testing.T, ts *gateway.Test, n int) []analytics.An
 	var records []analytics.AnalyticsRecord
 	require.Eventually(t, func() bool {
 		ts.Gw.Analytics.Flush()
-		for _, raw := range ts.Gw.Analytics.Store.GetAndDeleteSet(tt18239AnalyticsKey) {
+		for _, raw := range ts.Gw.Analytics.Store.GetAndDeleteSet(rawRespAnalyticsKey) {
 			var record analytics.AnalyticsRecord
 			if err := msgpack.Unmarshal([]byte(raw.(string)), &record); err == nil {
 				records = append(records, record)
@@ -50,7 +50,7 @@ func tt18239WaitForRecords(t *testing.T, ts *gateway.Test, n int) []analytics.An
 	return records
 }
 
-func tt18239RecordedResponse(t *testing.T, record analytics.AnalyticsRecord) *http.Response {
+func rawRespRecordedResponse(t *testing.T, record analytics.AnalyticsRecord) *http.Response {
 	t.Helper()
 
 	require.NotEmpty(t, record.RawResponse, "detailed recording is enabled, RawResponse must not be empty")
@@ -64,12 +64,12 @@ func tt18239RecordedResponse(t *testing.T, record analytics.AnalyticsRecord) *ht
 	return res
 }
 
-func tt18239WithoutWireOnly(h http.Header) http.Header {
+func rawRespWithoutWireOnly(h http.Header) http.Header {
 	out := h.Clone()
 	if out == nil {
 		out = http.Header{}
 	}
-	for _, k := range tt18239WireOnlyHeaders {
+	for _, k := range rawRespWireOnlyHeaders {
 		out.Del(k)
 	}
 	return out
@@ -81,7 +81,7 @@ func TestGRPCReturnOverrides_AnalyticsRecordsResponseHeaders(t *testing.T) {
 
 	newAPI := func(listenPath, hookName string) func(spec *gateway.APISpec) {
 		return func(spec *gateway.APISpec) {
-			spec.APIID = "tt18239-" + hookName
+			spec.APIID = "raw-resp-" + hookName
 			spec.OrgID = gateway.MockOrgID
 			spec.Proxy.ListenPath = listenPath
 			spec.Proxy.StripListenPath = true
@@ -97,9 +97,9 @@ func TestGRPCReturnOverrides_AnalyticsRecordsResponseHeaders(t *testing.T) {
 	}
 
 	ts.Gw.BuildAndLoadAPI(
-		newAPI("/tt18239-overrides/", "testPreHookReturnOverrides"),
-		newAPI("/tt18239-overrides-error/", "testPreHookReturnOverridesError"),
-		newAPI("/tt18239-overrides-override-error/", "testPreHookReturnOverridesOverrideError"),
+		newAPI("/raw-resp-overrides/", "testPreHookReturnOverrides"),
+		newAPI("/raw-resp-overrides-error/", "testPreHookReturnOverridesError"),
+		newAPI("/raw-resp-overrides-override-error/", "testPreHookReturnOverridesOverrideError"),
 	)
 
 	testCases := []struct {
@@ -110,19 +110,19 @@ func TestGRPCReturnOverrides_AnalyticsRecordsResponseHeaders(t *testing.T) {
 	}{
 		{
 			name:         "status below 400 (request ends in the coprocess middleware)",
-			path:         "/tt18239-overrides/",
+			path:         "/raw-resp-overrides/",
 			code:         http.StatusOK,
 			pluginHeader: "X-Override",
 		},
 		{
 			name:         "status 400 or above (request ends in the error handler)",
-			path:         "/tt18239-overrides-error/",
+			path:         "/raw-resp-overrides-error/",
 			code:         http.StatusForbidden,
 			pluginHeader: "X-Override-Error",
 		},
 		{
 			name:         "status 400 or above with override_error (request ends in the coprocess middleware)",
-			path:         "/tt18239-overrides-override-error/",
+			path:         "/raw-resp-overrides-override-error/",
 			code:         http.StatusTeapot,
 			pluginHeader: "X-Override-Error",
 		},
@@ -132,7 +132,7 @@ func TestGRPCReturnOverrides_AnalyticsRecordsResponseHeaders(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// drop anything recorded so far
 			ts.Gw.Analytics.Flush()
-			ts.Gw.Analytics.Store.GetAndDeleteSet(tt18239AnalyticsKey)
+			ts.Gw.Analytics.Store.GetAndDeleteSet(rawRespAnalyticsKey)
 
 			resp, err := ts.Run(t, test.TestCase{
 				Path:   tc.path,
@@ -142,15 +142,15 @@ func TestGRPCReturnOverrides_AnalyticsRecordsResponseHeaders(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, resp.Header.Get(tc.pluginHeader), "precondition: client must receive the override header")
 
-			records := tt18239WaitForRecords(t, ts, 1)
+			records := rawRespWaitForRecords(t, ts, 1)
 			require.Len(t, records, 1)
 			require.Equal(t, tc.code, records[0].ResponseCode)
 
-			recorded := tt18239RecordedResponse(t, records[0])
+			recorded := rawRespRecordedResponse(t, records[0])
 
 			assert.Equal(t, resp.Header.Values(tc.pluginHeader), recorded.Header.Values(tc.pluginHeader),
 				"override header %q received by the client must be recorded in analytics", tc.pluginHeader)
-			assert.Equal(t, tt18239WithoutWireOnly(resp.Header), tt18239WithoutWireOnly(recorded.Header),
+			assert.Equal(t, rawRespWithoutWireOnly(resp.Header), rawRespWithoutWireOnly(recorded.Header),
 				"response headers recorded in analytics (actual) must match the headers received by the client (expected)")
 		})
 	}

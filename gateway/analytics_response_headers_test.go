@@ -30,12 +30,12 @@ import (
 )
 
 const (
-	tt18239ListenPath     = "/analytics-headers"
-	tt18239Upstream       = "tt18239-upstream"
-	tt18239UpstreamCORS   = "tt18239-upstream-cors"
-	tt18239Origin         = "http://example.com"
-	tt18239VersionHeader  = "X-Tyk-Default-Version-Used"
-	tt18239UpstreamHeader = "X-Upstream"
+	rawRespListenPath     = "/analytics-headers"
+	rawRespUpstream       = "raw-resp-upstream"
+	rawRespUpstreamCORS   = "raw-resp-upstream-cors"
+	rawRespOrigin         = "http://example.com"
+	rawRespVersionHeader  = "X-Tyk-Default-Version-Used"
+	rawRespUpstreamHeader = "X-Upstream"
 )
 
 // rawResponseWireOnlyHeaders are headers which are either added by net/http
@@ -155,30 +155,30 @@ func assertHeaderRecorded(t *testing.T, name string, client, recorded http.Heade
 		"header %q received by the client must be recorded in analytics RawResponse", name)
 }
 
-func startTT18239Test(t *testing.T, confGen ...func(*config.Config)) *Test {
+func startRawRespTest(t *testing.T, confGen ...func(*config.Config)) *Test {
 	t.Helper()
 
 	ts := StartTest(func(c *config.Config) {
 		c.AnalyticsConfig.EnableDetailedRecording = true
-		c.VersionHeader = tt18239VersionHeader
+		c.VersionHeader = rawRespVersionHeader
 		for _, gen := range confGen {
 			gen(c)
 		}
 	})
 	t.Cleanup(ts.Close)
 
-	ts.AddDynamicHandler(tt18239Upstream, func(w http.ResponseWriter, _ *http.Request) {
+	ts.AddDynamicHandler(rawRespUpstream, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(header.ContentType, header.ApplicationJSON)
-		w.Header().Set(tt18239UpstreamHeader, "upstream-value")
+		w.Header().Set(rawRespUpstreamHeader, "upstream-value")
 		w.Header().Set("Cache-Control", "max-age=60")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"upstream":true}`))
 	})
 
-	ts.AddDynamicHandler(tt18239UpstreamCORS, func(w http.ResponseWriter, _ *http.Request) {
+	ts.AddDynamicHandler(rawRespUpstreamCORS, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(header.ContentType, header.ApplicationJSON)
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set(tt18239UpstreamHeader, "upstream-value")
+		w.Header().Set(rawRespUpstreamHeader, "upstream-value")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"upstream":true}`))
 	})
@@ -186,12 +186,12 @@ func startTT18239Test(t *testing.T, confGen ...func(*config.Config)) *Test {
 	return ts
 }
 
-// tt18239API returns a single API generator (BuildAndLoadAPI creates one API
+// rawRespAPI returns a single API generator (BuildAndLoadAPI creates one API
 // per generator) proxying to the given dynamic upstream handler.
-func tt18239API(upstream string, mods ...func(spec *APISpec)) func(spec *APISpec) {
+func rawRespAPI(upstream string, mods ...func(spec *APISpec)) func(spec *APISpec) {
 	return func(spec *APISpec) {
-		spec.APIID = "tt18239"
-		spec.Proxy.ListenPath = tt18239ListenPath
+		spec.APIID = "raw-resp"
+		spec.Proxy.ListenPath = rawRespListenPath
 		spec.Proxy.TargetURL = TestHttpAny + "/" + upstream
 		spec.Proxy.StripListenPath = true
 		spec.UseKeylessAccess = true
@@ -202,31 +202,31 @@ func tt18239API(upstream string, mods ...func(spec *APISpec)) func(spec *APISpec
 	}
 }
 
-func tt18239CORS(spec *APISpec) {
+func rawRespCORS(spec *APISpec) {
 	spec.CORS = apidef.CORSConfig{
 		Enable:         true,
-		AllowedOrigins: []string{tt18239Origin},
+		AllowedOrigins: []string{rawRespOrigin},
 		AllowedMethods: []string{http.MethodGet},
-		ExposedHeaders: []string{tt18239UpstreamHeader},
+		ExposedHeaders: []string{rawRespUpstreamHeader},
 	}
 }
 
 func originHeaders() map[string]string {
-	return map[string]string{"Origin": tt18239Origin}
+	return map[string]string{"Origin": rawRespOrigin}
 }
 
 // TestAnalyticsRawResponse_RequestPhaseGatewayHeaders covers AC1, AC2 and AC5
 // for headers the Gateway writes to the client before proxying.
 func TestAnalyticsRawResponse_RequestPhaseGatewayHeaders(t *testing.T) {
-	ts := startTT18239Test(t)
+	ts := startRawRespTest(t)
 	records := captureAnalyticsRecords(t, ts)
 
 	t.Run("CORS headers on a proxied request are recorded", func(t *testing.T) {
-		ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, tt18239CORS))
+		ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, rawRespCORS))
 		records.reset()
 
 		resp, err := ts.Run(t, test.TestCase{
-			Path:    tt18239ListenPath,
+			Path:    rawRespListenPath,
 			Headers: originHeaders(),
 			Code:    http.StatusOK,
 		})
@@ -237,23 +237,23 @@ func TestAnalyticsRawResponse_RequestPhaseGatewayHeaders(t *testing.T) {
 		assertHeaderRecorded(t, "Access-Control-Allow-Origin", resp.Header, recorded.Header)
 		assertHeaderRecorded(t, "Access-Control-Expose-Headers", resp.Header, recorded.Header)
 		assertHeaderRecorded(t, "Vary", resp.Header, recorded.Header)
-		assertHeaderRecorded(t, tt18239UpstreamHeader, resp.Header, recorded.Header)
+		assertHeaderRecorded(t, rawRespUpstreamHeader, resp.Header, recorded.Header)
 		assertRecordedHeadersMatchClient(t, resp.Header, recorded.Header)
 	})
 
 	t.Run("CORS header also sent by upstream: recorded value is the one sent to the client", func(t *testing.T) {
 		// copyHeader/removeDuplicateCORSHeader drops the upstream CORS headers when
 		// the Gateway already set them, so the client gets the Gateway value only.
-		ts.Gw.BuildAndLoadAPI(tt18239API(tt18239UpstreamCORS, tt18239CORS))
+		ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstreamCORS, rawRespCORS))
 		records.reset()
 
 		resp, err := ts.Run(t, test.TestCase{
-			Path:    tt18239ListenPath,
+			Path:    rawRespListenPath,
 			Headers: originHeaders(),
 			Code:    http.StatusOK,
 		})
 		require.NoError(t, err)
-		require.Equal(t, []string{tt18239Origin}, resp.Header.Values("Access-Control-Allow-Origin"),
+		require.Equal(t, []string{rawRespOrigin}, resp.Header.Values("Access-Control-Allow-Origin"),
 			"precondition: Gateway CORS value must win over the upstream one on the wire")
 
 		recorded := recordedResponse(t, records.waitForSingle(t))
@@ -263,13 +263,13 @@ func TestAnalyticsRawResponse_RequestPhaseGatewayHeaders(t *testing.T) {
 	})
 
 	t.Run("x-tyk-api-expires header is recorded", func(t *testing.T) {
-		ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, func(spec *APISpec) {
+		ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, func(spec *APISpec) {
 			spec.Expiration = time.Now().AddDate(1, 0, 0).Format(apidef.ExpirationTimeFormat)
 		}))
 		records.reset()
 
 		resp, err := ts.Run(t, test.TestCase{
-			Path: tt18239ListenPath,
+			Path: rawRespListenPath,
 			Code: http.StatusOK,
 		})
 		require.NoError(t, err)
@@ -281,7 +281,7 @@ func TestAnalyticsRawResponse_RequestPhaseGatewayHeaders(t *testing.T) {
 	})
 
 	t.Run("default version header (version_header) is recorded", func(t *testing.T) {
-		ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, func(spec *APISpec) {
+		ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, func(spec *APISpec) {
 			// versioned API, version taken from the "version" header (see sampleAPI),
 			// request without that header falls back to the default version.
 			spec.VersionData.NotVersioned = false
@@ -290,14 +290,14 @@ func TestAnalyticsRawResponse_RequestPhaseGatewayHeaders(t *testing.T) {
 		records.reset()
 
 		resp, err := ts.Run(t, test.TestCase{
-			Path: tt18239ListenPath,
+			Path: rawRespListenPath,
 			Code: http.StatusOK,
 		})
 		require.NoError(t, err)
 
 		recorded := recordedResponse(t, records.waitForSingle(t))
 
-		assertHeaderRecorded(t, tt18239VersionHeader, resp.Header, recorded.Header)
+		assertHeaderRecorded(t, rawRespVersionHeader, resp.Header, recorded.Header)
 		assertRecordedHeadersMatchClient(t, resp.Header, recorded.Header)
 	})
 }
@@ -306,20 +306,20 @@ func TestAnalyticsRawResponse_RequestPhaseGatewayHeaders(t *testing.T) {
 // headers which, with rate_limit_response_headers=rate_limits, are written to
 // the client in the request phase (SessionLimiter.ForwardMessage).
 func TestAnalyticsRawResponse_RateLimitHeadersMode(t *testing.T) {
-	ts := startTT18239Test(t, func(c *config.Config) {
+	ts := startRawRespTest(t, func(c *config.Config) {
 		c.RateLimitResponseHeaders = config.SourceRateLimits
 		c.EnableRedisRollingLimiter = true
 	})
 	records := captureAnalyticsRecords(t, ts)
 
-	ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, func(spec *APISpec) {
+	ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, func(spec *APISpec) {
 		spec.UseKeylessAccess = false
 	}))
 	key := CreateSession(ts.Gw)
 	records.reset()
 
 	resp, err := ts.Run(t, test.TestCase{
-		Path:    tt18239ListenPath,
+		Path:    rawRespListenPath,
 		Headers: map[string]string{header.Authorization: key},
 		Code:    http.StatusOK,
 	})
@@ -336,17 +336,17 @@ func TestAnalyticsRawResponse_RateLimitHeadersMode(t *testing.T) {
 // TestAnalyticsRawResponse_ErrorResponse covers AC1/AC5 on the ErrorHandler
 // path: headers written to the client before the request was rejected.
 func TestAnalyticsRawResponse_ErrorResponse(t *testing.T) {
-	ts := startTT18239Test(t)
+	ts := startRawRespTest(t)
 	records := captureAnalyticsRecords(t, ts)
 
-	ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, tt18239CORS, func(spec *APISpec) {
+	ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, rawRespCORS, func(spec *APISpec) {
 		spec.UseKeylessAccess = false
 	}))
 	records.reset()
 
 	// no credentials -> 401 from the auth middleware, CORS ran before it
 	resp, err := ts.Run(t, test.TestCase{
-		Path:    tt18239ListenPath,
+		Path:    rawRespListenPath,
 		Headers: originHeaders(),
 		Code:    http.StatusUnauthorized,
 	})
@@ -369,14 +369,14 @@ func TestAnalyticsRawResponse_ErrorResponse(t *testing.T) {
 // request into a hit. Both requests are sent by the parent test, so each
 // subtest can also be run on its own with -run.
 func TestAnalyticsRawResponse_CacheHit(t *testing.T) {
-	ts := startTT18239Test(t)
+	ts := startRawRespTest(t)
 	records := captureAnalyticsRecords(t, ts)
 
 	runID := uuid.NewHex()
-	listenPath := tt18239ListenPath + "-" + runID
+	listenPath := rawRespListenPath + "-" + runID
 
-	ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, tt18239CORS, func(spec *APISpec) {
-		spec.APIID = "tt18239-cache-" + runID
+	ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, rawRespCORS, func(spec *APISpec) {
+		spec.APIID = "raw-resp-cache-" + runID
 		spec.Proxy.ListenPath = listenPath
 		spec.CacheOptions.EnableCache = true
 		spec.CacheOptions.CacheAllSafeRequests = true
@@ -427,10 +427,10 @@ func TestAnalyticsRawResponse_CacheHit(t *testing.T) {
 // and must keep working after the fix (these subtests pass before the fix).
 func TestAnalyticsRawResponse_Regression(t *testing.T) {
 	t.Run("upstream and response-phase headers are recorded, removed headers are not", func(t *testing.T) {
-		ts := startTT18239Test(t)
+		ts := startRawRespTest(t)
 		records := captureAnalyticsRecords(t, ts)
 
-		ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, func(spec *APISpec) {
+		ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, func(spec *APISpec) {
 			spec.UseKeylessAccess = false
 			UpdateAPIVersion(spec, "v1", func(v *apidef.VersionInfo) {
 				v.UseExtendedPaths = true
@@ -442,7 +442,7 @@ func TestAnalyticsRawResponse_Regression(t *testing.T) {
 		records.reset()
 
 		resp, err := ts.Run(t, test.TestCase{
-			Path:    tt18239ListenPath,
+			Path:    rawRespListenPath,
 			Headers: map[string]string{header.Authorization: key},
 			Code:    http.StatusOK,
 		})
@@ -450,7 +450,7 @@ func TestAnalyticsRawResponse_Regression(t *testing.T) {
 
 		recorded := recordedResponse(t, records.waitForSingle(t))
 
-		assertHeaderRecorded(t, tt18239UpstreamHeader, resp.Header, recorded.Header)
+		assertHeaderRecorded(t, rawRespUpstreamHeader, resp.Header, recorded.Header)
 		assertHeaderRecorded(t, header.ContentType, resp.Header, recorded.Header)
 		assertHeaderRecorded(t, "X-Response-Phase", resp.Header, recorded.Header)
 		// quota headers (default rate_limit_response_headers=quotas) are set in HandleResponse
@@ -464,14 +464,14 @@ func TestAnalyticsRawResponse_Regression(t *testing.T) {
 	})
 
 	t.Run("status code and body are still recorded", func(t *testing.T) {
-		ts := startTT18239Test(t)
+		ts := startRawRespTest(t)
 		records := captureAnalyticsRecords(t, ts)
 
-		ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, tt18239CORS))
+		ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, rawRespCORS))
 		records.reset()
 
 		_, err := ts.Run(t, test.TestCase{
-			Path:    tt18239ListenPath,
+			Path:    rawRespListenPath,
 			Headers: originHeaders(),
 			Code:    http.StatusOK,
 		})
@@ -487,18 +487,18 @@ func TestAnalyticsRawResponse_Regression(t *testing.T) {
 	})
 
 	t.Run("RawResponse stays empty when detailed recording is disabled", func(t *testing.T) {
-		ts := startTT18239Test(t, func(c *config.Config) {
+		ts := startRawRespTest(t, func(c *config.Config) {
 			c.AnalyticsConfig.EnableDetailedRecording = false
 		})
 		records := captureAnalyticsRecords(t, ts)
 
-		ts.Gw.BuildAndLoadAPI(tt18239API(tt18239Upstream, tt18239CORS, func(spec *APISpec) {
+		ts.Gw.BuildAndLoadAPI(rawRespAPI(rawRespUpstream, rawRespCORS, func(spec *APISpec) {
 			spec.EnableDetailedRecording = false
 		}))
 		records.reset()
 
 		_, err := ts.Run(t, test.TestCase{
-			Path:    tt18239ListenPath,
+			Path:    rawRespListenPath,
 			Headers: originHeaders(),
 			Code:    http.StatusOK,
 		})
