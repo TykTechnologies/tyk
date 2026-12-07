@@ -1138,6 +1138,14 @@ type Config struct {
 	// Allow list of ciphers for connection between Tyk and your upstream service.
 	ProxySSLCipherSuites []string `json:"proxy_ssl_ciphers"`
 
+	// Keeps the TLS defaults that Tyk used before it was built with Go 1.27, for TLS connections whose configuration leaves the minimum version or the cipher suites unset.
+	// When enabled, servers (the Gateway listeners) accept TLS 1.0 and 1.1, and servers and clients (upstreams, MDCB, webhooks, JWKS and other outgoing connections) offer the 3DES and RSA key exchange cipher suites.
+	// Explicit settings such as `http_server_options.min_version`, `http_server_options.ssl_ciphers`, `proxy_ssl_min_version` and `proxy_ssl_ciphers` always take precedence.
+	//
+	// When not set, the default of the release applies: disabled in this release.
+	// This setting is temporary and will be removed in a future release.
+	LegacyTLSDefaults *bool `json:"legacy_tls_defaults,omitempty"`
+
 	// This can specify a default timeout in seconds for upstream API requests.
 	// Default: 30 seconds
 	//
@@ -1823,4 +1831,18 @@ func processCustom(prefix string, c *Config, custom ...func(prefix string, c *Co
 		}
 	}
 	return nil
+}
+
+// DefaultLegacyTLSDefaults is the value of legacy_tls_defaults when it is not set.
+// It differs per release line: off on master, on in LTS lines that kept the
+// pre-Go 1.27 TLS defaults.
+const DefaultLegacyTLSDefaults = false
+
+// LegacyTLSDefaultsEnabled returns legacy_tls_defaults, or the release default
+// when it is not set.
+func (c *Config) LegacyTLSDefaultsEnabled() bool {
+	if c.LegacyTLSDefaults == nil {
+		return DefaultLegacyTLSDefaults
+	}
+	return *c.LegacyTLSDefaults
 }

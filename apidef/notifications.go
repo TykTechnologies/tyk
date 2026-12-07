@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	logger "github.com/TykTechnologies/tyk/log"
 )
 
@@ -22,12 +23,12 @@ type NotificationsManager struct {
 }
 
 func initHttpNotificationClient() *http.Client {
-	var netTransport = &http.Transport{
+	var netTransport = crypto.TransportTLSDefaults(&http.Transport{
 		Dial: (&net.Dialer{
 			Timeout: 5 * time.Second,
 		}).Dial,
 		TLSHandshakeTimeout: 5 * time.Second,
-	}
+	})
 	return &http.Client{
 		Timeout:   time.Second * 10,
 		Transport: netTransport,
