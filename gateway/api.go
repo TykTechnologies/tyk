@@ -1931,6 +1931,9 @@ func (gw *Gateway) keyHandler(w http.ResponseWriter, r *http.Request) {
 				// try to use legacy key format
 				obj, code = gw.handleGetDetail(origKeyName, apiID, orgID, isHashed)
 			}
+			if code == http.StatusOK && !isHashed && gwConfig.HashKeys {
+				obj = withKeyHash(obj)
+			}
 		} else {
 			// Return list of keys
 			if gwConfig.HashKeys {
@@ -1968,6 +1971,22 @@ func (gw *Gateway) keyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	doJSONWrite(w, code, obj)
+}
+
+// keyDetailWithHash is the single key response extended with the hash the key is stored under.
+type keyDetailWithHash struct {
+	user.SessionState
+	KeyHash string `json:"key_hash,omitempty"`
+}
+
+// withKeyHash adds the stored hash of a key found by a non-hash identifier (raw key, username, certificate ID),
+// so clients do not have to derive it from the identifier they searched with.
+func withKeyHash(obj interface{}) interface{} {
+	session, ok := obj.(user.SessionState)
+	if !ok || session.KeyID == "" {
+		return obj
+	}
+	return keyDetailWithHash{SessionState: session, KeyHash: storage.HashKey(session.KeyID, true)}
 }
 
 type PolicyUpdateObj struct {
