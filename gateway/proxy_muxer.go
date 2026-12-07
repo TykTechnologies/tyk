@@ -21,6 +21,7 @@ import (
 
 	"github.com/TykTechnologies/again"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/tcp"
 
@@ -553,6 +554,7 @@ func (m *proxyMux) generateListener(listenPort int, protocol string, gw *Gateway
 			InsecureSkipVerify: httpServerOptions.SSLInsecureSkipVerify,
 			CipherSuites:       getCipherAliases(httpServerOptions.Ciphers),
 		}
+		crypto.ServerTLSDefaults(&tlsConfig)
 
 		if httpServerOptions.EnableHttp2 {
 			tlsConfig.NextProtos = append(tlsConfig.NextProtos, http2.NextProtoTLS)
