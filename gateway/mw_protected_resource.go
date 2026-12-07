@@ -11,7 +11,6 @@ import (
 
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/header"
-	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	"github.com/TykTechnologies/tyk/internal/middleware"
 )
@@ -201,12 +200,11 @@ func (gw *Gateway) upstreamPRMDoc(ctx context.Context, spec *APISpec) (*mcp.PRMD
 // scheme + host + the API's listen path. Used as the rewritten `resource`
 // field so RFC 9728 §3.3 origin validation passes.
 func gatewayResourceURL(r *http.Request, spec *APISpec) string {
-	scheme := httputil.RequestScheme(r)
 	listen := spec.Proxy.ListenPath
 	if !strings.HasSuffix(listen, "/") {
 		listen += "/"
 	}
-	return fmt.Sprintf("%s://%s%s", scheme, r.Host, listen)
+	return advertisedOriginForSpec(r, spec) + listen
 }
 
 // prmWellKnownPath returns the full well-known path for the PRM endpoint,
@@ -239,7 +237,7 @@ func prmMetadataURL(r *http.Request, spec *APISpec) string {
 	} else {
 		return ""
 	}
-	return fmt.Sprintf("%s://%s%s", httputil.RequestScheme(r), r.Host, wellKnown)
+	return advertisedOriginForSpec(r, spec) + wellKnown
 }
 
 // setPRMWWWAuthenticateHeader sets the WWW-Authenticate header with a Bearer challenge

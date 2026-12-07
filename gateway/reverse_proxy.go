@@ -570,13 +570,14 @@ func augmentMCPWWWAuthenticate(res *http.Response, inboundReq *http.Request, spe
 		return
 	}
 
-	scheme := httputil.RequestScheme(inboundReq)
-	host := inboundReq.Host
-	if host == "" && inboundReq.URL != nil {
-		host = inboundReq.URL.Host
+	var origin string
+	if inboundReq.Host != "" {
+		origin = advertisedOriginForSpec(inboundReq, spec)
+	} else if inboundReq.URL != nil {
+		origin = httputil.ForwardedScheme(inboundReq) + "://" + inboundReq.URL.Host
 	}
 	listen := strings.TrimRight(spec.Proxy.ListenPath, "/")
-	prmURL := fmt.Sprintf("%s://%s/.well-known/oauth-protected-resource%s", scheme, host, listen)
+	prmURL := origin + "/.well-known/oauth-protected-resource" + listen
 
 	res.Header.Set(header.WWWAuthenticate, replaceOrAppendResourceMetadata(existing, prmURL))
 }
@@ -1527,6 +1528,10 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 
 	}
 
+	if p.TykAPISpec.IsMCP() && mcpResponseMayBeEdited(req) {
+		restrictMCPAcceptEncoding(outreq.Header)
+	}
+
 	p.addAuthInfo(outreq, req)
 
 	// do request round trip
@@ -1670,6 +1675,9 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 		}
 		if filterHook := NewMCPListFilterSSEHook(p.TykAPISpec, ses, req); filterHook != nil {
 			hooks = append(hooks, filterHook)
+			// The filter edits events, so a compressed stream is decoded
+			// first. The debug logging hook alone never changes the stream.
+			decodeMCPEventStream(p.TykAPISpec, res, p.logger)
 		}
 		res.Body = NewSSETap(res.Body, hooks...)
 		// Hooks may modify event data, changing the body length. Remove

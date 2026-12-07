@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/getkin/kin-openapi/openapi3"
 
@@ -218,13 +219,21 @@ type OAuth2TokenExchangeProvider struct {
 	// when the matched operation has no per-op exchange override.
 	DefaultTarget *OAuth2DefaultTarget `bson:"defaultTarget,omitempty" json:"defaultTarget,omitempty"`
 
+	// ActorToken makes exchange requests carry `actor_token` when set
+	// (RFC 8693 delegation intent). When omitted, requests carry only
+	// `subject_token` (impersonation); removing the block reverts to
+	// impersonation with no migration.
+	ActorToken *OAuth2ActorToken `bson:"actorToken,omitempty" json:"actorToken,omitempty"`
+
 	// Timeout caps each call to TokenEndpoint. Uses Tyk's ReadableDuration ("5s", "100ms").
 	// Defaults to 15s when unset.
 	Timeout tyktime.ReadableDuration `bson:"timeout,omitempty" json:"timeout,omitempty"`
 
 	// CustomParams are extra form parameters appended to the exchange request.
-	// Keys in oauth2ReservedExchangeFormKeys are rejected at API-load time.
-	// Values accept env://, secrets://, vault://, consul:// prefixes.
+	// Keys in oauth2ReservedExchangeFormKeys are rejected at API-load time;
+	// requested_token_type is one of them (the token-exchange grant always asks
+	// for an access token). Values accept env://, secrets://, vault://, consul://
+	// prefixes.
 	CustomParams map[string]string `bson:"customParams,omitempty" json:"customParams,omitempty"`
 
 	// Cache controls Redis-backed caching of exchanged tokens for this provider.
@@ -235,6 +244,75 @@ type OAuth2TokenExchangeProvider struct {
 // grant. An empty GrantType defaults to RFC 8693 token-exchange.
 func (p *OAuth2TokenExchangeProvider) IsJWTBearer() bool {
 	return p != nil && p.GrantType == OAuth2ProviderGrantJWTBearer
+}
+
+// OAuth2ActorToken describes how Tyk obtains the actor token sent on the
+// exchange request. Exactly one source sub-block is used, selected by Source.
+type OAuth2ActorToken struct {
+	// Source: client_credentials | header | static.
+	Source string `bson:"source" json:"source"`
+
+	// ActorTokenType is the RFC 8693 token-type URN advertised for the actor
+	// token. Empty defaults to urn:ietf:params:oauth:token-type:access_token,
+	// the interoperable choice (PingOne/PingAM reject :jwt on the actor token).
+	// Operators targeting an RFC-strict IdP may set :jwt. Not surfaced in the UI.
+	ActorTokenType string `bson:"actorTokenType,omitempty" json:"actorTokenType,omitempty"`
+
+	// ClientCredentials — used when Source=="client_credentials".
+	ClientCredentials *OAuth2ActorClientCredentials `bson:"clientCredentials,omitempty" json:"clientCredentials,omitempty"`
+
+	// Header — used when Source=="header".
+	Header *OAuth2ActorHeader `bson:"header,omitempty" json:"header,omitempty"`
+
+	// Static — used when Source=="static". Testing only.
+	Static *OAuth2ActorStatic `bson:"static,omitempty" json:"static,omitempty"`
+
+	// RequireMayAct makes the gateway verify, when true, that the inbound
+	// subject token carries a `may_act` claim (RFC 8693 §4.4) authorizing the
+	// configured actor BEFORE calling the IdP — a clear 403 instead of an
+	// opaque IdP rejection. Defaults false: the IdP is the authoritative
+	// enforcement point, and multi-hop/central-policy tokens (e.g. PingFederate
+	// TEPP) may legitimately carry no `may_act`.
+	RequireMayAct *bool `bson:"requireMayAct,omitempty" json:"requireMayAct,omitempty"`
+}
+
+// OAuth2ActorClientCredentials drives the OAuth2 client_credentials flow Tyk
+// uses to mint a gateway-as-actor token. The acquired token is cached for its
+// own lifetime. ClientSecret accepts env://, secrets://, vault://, consul://.
+type OAuth2ActorClientCredentials struct {
+	// TokenEndpoint is the IdP token endpoint used to mint the actor token.
+	TokenEndpoint string `bson:"tokenEndpoint" json:"tokenEndpoint"`
+
+	// ClientID is the OAuth2 client identifier the gateway presents when
+	// acquiring its own actor token.
+	ClientID string `bson:"clientId" json:"clientId"`
+
+	// ClientSecret accepts env://, secrets://, vault:// and consul:// prefixes.
+	ClientSecret string `bson:"clientSecret,omitempty" json:"clientSecret,omitempty"`
+
+	// Scopes are requested on the client-credentials call that mints the
+	// actor token.
+	Scopes []string `bson:"scopes,omitempty" json:"scopes,omitempty"`
+}
+
+// OAuth2ActorHeader pulls the actor token from a request header presented by
+// the upstream caller. Strip defaults true (don't leak to backend); Required
+// defaults true (no silent fallback to impersonation).
+type OAuth2ActorHeader struct {
+	// Name is the request header name. Defaults to "X-Actor-Token".
+	Name string `bson:"name,omitempty" json:"name,omitempty"`
+	// Strip removes the header from the proxied request. Defaults true.
+	Strip *bool `bson:"strip,omitempty" json:"strip,omitempty"`
+	// Required rejects requests missing the header. Defaults true.
+	Required *bool `bson:"required,omitempty" json:"required,omitempty"`
+}
+
+// OAuth2ActorStatic carries a pre-configured static actor token. Testing only —
+// static tokens don't rotate. Token accepts env://, secrets://, vault://, consul://.
+type OAuth2ActorStatic struct {
+	// Token is a fixed actor token sent verbatim on every exchange. Testing
+	// only - it does not refresh and will fail once the token expires.
+	Token string `bson:"token" json:"token"`
 }
 
 // OAuth2ExchangeCache controls caching of exchanged tokens per provider.
@@ -282,6 +360,14 @@ type OAuth2DefaultTarget struct {
 	Audience string `bson:"audience,omitempty" json:"audience,omitempty"`
 	// Scopes is the default set of scopes requested for the exchanged token.
 	Scopes []string `bson:"scopes,omitempty" json:"scopes,omitempty"`
+	// Resources are the RFC 8707 resource indicators sent as repeated `resource`
+	// parameters. Values are sent as configured: RFC 8707 expects absolute URIs,
+	// but IdPs such as ADFS or Azure AD v1 take a non-URI value (an application
+	// ID), so any non-empty value without whitespace, control characters or a
+	// fragment (`#`) is accepted. When empty, the audience is sent as the
+	// resource only if it is an absolute http(s) URL without a fragment.
+	// Not allowed on a jwt-bearer provider, whose grant has no resource parameter.
+	Resources []string `bson:"resources,omitempty" json:"resources,omitempty"`
 }
 
 // OAuth2Exchange is the per-operation audience/scopes override for token exchange.
@@ -299,6 +385,12 @@ type OAuth2Exchange struct {
 	// Scopes is the explicit scope list for this operation; when empty the scopes
 	// are inferred from the operation's security: requirement (RFC 8693 §4.5.5).
 	Scopes []string `bson:"scopes,omitempty" json:"scopes,omitempty"`
+	// Resources are the RFC 8707 resource indicators for this operation; when
+	// non-empty they replace the provider's defaultTarget.resources. Values
+	// follow the same rules as defaultTarget.resources. Ignored when the request
+	// is served by a jwt-bearer provider, and rejected when every provider is
+	// jwt-bearer.
+	Resources []string `bson:"resources,omitempty" json:"resources,omitempty"`
 }
 
 // IsActive reports whether this per-op exchange block is active (requires explicit Enabled=true).
@@ -330,6 +422,7 @@ const (
 	OAuth2ErrExchangeFailed     = "exchange_failed"
 	OAuth2ErrNoMatchingProvider = "no_matching_provider"
 	OAuth2ErrMisconfigured      = "misconfigured"
+	OAuth2ErrActorNotAuthorized = "actor_not_authorized"
 
 	// jwt-bearer step-up relay: the IdP's back-channel error code and the
 	// front-channel challenge the gateway re-emits it as.
@@ -358,11 +451,13 @@ const (
 	// RFC 7523 jwt-bearer form key: the inbound token travels as `assertion`.
 	OAuth2FormAssertion = "assertion"
 
-	// RFC 8693 / RFC 7523 grant URNs.
-	OAuth2GrantTypeTokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange"
-	OAuth2GrantTypeJWTBearer     = "urn:ietf:params:oauth:grant-type:jwt-bearer"
-	OAuth2TokenTypeAccessToken   = "urn:ietf:params:oauth:token-type:access_token"
-	OAuth2TokenTypeJWT           = "urn:ietf:params:oauth:token-type:jwt"
+	// RFC 8693 / RFC 7523 grant URNs, plus the plain client_credentials grant
+	// used for actor-token acquisition.
+	OAuth2GrantTypeTokenExchange     = "urn:ietf:params:oauth:grant-type:token-exchange"
+	OAuth2GrantTypeJWTBearer         = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+	OAuth2GrantTypeClientCredentials = "client_credentials"
+	OAuth2TokenTypeAccessToken       = "urn:ietf:params:oauth:token-type:access_token"
+	OAuth2TokenTypeJWT               = "urn:ietf:params:oauth:token-type:jwt"
 
 	// OAuth2TokenExchangeProvider.GrantType values — the last segment of the
 	// grant URN each one selects.
@@ -387,11 +482,22 @@ const (
 	OAuth2CacheModeDerived = "derived"
 	OAuth2CacheModeStatic  = "static"
 
+	// OAuth2ActorToken.Source values, plus the synthesized actor identifier
+	// used for the impersonation (no-delegation) case.
+	OAuth2ActorSourceClientCredentials = "client_credentials"
+	OAuth2ActorSourceHeader            = "header"
+	OAuth2ActorSourceStatic            = "static"
+	OAuth2ActorImpersonation           = "impersonation"
+
 	// JWT standard claim keys.
 	OAuth2ClaimIss = "iss"
 	OAuth2ClaimSub = "sub"
 	OAuth2ClaimExp = "exp"
 	OAuth2ClaimAzp = "azp"
+	// OAuth2ClaimMayAct is the RFC 8693 §4.4 may_act claim; OAuth2ClaimClientID
+	// is the alternate identity member the gateway accepts inside it.
+	OAuth2ClaimMayAct   = "may_act"
+	OAuth2ClaimClientID = "client_id"
 
 	// OAuth2 response / WWW-Authenticate field names.
 	OAuth2FieldError            = "error"
@@ -469,8 +575,9 @@ func (s *OAS) ValidateOAuth2Schemes() error {
 // exchangeOverride is an enabled per-operation or per-primitive exchange block,
 // labelled by the operationID or primitive name that owns it.
 type exchangeOverride struct {
-	label    string
-	audience string
+	label     string
+	audience  string
+	resources []string
 }
 
 // activeExchangeOverrides collects every enabled exchange override in the
@@ -483,7 +590,7 @@ func (s *OAS) activeExchangeOverrides() []exchangeOverride {
 	var out []exchangeOverride
 	add := func(label string, ex *OAuth2Exchange) {
 		if ex.IsActive() {
-			out = append(out, exchangeOverride{label: label, audience: ex.Audience})
+			out = append(out, exchangeOverride{label: label, audience: ex.Audience, resources: ex.Resources})
 		}
 	}
 	for label, op := range mw.Operations {
@@ -533,8 +640,57 @@ func validateOAuth2TokenExchange(schemeName string, te *OAuth2TokenExchange, ove
 			return err
 		}
 	}
+	if err := validateExchangeResources(schemeName, te.Providers, overrides); err != nil {
+		return err
+	}
 	return validateExchangeAudience(schemeName, te.Providers, overrides)
 }
+
+// validateExchangeResources requires every configured resource to be a value
+// that can be sent as a resource parameter (see IsValidResourceValue), and
+// rejects resources on a jwt-bearer provider's defaultTarget, whose grant has
+// no resource parameter. Overrides are not tied to a provider, so a jwt-bearer
+// provider simply ignores theirs, unless every provider is jwt-bearer: then an
+// override's resources could never be sent and the document is rejected.
+func validateExchangeResources(schemeName string, providers []OAuth2TokenExchangeProvider, overrides []exchangeOverride) error {
+	allJWTBearer := len(providers) > 0
+	for i := range providers {
+		p := &providers[i]
+		if !p.IsJWTBearer() {
+			allJWTBearer = false
+		}
+		if p.DefaultTarget == nil || len(p.DefaultTarget.Resources) == 0 {
+			continue
+		}
+		if p.IsJWTBearer() {
+			return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q uses the %q grant, which sends no resource; remove defaultTarget.resources",
+				schemeName, p.Name, OAuth2ProviderGrantJWTBearer)
+		}
+		for _, r := range p.DefaultTarget.Resources {
+			if !IsValidResourceValue(r) {
+				return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q defaultTarget.resources entry %q %s",
+					schemeName, p.Name, r, invalidResourceReason)
+			}
+		}
+	}
+	for _, o := range overrides {
+		if len(o.resources) > 0 && allJWTBearer {
+			return fmt.Errorf("oauth2 scheme %q: exchange on %q sets resources, but every tokenExchange provider uses the %q grant, which sends no resource; remove resources",
+				schemeName, o.label, OAuth2ProviderGrantJWTBearer)
+		}
+		for _, r := range o.resources {
+			if !IsValidResourceValue(r) {
+				return fmt.Errorf("oauth2 scheme %q: exchange on %q resources entry %q %s",
+					schemeName, o.label, r, invalidResourceReason)
+			}
+		}
+	}
+	return nil
+}
+
+// invalidResourceReason completes the validation error for a resources entry
+// rejected by IsValidResourceValue.
+const invalidResourceReason = "is empty or contains whitespace, a control character or a fragment"
 
 // validateExchangeAudience rejects a config that cannot resolve an audience
 // anywhere: every provider is RFC 8693 with no defaultTarget.audience and no
@@ -588,7 +744,10 @@ func validateOAuth2ExchangeProvider(schemeName string, i int, p *OAuth2TokenExch
 	if err := validateExchangeCustomParams(schemeName, p); err != nil {
 		return err
 	}
-	return validateExchangeCacheMode(schemeName, p)
+	if err := validateExchangeCacheMode(schemeName, p); err != nil {
+		return err
+	}
+	return validateOAuth2ActorToken(schemeName, p)
 }
 
 // tokenEndpointContextVarPrefix marks a $tyk_context.* request-time variable in
@@ -626,6 +785,29 @@ func validateExchangeTokenEndpoint(schemeName string, p *OAuth2TokenExchangeProv
 func IsAbsoluteHTTPURL(s string) bool {
 	u, err := url.Parse(s)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// IsResourceIndicator reports whether an audience is also sent as the RFC 8707
+// resource when no explicit resources are configured: only an absolute http(s)
+// URL with a host and no fragment qualifies. Logical audiences that merely
+// parse as URIs (api:orders, localhost:8080, system:serviceaccount:ns:sa) are
+// not derived; an operator who needs them sent as resource lists them in
+// resources explicitly.
+func IsResourceIndicator(s string) bool {
+	return isResourceSafe(s) && IsAbsoluteHTTPURL(s)
+}
+
+// IsValidResourceValue reports whether s may be configured in resources: any
+// non-empty value without whitespace, control characters or a fragment. It is
+// deliberately looser than an RFC 8707 absolute URI so IdPs that take a
+// non-URI resource (ADFS, Azure AD v1 application IDs) remain reachable.
+func IsValidResourceValue(s string) bool {
+	return s != "" && isResourceSafe(s)
+}
+
+// isResourceSafe rejects a fragment and any whitespace or control character.
+func isResourceSafe(s string) bool {
+	return !strings.Contains(s, "#") && strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }
 
 // validateExchangeClientAuth validates the client-authentication method.
@@ -713,6 +895,51 @@ func validateExchangeCustomParams(schemeName string, p *OAuth2TokenExchangeProvi
 		if _, reserved := reservedKeys[key]; reserved {
 			return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q customParams cannot override reserved %s wire key %q", schemeName, p.Name, grantLabel, key)
 		}
+	}
+	return nil
+}
+
+// validateOAuth2ActorToken enforces that the actorToken block is only used
+// with the token-exchange grant (RFC 7523 jwt-bearer has no actor parameter),
+// names a valid source, carries the sub-block that source requires, and
+// advertises an allowed actor_token_type URN. A no-op when no actor token is
+// configured (impersonation).
+func validateOAuth2ActorToken(schemeName string, p *OAuth2TokenExchangeProvider) error {
+	at := p.ActorToken
+	if at == nil {
+		return nil
+	}
+	providerName := p.Name
+	if p.IsJWTBearer() {
+		return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q actorToken is not supported with grantType %q (the jwt-bearer grant has no actor parameter); remove the actorToken block or use grantType %q",
+			schemeName, providerName, OAuth2ProviderGrantJWTBearer, OAuth2ProviderGrantTokenExchange)
+	}
+	if at.ActorTokenType != "" &&
+		at.ActorTokenType != OAuth2TokenTypeAccessToken && at.ActorTokenType != OAuth2TokenTypeJWT {
+		return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q actorToken.actorTokenType %q is invalid; valid values are %q and %q",
+			schemeName, providerName, at.ActorTokenType, OAuth2TokenTypeAccessToken, OAuth2TokenTypeJWT)
+	}
+	switch at.Source {
+	case OAuth2ActorSourceClientCredentials:
+		if at.ClientCredentials == nil || at.ClientCredentials.TokenEndpoint == "" || at.ClientCredentials.ClientID == "" {
+			return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q actorToken.source=client_credentials requires clientCredentials.tokenEndpoint and clientId", schemeName, providerName)
+		}
+		// Rejected at load for the same reason as the exchange tokenEndpoint:
+		// non-HTTP schemes (file://, gopher://, …) are not valid IdP endpoints.
+		// Unlike that endpoint this one takes no $tyk_context.* template, so it
+		// is always structurally checkable here.
+		if !IsAbsoluteHTTPURL(at.ClientCredentials.TokenEndpoint) {
+			return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q actorToken.clientCredentials.tokenEndpoint must be an absolute http(s) URL", schemeName, providerName)
+		}
+	case OAuth2ActorSourceStatic:
+		if at.Static == nil || at.Static.Token == "" {
+			return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q actorToken.source=static requires static.token", schemeName, providerName)
+		}
+	case OAuth2ActorSourceHeader:
+		// header sub-block is optional; defaults apply (X-Actor-Token, strip+required true).
+	default:
+		return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q actorToken.source %q is invalid; valid values are %q, %q, %q",
+			schemeName, providerName, at.Source, OAuth2ActorSourceClientCredentials, OAuth2ActorSourceHeader, OAuth2ActorSourceStatic)
 	}
 	return nil
 }
