@@ -68,6 +68,41 @@ tasks:
       - rm -rf coverage && mkdir -p coverage
       - go test -p 1 -parallel 1 -json {{.testArgs}} -coverprofile=coverage/{{.product}}-all.cov -count=1 -v ./... > coverage/{{.product}}-all.json
 
+  # local - run the integration-combined tests on a developer machine
+  #
+  # Unlike integration-combined, it does not start or stop services: Redis must
+  # already run on localhost:6379. It checks the non-Go dependencies first and
+  # stops before the build when one is missing; SKIP_PREFLIGHT=1 skips that
+  # check for a caller that has just run test:preflight itself. Of the Go tools
+  # it installs only gotestsum, which the report needs. Extra go test flags go
+  # after --, for example: task test:local -- -race -run TestKeyHandler
+
+  local:
+    dir: '{{.dir}}'
+    desc: "Run e2e/integration tests against already running services"
+    aliases: [ e2e-local ]
+    env:
+      PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+      # Without it, dlpython loads the newest python3.X-config on PATH, which
+      # may be newer than the python3 the preflight checked.
+      TYK_GW_COPROCESSOPTIONS_PYTHONVERSION: '{{.python}}'
+    cmds:
+      - task: preflight
+        if: '[ "${SKIP_PREFLIGHT:-}" != "1" ]'
+      - task: clean
+      - task: deps:gotestsum
+      - task: plugin:race
+      - task: plugin:norace
+      - defer: { task: report }
+      - rm -rf coverage && mkdir -p coverage
+      - go test -p 1 -parallel 1 -json {{.testArgs}} -coverprofile=coverage/{{.product}}-all.cov -count=1 -v {{.CLI_ARGS}} ./... > coverage/{{.product}}-all.json
+
+  preflight:
+    dir: '{{.dir}}'
+    desc: "Check the dependencies test:local needs; installs nothing"
+    cmds:
+      - bash bin/test-preflight.sh
+
   plugin:race:
     dir: '{{.dir}}'
     desc: "Build plugin required for tests (with race)"

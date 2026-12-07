@@ -55,6 +55,7 @@ There are three different ways you can [try Tyk]( https://tyk.io/docs):
 
 Tyk Cloud is the easiest way to set up Tyk. Tyk hosts and manages the full stack for you, so you do not install anything. You can [sign up for a free trial of Tyk Cloud](https://tyk.io/docs/getting-started/create-account) and get started in minutes. If not, you can follow the instructions below to get started with Tyk on your own infrastructure.
 
+
 Run the open source Tyk Gateway with Docker in under 2 minutes. You need Docker and Docker Compose.
 
 Follow the [Tyk Open Source Gateway quick start](https://tyk.io/docs/deployment-and-operations/tyk-open-source-api-gateway/quick-start). It shows you how to:
@@ -103,6 +104,32 @@ Other Installations are available:
 ### Getting started with AI Gateway for LLM and MCP
 
 Tyk Gateway governs MCP traffic from AI agents, applying authentication, rate limiting and per-tool access control to every JSON-RPC call. [Tyk AI Studio](https://tyk.io/tyk-ai-studio/) handles LLM management, with model routing, budgets and guardrails across providers. Start at the [AI management overview](https://tyk.io/docs/ai-management/overview).
+
+### Use Tyk with an AI Assistant
+
+Install the [Tyk agent skills](https://github.com/TykTechnologies/tyk-skills) in your AI assistant. The skills give it Tyk's current facts, such as which components are open source and which need a licence, and let it build a working proof of concept. Use one method for each assistant.
+
+Claude Code:
+
+```bash
+claude plugin marketplace add TykTechnologies/tyk-skills
+claude plugin install tyk-skills@tyk-skills
+```
+
+Codex:
+
+```bash
+codex plugin marketplace add TykTechnologies/tyk-skills
+codex plugin add tyk-skills@tyk-skills
+```
+
+Other AI assistants (Node.js 22.20 or later):
+
+```bash
+npx skills add TykTechnologies/tyk-skills
+```
+
+For the full guide, see [Use Tyk with AI Assistants](https://tyk.io/docs/developer-support/ai-assistants).
 
 ## Open Source API Gateway Features
 Use any protocol: REST (with native [OpenAPI support](https://tyk.io/docs/api-management/gateway-config-tyk-oas)), SOAP, [GraphQL](https://tyk.io/docs/api-management/graphql), [gRPC](https://tyk.io/docs/key-concepts/grpc-proxy/), [TCP](https://tyk.io/docs/key-concepts/tcp-proxy/), and [MCP](https://tyk.io/docs/ai-management/mcp-gateway/overview).
