@@ -39,15 +39,20 @@ var legacyDefaultCipherSuites = []uint16{
 // SetLegacyTLSDefaults turns the legacy TLS defaults on or off for the process and
 // updates http.DefaultTransport, which http.Get, http.DefaultClient and clients
 // without their own transport use.
-// The transport is only touched when the setting changes, so reloading an unchanged
-// config does not write to a transport that is in use.
+// The transport is only touched when the setting changes. The setting comes from the
+// config file and environment, so in practice that happens once, at start-up; setting
+// the config again with the same value (as config reloads do) returns early.
+// Calls are serialised, so the setting and the transport cannot get out of step.
 func SetLegacyTLSDefaults(on bool) {
+	defaultTransportMu.Lock()
+	defer defaultTransportMu.Unlock()
+
 	prev := legacyTLSDefaults.Swap(on)
 	first := !legacyTLSDefaultsSet.Swap(true)
 	if prev == on && !first {
 		return
 	}
-	applyDefaultTransport(on)
+	applyDefaultTransportLocked(on)
 }
 
 // legacyTLSDefaultsSet is true once SetLegacyTLSDefaults has run.
@@ -114,6 +119,7 @@ func TransportTLSDefaults(tr *http.Transport) *http.Transport {
 }
 
 var (
+	// defaultTransportMu serialises SetLegacyTLSDefaults.
 	defaultTransportMu sync.Mutex
 	// originalDefaultTransport is http.DefaultTransport as it was before this package
 	// replaced it; installedDefaultTransport is the replacement.
@@ -121,15 +127,12 @@ var (
 	installedDefaultTransport http.RoundTripper
 )
 
-// applyDefaultTransport replaces http.DefaultTransport with a clone that offers the
-// legacy cipher suites, or puts the original back. The transport is replaced instead
+// applyDefaultTransportLocked replaces http.DefaultTransport with a clone that offers the
+// legacy cipher suites, or puts the original back. defaultTransportMu must be held. The transport is replaced instead
 // of changed in place: net/http fills in its TLS config for HTTP/2 on first use, and
 // a config in use must not be modified. A transport that someone else installed is
 // left alone.
-func applyDefaultTransport(on bool) {
-	defaultTransportMu.Lock()
-	defer defaultTransportMu.Unlock()
-
+func applyDefaultTransportLocked(on bool) {
 	current := http.DefaultTransport
 	if originalDefaultTransport == nil {
 		originalDefaultTransport = current

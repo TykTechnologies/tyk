@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -173,4 +174,30 @@ func TestSetLegacyTLSDefaultsAfterDefaultTransportWasUsed(t *testing.T) {
 	require.True(t, ok)
 	require.NotNil(t, tr.TLSClientConfig)
 	assert.Equal(t, legacyDefaultCipherSuites, tr.TLSClientConfig.CipherSuites)
+}
+
+// Concurrent calls must leave the setting and http.DefaultTransport in step.
+func TestSetLegacyTLSDefaultsConcurrent(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	setLegacyTLSDefaultsForTest(t, false)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func(on bool) {
+			defer wg.Done()
+			SetLegacyTLSDefaults(on)
+		}(i%2 == 0)
+	}
+	wg.Wait()
+
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	require.True(t, ok)
+	if LegacyTLSDefaults() {
+		require.NotNil(t, tr.TLSClientConfig)
+		assert.Equal(t, legacyDefaultCipherSuites, tr.TLSClientConfig.CipherSuites)
+	} else {
+		assert.Same(t, orig, http.DefaultTransport)
+	}
 }
