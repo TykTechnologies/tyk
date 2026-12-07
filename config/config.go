@@ -373,9 +373,17 @@ type HealthCheckConfig struct {
 }
 
 type LivenessCheckConfig struct {
-	// Frequencies of performing interval healthchecks for Redis, Dashboard, and RPC layer.
-	// Expressed in Nanoseconds. For example: 1000000000 -> 1s.
-	// Default: 10 seconds.
+	// The interval between health checks of Gateway dependencies reported in the liveness and readiness endpoints:
+	// Redis, Tyk Dashboard and the RPC layer (Tyk MDCB).
+	// The accepted format depends on how the option is set:
+	//
+	// * In `tyk.conf`: an integer number of nanoseconds.
+	//   For example, `10000000000` means 10 seconds and `10` means 10 nanoseconds.
+	//   A duration string such as `"10s"` is not accepted.
+	// * In the environment variable `TYK_GW_LIVENESSCHECK_CHECKDURATION`: a Go duration string.
+	//   For example, `10s` or `500ms`. A bare integer is not accepted.
+	//
+	// Default: 10 seconds, also used when the value is 0 or negative.
 	CheckDuration time.Duration `json:"check_duration"`
 }
 
@@ -1106,6 +1114,15 @@ type Config struct {
 	// Allow list of ciphers for connection between Tyk and your upstream service.
 	ProxySSLCipherSuites []string `json:"proxy_ssl_ciphers"`
 
+	// Keeps the TLS cipher suites that Tyk offered before it was built with Go 1.27, for TLS connections whose configuration leaves the cipher suites unset.
+	// When enabled, the Gateway listeners and its outgoing connections (upstreams, MDCB, webhooks, JWKS and others) accept and offer the 3DES and RSA key exchange cipher suites.
+	// It does not change TLS versions: the Gateway requires TLS 1.2 unless `http_server_options.min_version` or `proxy_ssl_min_version` say otherwise.
+	// Explicit settings such as `http_server_options.min_version`, `http_server_options.ssl_ciphers`, `proxy_ssl_min_version` and `proxy_ssl_ciphers` always take precedence.
+	//
+	// When not set, the default of the release applies: enabled in this release, so TLS behaviour does not change in a 5.13 patch.
+	// This setting is temporary and will be removed in a future release.
+	LegacyTLSDefaults *bool `json:"legacy_tls_defaults,omitempty"`
+
 	// This can specify a default timeout in seconds for upstream API requests.
 	// Default: 30 seconds
 	//
@@ -1143,12 +1160,14 @@ type Config struct {
 	// This section enables the configuration of the health-check API endpoint and the size of the sample data cache (in seconds).
 	HealthCheck HealthCheckConfig `json:"health_check"`
 
-	// HealthCheckEndpointName Enables you to change the liveness endpoint.
-	// Default is "/hello"
+	// The name of the liveness endpoint, without the leading slash.
+	// A leading slash makes the endpoint return `404`.
+	// Default: "hello", served at `/hello`.
 	HealthCheckEndpointName string `json:"health_check_endpoint_name"`
 
-	// ReadinessCheckEndpointName Enables you to change the readiness endpoint
-	// Default is "/ready"
+	// The name of the readiness endpoint, without the leading slash.
+	// A leading slash makes the endpoint return `404`.
+	// Default: "ready", served at `/ready`.
 	ReadinessCheckEndpointName string `json:"readiness_check_endpoint_name"`
 
 	// GracefulShutdownTimeoutDuration sets how many seconds the gateway should wait for an existing connection
@@ -1763,4 +1782,18 @@ func processCustom(prefix string, c *Config, custom ...func(prefix string, c *Co
 		}
 	}
 	return nil
+}
+
+// DefaultLegacyTLSDefaults is the value of legacy_tls_defaults when it is not set.
+// It differs per release line: off on master, on in LTS lines that kept the
+// pre-Go 1.27 TLS defaults.
+const DefaultLegacyTLSDefaults = true
+
+// LegacyTLSDefaultsEnabled returns legacy_tls_defaults, or the release default
+// when it is not set.
+func (c *Config) LegacyTLSDefaultsEnabled() bool {
+	if c == nil || c.LegacyTLSDefaults == nil {
+		return DefaultLegacyTLSDefaults
+	}
+	return *c.LegacyTLSDefaults
 }

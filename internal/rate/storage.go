@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/redis"
 	"github.com/sirupsen/logrus"
 )
@@ -63,9 +64,9 @@ func NewStorage(cfg *config.StorageOptionsConf, externalServicesConfig *config.E
 // It prioritizes external services storage configuration over legacy storage config
 func createTLSConfig(cfg *config.StorageOptionsConf, externalServicesConfig *config.ExternalServiceConfig) *tls.Config {
 	// Start with legacy configuration as base
-	tlsConfig := &tls.Config{
+	tlsConfig := crypto.ClientTLSDefaults(&tls.Config{
 		InsecureSkipVerify: cfg.SSLInsecureSkipVerify,
-	}
+	})
 
 	// Override with external services storage configuration if available and enabled
 	if externalServicesConfig != nil && externalServicesConfig.Storage.MTLS.Enabled {
