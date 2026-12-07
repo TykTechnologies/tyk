@@ -208,7 +208,9 @@ type FileBundleGetter struct {
 
 // Get performs an HTTP GET request.
 func (g *HTTPBundleGetter) Get() ([]byte, error) {
-	tr := &(*http.DefaultTransport.(*http.Transport))
+	// Clone: the bundle client sets its own TLS config and must not change the
+	// transport that http.DefaultClient and others share.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = crypto.ClientTLSDefaults(&tls.Config{
 		InsecureSkipVerify: g.InsecureSkipVerify,
 		MaxVersion:         tls.VersionTLS12,
