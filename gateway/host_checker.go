@@ -18,6 +18,7 @@ import (
 	proxyproto "github.com/pires/go-proxyproto"
 
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/httpclient"
 )
 
@@ -239,7 +240,7 @@ func (h *HostUptimeChecker) CheckHost(toCheck HostData) {
 		var d net.Dialer
 		d.Timeout = toCheck.Timeout
 		if toCheck.Protocol == "tls" {
-			ls, err = tls.DialWithDialer(&d, "tls", u.Host, nil)
+			ls, err = tls.DialWithDialer(&d, "tls", u.Host, crypto.ClientTLSDefaults(&tls.Config{}))
 		} else {
 			ls, err = d.Dial("tcp", u.Host)
 		}
@@ -314,10 +315,10 @@ func (h *HostUptimeChecker) CheckHost(toCheck HostData) {
 				log.Debug("[ExternalServices] Falling back to legacy host checker client due to factory error")
 				// Fallback to original HostCheckerClient
 				h.Gw.HostCheckerClient.Transport = &http.Transport{
-					TLSClientConfig: &tls.Config{
+					TLSClientConfig: crypto.ClientTLSDefaults(&tls.Config{
 						InsecureSkipVerify: h.Gw.GetConfig().ProxySSLInsecureSkipVerify,
 						MaxVersion:         h.Gw.GetConfig().ProxySSLMaxVersion,
-					},
+					}),
 				}
 				if toCheck.Timeout != 0 {
 					h.Gw.HostCheckerClient.Timeout = toCheck.Timeout

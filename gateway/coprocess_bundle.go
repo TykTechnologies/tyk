@@ -27,6 +27,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/sanitize"
 )
 
@@ -208,10 +209,10 @@ type FileBundleGetter struct {
 // Get performs an HTTP GET request.
 func (g *HTTPBundleGetter) Get() ([]byte, error) {
 	tr := &(*http.DefaultTransport.(*http.Transport))
-	tr.TLSClientConfig = &tls.Config{
+	tr.TLSClientConfig = crypto.ClientTLSDefaults(&tls.Config{
 		InsecureSkipVerify: g.InsecureSkipVerify,
 		MaxVersion:         tls.VersionTLS12,
-	}
+	})
 	client := &http.Client{Transport: tr}
 	client.Timeout = 5 * time.Second
 
