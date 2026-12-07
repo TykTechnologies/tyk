@@ -82,3 +82,63 @@ func TestCacheKey_TenantEndpoint(t *testing.T) {
 		assert.Equal(t, base.Build(), withField.Build())
 	})
 }
+
+func TestCacheKey_Resources(t *testing.T) {
+	base := CacheKeyInput{
+		Issuer: "https://idp", SubjectID: "user-1", APIID: "api1",
+		Audience: "https://orders.example.com", Scopes: []string{"write", "read"}, ProviderName: "p",
+	}
+
+	// The length-prefixed key encoding already changes every key, so there is
+	// no earlier key to preserve: what matters is that "no resources" has one
+	// key, whether the list is nil or empty.
+	t.Run("nil and empty resources give the same key", func(t *testing.T) {
+		empty := base
+		empty.Resources = []string{}
+		assert.Equal(t, base.Build(), empty.Build())
+	})
+
+	t.Run("different resources yield different keys", func(t *testing.T) {
+		a, b := base, base
+		a.Resources = []string{"https://r1"}
+		b.Resources = []string{"https://r2"}
+		assert.NotEqual(t, a.Build(), b.Build())
+		assert.NotEqual(t, base.Build(), a.Build())
+	})
+
+	t.Run("resource order does not matter", func(t *testing.T) {
+		a, b := base, base
+		a.Resources = []string{"https://r1", "https://r2"}
+		b.Resources = []string{"https://r2", "https://r1"}
+		assert.Equal(t, a.Build(), b.Build())
+	})
+
+	t.Run("a resource equal to the audience keeps the key computed before the field existed", func(t *testing.T) {
+		withAudience := base
+		withAudience.Resources = []string{base.Audience}
+		assert.Equal(t, base.Build(), withAudience.Build())
+	})
+
+	t.Run("a non-URL audience listed as the resource is keyed apart from the derived target", func(t *testing.T) {
+		guid := base
+		guid.Audience = "00000002-0000-0000-c000-000000000000"
+		explicit := guid
+		explicit.Resources = []string{guid.Audience}
+		assert.NotEqual(t, guid.Build(), explicit.Build())
+	})
+
+	t.Run("a tenant endpoint carrying the resources marker does not collide with resources", func(t *testing.T) {
+		a, b := base, base
+		a.TenantEndpoint = "https://idp/t|resources=https://r1"
+		b.TenantEndpoint = "https://idp/t"
+		b.Resources = []string{"https://r1"}
+		assert.NotEqual(t, a.Build(), b.Build())
+	})
+
+	t.Run("resources cannot collide with a tenant endpoint", func(t *testing.T) {
+		a, b := base, base
+		a.TenantEndpoint = "https://r1"
+		b.Resources = []string{"https://r1"}
+		assert.NotEqual(t, a.Build(), b.Build())
+	})
+}

@@ -1239,6 +1239,9 @@ func TestGateway_cacheClose(t *testing.T) {
 	if gw.SessionCache == nil {
 		t.Error("SessionCache should be initialized")
 	}
+	if gw.OrgSessionCache == nil {
+		t.Error("OrgSessionCache should be initialized")
+	}
 
 	// Call cacheClose
 	gw.cacheClose()
@@ -2300,6 +2303,14 @@ func Test_GW_setupLogger(t *testing.T) {
 	t.Run("hooks are added based on config", func(t *testing.T) {
 		cli.InitTest(t, nil)
 
+		// The Logstash hook is added only when the TCP dial succeeds, so it needs
+		// an address nothing listens on; a fixed port such as 5000 is taken on
+		// some machines (AirPlay Receiver on macOS).
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		logstashAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
 		gw := NewGateway(config.Config{
 			UseSentry:           true,
 			SentryCode:          "http://public:secret@example.com/1",
@@ -2309,7 +2320,7 @@ func Test_GW_setupLogger(t *testing.T) {
 			UseGraylog:          true,
 			GraylogNetworkAddr:  "localhost:12201",
 			UseLogstash:         true,
-			LogstashNetworkAddr: "localhost:5000",
+			LogstashNetworkAddr: logstashAddr,
 			LogstashTransport:   "tcp",
 			UseRedisLog:         true,
 		}, t.Context())

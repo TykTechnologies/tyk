@@ -27,6 +27,17 @@ const (
 	// (interaction_required). An expected control-flow event relayed to the
 	// caller as a 401 insufficient_claims challenge — not an idp_error.
 	OutcomeStepUpRequired OutcomeKind = "step_up_required"
+	// OutcomeActorNotAuthorized: the requireMayAct pre-flight rejected the
+	// configured actor before any IdP call (gateway-side policy refusal).
+	OutcomeActorNotAuthorized OutcomeKind = "actor_not_authorized"
+	// OutcomeMissingActorToken: a required header-source actor token was absent
+	// from the inbound request — a client-side failure that never reached the
+	// IdP, so it must not be counted as an idp_error.
+	OutcomeMissingActorToken OutcomeKind = "missing_actor_token"
+	// OutcomeUnexpectedTokenType: the IdP issued a token whose
+	// issued_token_type does not satisfy the requested access token. The
+	// gateway refused it (502); the IdP itself did not fail.
+	OutcomeUnexpectedTokenType OutcomeKind = "unexpected_token_type"
 )
 
 // ClassifyExchangeOutcome maps an exchange result to its bounded OutcomeKind.
@@ -49,6 +60,18 @@ func ClassifyExchangeOutcome(err error) OutcomeKind {
 	if errors.As(err, &stepUp) {
 		return OutcomeStepUpRequired
 	}
+	var actorNotAuthorized *ActorNotAuthorizedError
+	if errors.As(err, &actorNotAuthorized) {
+		return OutcomeActorNotAuthorized
+	}
+	var missingActor *MissingActorTokenError
+	if errors.As(err, &missingActor) {
+		return OutcomeMissingActorToken
+	}
+	var tokenType *UnexpectedTokenTypeError
+	if errors.As(err, &tokenType) {
+		return OutcomeUnexpectedTokenType
+	}
 	return OutcomeIdPError
 }
 
@@ -57,11 +80,27 @@ type Outcome struct {
 	// ProviderName is the matched provider; empty when no exchange ran.
 	ProviderName string
 
+	// ActorID identifies the delegating actor used to discriminate the cache
+	// entry: the impersonation sentinel when no actor was attached, the actor
+	// client id for client_credentials, or a HashActorID for header/static.
+	ActorID string
+
+	// ActorSource is the configured actor-token source (client_credentials /
+	// header / static), empty for impersonation. ActorAzp is the actor client's
+	// authorized party. Both feed the delegation observability fields (never
+	// the actor's subject identity).
+	ActorSource string
+	ActorAzp    string
+
 	// Audience is the resolved audience sent to the IdP.
 	Audience string
 
 	// Scopes is the resolved scope list sent to the IdP.
 	Scopes []string
+
+	// Resources are the RFC 8707 resource values requested for the target;
+	// empty when the request carries no resource parameter.
+	Resources []string
 
 	// ExchangedToken is the IdP's exchanged access token; empty on failure.
 	ExchangedToken string
@@ -78,4 +117,9 @@ type Outcome struct {
 	// description on an idp_error outcome. Never metric labels — logs/audit only.
 	IdpErrorCode string
 	IdpErrorDesc string
+
+	// RequestedTokenType and IssuedTokenType carry the requested and the
+	// received token type on an unexpected_token_type outcome. Logs/audit only.
+	RequestedTokenType string
+	IssuedTokenType    string
 }
