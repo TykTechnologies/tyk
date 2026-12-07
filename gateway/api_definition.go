@@ -231,6 +231,15 @@ func (s *APISpec) Validate(oasConfig config.OASConfig) error {
 		}
 	}
 
+	// A rewrite_to that starts with a request value lets the API client choose
+	// the upstream host, so the API is not loaded.
+	if s.APIDefinition != nil {
+		rewrites := apidef.Validate(s.APIDefinition, apidef.ValidationRuleSet{&apidef.RuleURLRewriteTarget{}})
+		if !rewrites.IsValid {
+			return errors.Join(rewrites.Errors...)
+		}
+	}
+
 	// For tcp services we need to make sure we can bind to the port.
 	switch s.Protocol {
 	case "tcp", "tls":
@@ -484,7 +493,7 @@ func (a APIDefinitionLoader) FromDashboardService(endpoint string) ([]*APISpec, 
 		return nil, err
 	}
 
-	inBytes = a.replaceSecrets(inBytes)
+	inBytes, unresolved := a.resolveSecrets(inBytes)
 
 	err = json.Unmarshal(inBytes, &list)
 	if err != nil {
@@ -492,6 +501,8 @@ func (a APIDefinitionLoader) FromDashboardService(endpoint string) ([]*APISpec, 
 		// JSON unmarshal errors are not network errors, so don't retry
 		return nil, err
 	}
+
+	warnUnresolvedEnvReferences(unresolved, list.Message)
 
 	// Extract tagged entries only
 	gwConfig := a.Gw.GetConfig()
@@ -509,7 +520,10 @@ func (a APIDefinitionLoader) FromDashboardService(endpoint string) ([]*APISpec, 
 	return specs, nil
 }
 
-var envRegex = regexp.MustCompile(`env://([^"]+)`)
+// envRegex matches an env:// reference. The name ends at the first character
+// that cannot be part of an environment variable name, so a reference such as
+// env://FOO/../BAR only ever looks up FOO.
+var envRegex = regexp.MustCompile(`env://([A-Za-z_][A-Za-z0-9_]*)`)
 
 const (
 	prefixEnv       = "env://"
@@ -520,23 +534,24 @@ const (
 	vaultSecretPath = "secret/data/"
 )
 
+// replaceSecrets resolves secret references in in. It logs each env://
+// reference that doesn't resolve, by name only; loaders that know which API a
+// reference belongs to call resolveSecrets and warnUnresolvedEnvReferences.
 func (a APIDefinitionLoader) replaceSecrets(in []byte) []byte {
+	out, unresolved := a.resolveSecrets(in)
+	warnUnresolvedEnvReferences(unresolved, nil)
+
+	return out
+}
+
+// resolveSecrets resolves secret references in in and returns the env://
+// references that didn't resolve, without logging them.
+func (a APIDefinitionLoader) resolveSecrets(in []byte) ([]byte, []string) {
 	input := string(in)
 
+	var unresolved []string
 	if strings.Contains(input, prefixEnv) {
-		matches := envRegex.FindAllStringSubmatch(input, -1)
-		uniqueWords := map[string]bool{}
-		for _, m := range matches {
-			if uniqueWords[m[0]] {
-				continue
-			}
-
-			uniqueWords[m[0]] = true
-			val := os.Getenv(m[1])
-			if val != "" {
-				input = strings.Replace(input, m[0], val, -1)
-			}
-		}
+		input, unresolved = a.replaceEnvReferences(input)
 	}
 
 	if strings.Contains(input, prefixSecrets) {
@@ -557,8 +572,122 @@ func (a APIDefinitionLoader) replaceSecrets(in []byte) []byte {
 		}
 	}
 
-	return []byte(input)
+	return []byte(input), unresolved
 }
+
+// replaceEnvReferences resolves env:// references with kvStore, the lookup that
+// env:// in tyk.conf uses, so both read only TYK_SECRET_ variables. With
+// allow_unsafe_no_env_prefix set, it reads the raw variable name instead; that
+// setting affects only API definitions. Each match is replaced in place, so one
+// reference can never rewrite another. A reference that does not resolve stays
+// as literal text and is returned once in unresolved.
+func (a APIDefinitionLoader) replaceEnvReferences(input string) (output string, unresolved []string) {
+	lookup := a.Gw.kvStore
+	if a.Gw.GetConfig().AllowUnsafeNoEnvPrefix {
+		lookup = func(ref string) (string, error) {
+			return os.Getenv(strings.TrimPrefix(ref, prefixEnv)), nil
+		}
+	}
+
+	resolved := map[string]string{}
+
+	// Call the standard library directly: the tyk/regexp wrapper caches
+	// ReplaceAllStringFunc results by input and ignores the callback, which
+	// would keep serving an old value after the variable changes.
+	output = envRegex.Regexp.ReplaceAllStringFunc(input, func(ref string) string {
+		if v, ok := resolved[ref]; ok {
+			return v
+		}
+
+		val, err := lookup(ref)
+		if err != nil || val == "" {
+			if err != nil {
+				log.WithField("reference", ref).WithError(err).Debug("env:// reference lookup failed")
+			}
+
+			resolved[ref] = ref
+			unresolved = append(unresolved, ref)
+
+			return ref
+		}
+
+		resolved[ref] = val
+
+		return val
+	})
+
+	return output, unresolved
+}
+
+// warnUnresolvedEnvReferences logs one warning for each API in defs that uses
+// a reference in unresolved, with the API ID, so operators can find the API to
+// fix. A reference that no API in defs uses is logged once without an API ID.
+// It marshals the definitions only when there is something to report.
+func warnUnresolvedEnvReferences(unresolved []string, defs []model.MergedAPI) {
+	if len(unresolved) == 0 {
+		return
+	}
+
+	pending := make(map[string]bool, len(unresolved))
+	for _, ref := range unresolved {
+		pending[ref] = true
+	}
+
+	attributed := map[string]bool{}
+
+	for _, def := range defs {
+		if def.APIDefinition == nil {
+			continue
+		}
+
+		raw, err := json.Marshal(def)
+		if err != nil {
+			continue
+		}
+
+		warned := map[string]bool{}
+		for _, ref := range envRegex.Regexp.FindAllString(string(raw), -1) {
+			if !pending[ref] || warned[ref] {
+				continue
+			}
+
+			warned[ref] = true
+			attributed[ref] = true
+
+			log.WithField("api_id", def.APIID).
+				WithField("reference", ref).
+				Warn(unresolvedEnvReferenceMessage)
+		}
+	}
+
+	for _, ref := range unresolved {
+		if !attributed[ref] {
+			attributed[ref] = true
+
+			log.WithField("reference", ref).Warn(unresolvedEnvReferenceMessage)
+		}
+	}
+}
+
+// warnUnresolvedEnvReferencesForAPI logs each reference in unresolved once,
+// against apiID. Use it when every reference comes from the same API.
+func warnUnresolvedEnvReferencesForAPI(apiID string, unresolved []string) {
+	warned := map[string]bool{}
+
+	for _, ref := range unresolved {
+		if warned[ref] {
+			continue
+		}
+
+		warned[ref] = true
+
+		log.WithField("api_id", apiID).
+			WithField("reference", ref).
+			Warn(unresolvedEnvReferenceMessage)
+	}
+}
+
+const unresolvedEnvReferenceMessage = "Couldn't resolve env:// reference in API definition; leaving it unchanged"
 
 func (a APIDefinitionLoader) replaceConsulSecrets(input *string) error {
 	if err := a.Gw.setUpConsul(); err != nil {
@@ -637,7 +766,8 @@ func (a APIDefinitionLoader) FromRPC(store RPCDataLoader, orgId string, gw *Gate
 	}
 
 	apiCollection := store.GetApiDefinitions(orgId, tags)
-	apiCollection = string(a.replaceSecrets([]byte(apiCollection)))
+	resolvedCollection, unresolved := a.resolveSecrets([]byte(apiCollection))
+	apiCollection = string(resolvedCollection)
 
 	//store.Disconnect()
 
@@ -647,14 +777,19 @@ func (a APIDefinitionLoader) FromRPC(store RPCDataLoader, orgId string, gw *Gate
 		}
 	}
 
-	return a.processRPCDefinitions(apiCollection, gw)
+	return a.processRPCDefinitions(apiCollection, gw, unresolved...)
 }
 
-func (a APIDefinitionLoader) processRPCDefinitions(apiCollection string, gw *Gateway) ([]*APISpec, error) {
+// processRPCDefinitions builds specs from an RPC collection. unresolved lists
+// env:// references that resolving the collection left unchanged; each is
+// logged against the APIs that use it.
+func (a APIDefinitionLoader) processRPCDefinitions(apiCollection string, _ *Gateway, unresolved ...string) ([]*APISpec, error) {
 	var payload []model.MergedAPI
 	if err := json.Unmarshal([]byte(apiCollection), &payload); err != nil {
 		return nil, err
 	}
+
+	warnUnresolvedEnvReferences(unresolved, payload)
 
 	list := model.NewMergedAPIList(payload...)
 
@@ -752,7 +887,7 @@ func (a APIDefinitionLoader) loadDefFromFilePath(filePath string) (*APISpec, err
 		return nil, err
 	}
 
-	data = a.replaceSecrets(data)
+	data, unresolved := a.resolveSecrets(data)
 
 	var def apidef.APIDefinition
 	err = json.Unmarshal(data, &def)
@@ -760,6 +895,8 @@ func (a APIDefinitionLoader) loadDefFromFilePath(filePath string) (*APISpec, err
 		log.Error("Couldn't unmarshal read file: ", err)
 		return nil, err
 	}
+
+	warnUnresolvedEnvReferencesForAPI(def.APIID, unresolved)
 
 	nestDef := model.MergedAPI{APIDefinition: &def}
 	if def.IsOAS {
@@ -2063,7 +2200,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 			continue
 		}
 
-		if r.Method == rxPaths[i].Internal.Method && rxPaths[i].Status == Internal {
+		if rxPaths[i].Status == Internal && rxPaths[i].internalMatchesMethod(r.Method) {
 			// MCP primitive VEMs return 404 to avoid exposing internal-only endpoints.
 			// They can only be accessed via JSON-RPC routing (MCP, A2A, etc.), not via generic looping.
 			if a.IsMCP() && mcp.IsPrimitiveVEMPath(rxPaths[i].Internal.Path) {
@@ -2143,7 +2280,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 
 		// MCP primitive VEMs: continue checking for BlackList even outside whitelist mode.
 		// This allows explicit BlackList entries to block primitives without Allow.
-		if a.IsMCP() && rxPaths[i].Status == Internal && r.Method == rxPaths[i].Internal.Method {
+		if a.IsMCP() && rxPaths[i].Status == Internal && rxPaths[i].internalMatchesMethod(r.Method) {
 			if mcp.IsPrimitiveVEMPath(rxPaths[i].Internal.Path) {
 				if httpctx.IsJsonRPCRouting(r) {
 					continue // Keep looking for WhiteList/BlackList
@@ -2157,7 +2294,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 			case WhiteList, BlackList, Ignored:
 				// These are handled in the switch above, continue to process them
 			case Internal:
-				if r.Method == rxPaths[i].Internal.Method {
+				if rxPaths[i].internalMatchesMethod(r.Method) {
 					if ctxLoopingEnabled(r) {
 						// Regular internal endpoints use generic looping check.
 						return a.getURLStatus(rxPaths[i].Status), nil

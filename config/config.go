@@ -23,12 +23,15 @@ type IPsHandleStrategy string
 
 const GracefulShutdownDefaultDuration = 30
 
+// PublishedDefaultSecret is the Gateway secret that earlier example configurations, images and packages
+// shipped with. It is public, so the Gateway refuses to start with it.
+const PublishedDefaultSecret = "352d20ee67be67f6340b4c0605b044b7"
+
 var (
 	log = logger.Get()
 
 	Default = Config{
 		ListenPort:     8080,
-		Secret:         "352d20ee67be67f6340b4c0605b044b7",
 		TemplatePath:   "templates",
 		MiddlewarePath: "middleware",
 		AppPath:        "apps/",
@@ -616,10 +619,10 @@ type HttpServerOptionsConfig struct {
 	// Start your Gateway HTTP server on specific server name
 	ServerName string `json:"server_name"`
 
-	// Minimum TLS version. For details see: https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites
+	// Minimum TLS version. For details, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	MinVersion uint16 `json:"min_version"`
 
-	// Maximum TLS version. For details see: https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites
+	// Maximum TLS version. For details, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	MaxVersion uint16 `json:"max_version"`
 
 	// When mTLS enabled, this option allows to skip client CA announcement in the TLS handshake.
@@ -627,7 +630,7 @@ type HttpServerOptionsConfig struct {
 	// This option does not give any hints to the client, on which certificate to pick (but this is very rare situation when it is required)
 	SkipClientCAAnnouncement bool `json:"skip_client_ca_announcement"`
 
-	// Set this to the number of seconds that Tyk uses to flush content from the proxied upstream connection to the open downstream connection.
+	// Set this to the number of milliseconds that Tyk uses to flush content from the proxied upstream connection to the open downstream connection.
 	// This option needed be set for streaming protocols like Server Side Events, or gRPC streaming.
 	FlushInterval int `json:"flush_interval"`
 
@@ -638,7 +641,7 @@ type HttpServerOptionsConfig struct {
 	// Disable automatic character escaping, allowing to path original URL data to the upstream.
 	SkipTargetPathEscaping bool `json:"skip_target_path_escaping"`
 
-	// Custom SSL ciphers applicable when using TLS version 1.2. See the list of ciphers here https://tyk.io/docs/api-management/certificates#supported-tls-cipher-suites
+	// Custom SSL ciphers applicable when using TLS version 1.2. For the supported ciphers, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	Ciphers []string `json:"ssl_ciphers"`
 
 	// MaxRequestBodySize configures a maximum size limit for request body size (in bytes) for all APIs on the Gateway.
@@ -651,8 +654,7 @@ type HttpServerOptionsConfig struct {
 	//
 	// A value of zero (default) means that no maximum is set and API requests will not be tested.
 	//
-	// See more information about setting request size limits here:
-	// https://tyk.io/docs/api-management/traffic-transformation/#request-size-limits
+	// For more information, see [Request Size Limit](https://tyk.io/docs/api-management/traffic-transformation#request-size-limit).
 	MaxRequestBodySize int64 `json:"max_request_body_size"`
 
 	// XFFDepth controls which position in the X-Forwarded-For chain to use for determining client IP address.
@@ -899,7 +901,7 @@ type Config struct {
 	// Custom hostname for the Control API
 	ControlAPIHostname string `json:"control_api_hostname"`
 
-	// Set this to expose the Tyk Gateway API on a separate port. You can protect it behind a firewall if needed. Please make sure you follow this guide when setting the control port https://tyk.io/docs/tyk-self-managed/#change-your-control-port.
+	// Set this to expose the Tyk Gateway API on a separate port. You can protect it behind a firewall if needed. When you set the control port, follow [Change your Control Port](https://tyk.io/docs/planning-for-production#change-your-control-port).
 	ControlAPIPort int `json:"control_api_port"`
 
 	// This should be changed as soon as Tyk is installed on your system.
@@ -981,7 +983,7 @@ type Config struct {
 	Policies PoliciesConfig `json:"policies"`
 
 	// Defines the ports that will be available for the API services to bind to in the format
-	// documented here https://tyk.io/docs/api-management/non-http-protocols/#allowing-specific-ports.
+	// documented in [Allowing specific ports](https://tyk.io/docs/key-concepts/tcp-proxy#allowing-specific-ports).
 	// Ports can be configured per protocol, e.g. https, tls etc.
 	// If configuring via environment variable `TYK_GW_PORTWHITELIST` then remember to escape
 	// JSON strings.
@@ -1309,7 +1311,7 @@ type Config struct {
 
 	NewRelic NewRelicConfig `json:"newrelic"`
 
-	// Enable debugging of your Tyk Gateway by exposing profiling information through https://tyk.io/docs/api-management/troubleshooting-debugging
+	// Enable debugging of your Tyk Gateway by exposing profiling information. See [Troubleshooting and Debugging](https://tyk.io/docs/api-management/troubleshooting-debugging).
 	HTTPProfile bool `json:"enable_http_profiler"`
 
 	// Enables the real-time Gateway log view in the Dashboard.
@@ -1373,7 +1375,7 @@ type Config struct {
 	GlobalSessionLifetime int64 `bson:"global_session_lifetime" json:"global_session_lifetime"`
 
 	// This section enables the use of the KV capabilities to substitute configuration values.
-	// See more details https://tyk.io/docs/tyk-self-managed/#store-configuration-with-key-value-store
+	// For more details, see [Secrets Management](https://tyk.io/docs/tyk-configuration-reference/kv-store).
 	KV struct {
 		Consul ConsulConfig `json:"consul"`
 		Vault  VaultConfig  `json:"vault"`
@@ -1389,7 +1391,7 @@ type Config struct {
 	// The secret value may be used as `secrets://key1` from the API definition.
 	// In versions before gateway 5.3, only `listen_path` and `target_url` fields
 	// have had the secrets replaced.
-	// See more details https://tyk.io/docs/tyk-self-managed/#how-to-access-the-externally-stored-data
+	// For more details, see [Local Secrets](https://tyk.io/docs/tyk-configuration-reference/kv-store-legacy#local-secrets).
 	Secrets map[string]string `json:"secrets" structviewer:"obfuscate"`
 
 	// Override the default error code and or message returned by middleware.
@@ -1483,6 +1485,12 @@ type Config struct {
 	// Not recommended: any website can then open a WebSocket to these APIs through a visitor's browser and read the responses.
 	// To allow a browser client, add its origin to the API's CORS allowed origins instead.
 	AllowUnsafeWebSocketOrigin bool `json:"allow_unsafe_websocket_origin"`
+
+	// AllowUnsafeNoEnvPrefix makes env:// references in API definitions read the environment variable named in the reference, with no prefix (default: false).
+	// By default, env://NAME in an API definition reads TYK_SECRET_NAME, the same as env:// in this file.
+	// It exists for compatibility with API definitions that refer to variables without the TYK_SECRET_ prefix. It changes only env:// in API definitions; env:// in this file keeps reading TYK_SECRET_ variables.
+	// Not recommended: anyone who can write an API definition can then read any environment variable of the Gateway process. Rename the variables to TYK_SECRET_<NAME> instead.
+	AllowUnsafeNoEnvPrefix bool `json:"allow_unsafe_no_env_prefix"`
 }
 
 // LabsConfig include config for streaming

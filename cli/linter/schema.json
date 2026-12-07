@@ -1720,6 +1720,10 @@
       "type": ["boolean", "null"],
       "additionalProperties": false
     },
+    "allow_unsafe_no_env_prefix": {
+      "type": ["boolean", "null"],
+      "additionalProperties": false
+    },
     "error_overrides": {
       "$ref": "#/definitions/ErrorOverrides"
     }
