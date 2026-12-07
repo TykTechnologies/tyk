@@ -164,7 +164,15 @@ func (b *Bundle) AddToSpec() {
 	if !b.Manifest.CustomMiddleware.TrafficLogs.Disabled && b.Manifest.CustomMiddleware.TrafficLogs.Name != "" {
 		b.Spec.AnalyticsPlugin.Enabled = true
 		b.Spec.AnalyticsPlugin.FuncName = b.Manifest.CustomMiddleware.TrafficLogs.Name
-		b.Spec.AnalyticsPlugin.PluginPath = b.Manifest.CustomMiddleware.TrafficLogs.Path
+		// The path comes from the bundle manifest, so it is relative to the bundle
+		// directory. Resolve it here, where its origin is known: a relative
+		// plugin_path set directly in the API definition must keep resolving
+		// against the gateway's working directory.
+		pluginPath := b.Manifest.CustomMiddleware.TrafficLogs.Path
+		if pluginPath != "" && !filepath.IsAbs(pluginPath) {
+			pluginPath = filepath.Join(b.Path, pluginPath)
+		}
+		b.Spec.AnalyticsPlugin.PluginPath = pluginPath
 	}
 
 	// Load Python interpreter if the
