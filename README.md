@@ -55,7 +55,6 @@ There are three different ways you can [try Tyk]( https://tyk.io/docs):
 
 Tyk Cloud is the easiest way to set up Tyk. Tyk hosts and manages the full stack for you, so you do not install anything. You can [sign up for a free trial of Tyk Cloud](https://tyk.io/docs/getting-started/create-account) and get started in minutes. If not, you can follow the instructions below to get started with Tyk on your own infrastructure.
 
-Tyk Gateway and Tyk Pump are open source (MPL 2.0) and need no licence. Tyk Dashboard, the Developer Portal, Tyk Operator and Tyk MDCB need a licence. For the feature-by-feature comparison, see [Tyk editions and feature availability](https://tyk.io/docs/apim).
 
 Run the open source Tyk Gateway with Docker in under 2 minutes. You need Docker and Docker Compose.
 
