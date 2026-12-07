@@ -1119,7 +1119,7 @@ type Config struct {
 	// It does not change TLS versions: the Gateway requires TLS 1.2 unless `http_server_options.min_version` or `proxy_ssl_min_version` say otherwise.
 	// Explicit settings such as `http_server_options.min_version`, `http_server_options.ssl_ciphers`, `proxy_ssl_min_version` and `proxy_ssl_ciphers` always take precedence.
 	//
-	// When not set, the default of the release applies: disabled in this release.
+	// When not set, the default of the release applies: enabled in this release, so TLS behaviour does not change in a 5.13 patch.
 	// This setting is temporary and will be removed in a future release.
 	LegacyTLSDefaults *bool `json:"legacy_tls_defaults,omitempty"`
 
@@ -1787,7 +1787,7 @@ func processCustom(prefix string, c *Config, custom ...func(prefix string, c *Co
 // DefaultLegacyTLSDefaults is the value of legacy_tls_defaults when it is not set.
 // It differs per release line: off on master, on in LTS lines that kept the
 // pre-Go 1.27 TLS defaults.
-const DefaultLegacyTLSDefaults = false
+const DefaultLegacyTLSDefaults = true
 
 // LegacyTLSDefaultsEnabled returns legacy_tls_defaults, or the release default
 // when it is not set.
