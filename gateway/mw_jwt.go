@@ -26,6 +26,7 @@ import (
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/ctx"
 	"github.com/TykTechnologies/tyk/internal/cache"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	tykerrors "github.com/TykTechnologies/tyk/internal/errors"
 	"github.com/TykTechnologies/tyk/internal/jwkcompat"
 	"github.com/TykTechnologies/tyk/internal/model"
@@ -155,9 +156,9 @@ func (k *JWTMiddleware) legacyGetSecretFromURL(url, kid, keyType string) (interf
 	if err != nil {
 		// Fallback to original client
 		client = &http.Client{
-			Transport: &http.Transport{
+			Transport: crypto.TransportTLSDefaults(&http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: k.Gw.GetConfig().JWTSSLInsecureSkipVerify},
-			},
+			}),
 		}
 	}
 
@@ -1536,9 +1537,9 @@ func parseJWTKey(signingMethod string, secret interface{}) (interface{}, error) 
 // getJWK gets the JWK from URL.
 func getJWK(url string, jwtSSLInsecureSkipVerify bool) (*jose.JSONWebKeySet, error) {
 	client := http.Client{
-		Transport: &http.Transport{
+		Transport: crypto.TransportTLSDefaults(&http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: jwtSSLInsecureSkipVerify},
-		},
+		}),
 	}
 
 	return getJWKWithClient(url, &client)
