@@ -10,9 +10,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"os"
-
-	"github.com/stretchr/testify/assert"
 
 	"github.com/TykTechnologies/tyk/config"
 	tykcrypto "github.com/TykTechnologies/tyk/internal/crypto"
@@ -69,27 +66,6 @@ func newUpstreamSSL(t *testing.T, gw *Gateway, serverCert tls.Certificate, handl
 		upstream.Close()
 		gw.CertificateManager.Delete(pubID, "")
 	}
-}
-
-func setGODEBUG(t *testing.T) {
-	t.Helper()
-	// With go 1.22 a few ciphers have been deprecated by the golang team due to security concerns
-	// To mitigate this, we need to set the GODEBUG environment variable to re-enable the deprecated ciphers
-	// to ensure that our clients can still upgrade to the lastest version of Tyk without any functionality breaking
-	// For more details see: https://github.com/golang/go/issues/63413
-	var goDebugVal string
-	if os.Getenv("GODEBUG") == "" {
-		goDebugVal = "tlsrsakex=1"
-	} else {
-		existingGoDebug := os.Getenv("GODEBUG")
-		if strings.Contains(existingGoDebug, "tlsrsakex=0") {
-			goDebugVal = strings.ReplaceAll(existingGoDebug, "tlsrsakex=0", "tlsrsakex=1")
-		} else {
-			goDebugVal = "tlsrsakex=1," + existingGoDebug
-		}
-	}
-
-	assert.NoError(t, os.Setenv("GODEBUG", goDebugVal))
 }
 
 func TestPublicKeyPinning(t *testing.T) {
@@ -262,15 +238,23 @@ func TestPublicKeyPinning(t *testing.T) {
 	})
 }
 
-func TestProxyTransport(t *testing.T) {
-	setGODEBUG(t)
+// proxyTransportTestCiphers are the TLS 1.2 cipher suites the upstream and the proxy of TestProxyTransport accept: the
+// ones the subtests set on the gateway. TLS_RSA_WITH_AES_128_CBC_SHA (RSA key exchange) is not in Go's default list
+// since Go 1.22, and from Go 1.27 GODEBUG=tlsrsakex=1 no longer puts it back, so the servers list it.
+var proxyTransportTestCiphers = []uint16{
+	tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+	tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+	tls.TLS_RSA_WITH_AES_128_CBC_SHA,
+}
 
+func TestProxyTransport(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()
 
 	upstream := httptest.NewUnstartedServer(handlerEcho("test"))
 	upstream.TLS = &tls.Config{
-		MaxVersion: tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+		CipherSuites: proxyTransportTestCiphers,
 	}
 	upstream.StartTLS()
 
@@ -375,6 +359,7 @@ func TestProxyTransport(t *testing.T) {
 		proxy := initProxy("https", &tls.Config{
 			Certificates: []tls.Certificate{proxyCert},
 			MaxVersion:   tls.VersionTLS12,
+			CipherSuites: proxyTransportTestCiphers,
 		})
 		defer func() {
 			proxyErr := proxy.Stop(ts)

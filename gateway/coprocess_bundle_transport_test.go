@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -78,4 +79,27 @@ func TestHTTPBundleGetterClosesItsConnections(t *testing.T) {
 			}, 2*time.Second, 10*time.Millisecond, "the connection to the bundle server should be closed")
 		})
 	}
+}
+
+type fakeRoundTripper struct{}
+
+func (fakeRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("fakeRoundTripper must not be used")
+}
+
+// When http.DefaultTransport is not an *http.Transport (another library replaced
+// it), there is nothing to clone: Get returns an error instead of panicking and
+// leaves the replaced transport alone. Not parallel: it swaps a process-wide value.
+func TestHTTPBundleGetterRejectsUnknownDefaultTransport(t *testing.T) {
+	saved := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	replaced := fakeRoundTripper{}
+	http.DefaultTransport = replaced
+
+	data, err := (&HTTPBundleGetter{URL: "http://127.0.0.1:1/bundle.zip"}).Get()
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected http.DefaultTransport type")
+	assert.Nil(t, data)
+	assert.Equal(t, replaced, http.DefaultTransport, "the replaced transport should be left as it is")
 }
