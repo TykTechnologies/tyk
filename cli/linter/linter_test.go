@@ -44,7 +44,7 @@ var tests = []struct {
 	},
 	{
 		"WrongType", `{"enable_jsvm": 3}`,
-		"cannot unmarshal number into Go struct field Config.enable_jsvm of type bool",
+		"cannot unmarshal number into Go struct field .enable_jsvm of type bool",
 	},
 	{
 		"FieldTypo", `{"enable_jsvmm": true}`,
@@ -103,7 +103,7 @@ var tests = []struct {
 	},
 	{
 		"InvalidErrorOverridesResponseStatusCode", `{"error_overrides": {"400": [{"response": {"status_code": "not-an-int"}}]}}`,
-		"cannot unmarshal string into Go struct field ErrorResponse.error_overrides.response.status_code of type int",
+		"cannot unmarshal string into Go struct field .error_overrides.400.0.response.status_code of type int",
 	},
 	{
 		"InvalidErrorOverridesMissingRequired", `{"error_overrides": {"400": [{}]}}`,
