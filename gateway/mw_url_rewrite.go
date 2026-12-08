@@ -54,7 +54,6 @@ func (gw *Gateway) rewriteTarget(meta *apidef.URLRewriteMeta, r *http.Request) (
 	path := rawPath
 
 	log.Debug("Inbound path: ", path)
-	newpath := path
 
 	if meta.MatchRegexp == nil {
 		var err error
@@ -191,49 +190,61 @@ func (gw *Gateway) rewriteTarget(meta *apidef.URLRewriteMeta, r *http.Request) (
 
 	// Make sure it matches the string
 	log.Debug("Rewriter checking matches, len is: ", len(matchGroups))
-	if len(matchGroups) > 0 {
-		newpath = rewriteToPath
-		// get the indices for the replacements:
-		replaceGroups := dollarMatch.FindAllStringSubmatch(rewriteToPath, -1)
-
-		log.Debug(matchGroups)
-		log.Debug(replaceGroups)
-
-		groupReplace := make(map[string]string)
-		for mI, replacementVal := range matchGroups[0] {
-			indexVal := "$" + strconv.Itoa(mI)
-			groupReplace[indexVal] = replacementVal
-		}
-
-		for _, v := range replaceGroups {
-			newpath = strings.Replace(newpath, v[0], groupReplace[v[0]], -1)
-		}
-
-		log.Debug("URL Re-written from: ", path)
-		log.Debug("URL Re-written to: ", newpath)
-
-		// put url_rewrite path to context to be used in ResponseTransformMiddleware
-		ctxSetUrlRewritePath(r, r.URL.Path)
+	// The API client's URL is sent on as it is: variables are resolved only
+	// in the rewrite_to template that the API manager wrote.
+	if len(matchGroups) == 0 {
+		return path, rewriteToPath, nil
 	}
 
 	// Each secret is resolved once, so the host check below compares against
 	// the values this rewrite used, without a second lookup in the secret store.
 	varsReq := r
-	if len(matchGroups) > 0 && strings.Contains(rewriteToPath, "$secret_") {
+	if strings.Contains(rewriteToPath, "$secret_") {
 		varsReq = r.WithContext(context.WithValue(r.Context(), resolvedSecretsKey{}, map[string]string{}))
 	}
 
-	newpath = gw.ReplaceTykVariables(varsReq, newpath, true)
+	newpath := gw.expandRewriteTo(varsReq, rewriteToPath, matchGroups[0])
+	newpath = keepSingleLeadingSlash(rewriteToPath, newpath)
 
-	if len(matchGroups) > 0 {
-		newpath = keepSingleLeadingSlash(rewriteToPath, newpath)
+	log.Debug("URL Re-written from: ", path)
+	log.Debug("URL Re-written to: ", newpath)
 
-		if gw.requestValueSetsHost(varsReq, rewriteToPath, newpath) {
-			return path, "", errRewriteHostFromRequest
-		}
+	// put url_rewrite path to context to be used in ResponseTransformMiddleware
+	ctxSetUrlRewritePath(r, r.URL.Path)
+
+	if gw.requestValueSetsHost(varsReq, rewriteToPath, newpath) {
+		return path, "", errRewriteHostFromRequest
 	}
 
 	return newpath, rewriteToPath, nil
+}
+
+// expandRewriteTo builds the rewritten URL from rewriteTo. It resolves
+// variables only in the text of rewriteTo itself, then inserts each numbered
+// capture as it is, in one pass. Text from the request is therefore never read
+// as a variable, or as another capture. A capture that the pattern does not
+// have is inserted as an empty string.
+func (gw *Gateway) expandRewriteTo(r *http.Request, rewriteTo string, captures []string) string {
+	refs := dollarMatch.FindAllStringIndex(rewriteTo, -1)
+	if len(refs) == 0 {
+		return gw.ReplaceTykVariables(r, rewriteTo, true)
+	}
+
+	var b strings.Builder
+	b.Grow(len(rewriteTo))
+	last := 0
+	for _, ref := range refs {
+		b.WriteString(gw.ReplaceTykVariables(r, rewriteTo[last:ref[0]], true))
+		// $01 names no capture, as before: only the exact $N of a group counts.
+		num := rewriteTo[ref[0]+1 : ref[1]]
+		if i, err := strconv.Atoi(num); err == nil && i < len(captures) && strconv.Itoa(i) == num {
+			b.WriteString(captures[i])
+		}
+		last = ref[1]
+	}
+	b.WriteString(gw.ReplaceTykVariables(r, rewriteTo[last:], true))
+
+	return b.String()
 }
 
 // loopControlParams are the query parameters DummyProxyHandler reads to
@@ -333,8 +344,7 @@ func (gw *Gateway) requestValueSetsHost(r *http.Request, rewriteTo, rewritten st
 	withoutRequest := r.WithContext(r.Context())
 	ctxSetData(withoutRequest, map[string]interface{}{})
 
-	apiManagerOnly := dollarMatch.ReplaceAllString(rewriteTo, "")
-	apiManagerOnly = gw.ReplaceTykVariables(withoutRequest, apiManagerOnly, true)
+	apiManagerOnly := gw.expandRewriteTo(withoutRequest, rewriteTo, nil)
 	apiManagerOnly = keepSingleLeadingSlash(rewriteTo, apiManagerOnly)
 
 	want, err := url.Parse(apiManagerOnly)
