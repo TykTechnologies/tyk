@@ -1047,6 +1047,9 @@
     "legacy_enable_allowance_countdown": {
       "type": "boolean"
     },
+    "legacy_tls_defaults": {
+      "type": ["boolean", "null"]
+    },
     "listen_address": {
       "type": "string",
       "format": "host-no-port"

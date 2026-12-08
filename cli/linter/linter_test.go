@@ -44,13 +44,20 @@ var tests = []struct {
 	},
 	{
 		"WrongType", `{"enable_jsvm": 3}`,
-		"cannot unmarshal number into Go struct field Config.enable_jsvm of type bool",
+		"cannot unmarshal number into Go struct field .enable_jsvm of type bool",
 	},
 	{
 		"FieldTypo", `{"enable_jsvmm": true}`,
 		"Additional property enable_jsvmm is not allowed",
 	},
 	{"Empty", `{}`, nil},
+	{"LegacyTLSDefaultsTrue", `{"legacy_tls_defaults": true}`, nil},
+	{"LegacyTLSDefaultsFalse", `{"legacy_tls_defaults": false}`, nil},
+	{"LegacyTLSDefaultsNull", `{"legacy_tls_defaults": null}`, nil},
+	{
+		"LegacyTLSDefaultsWrongType", `{"legacy_tls_defaults": "yes"}`,
+		"legacy_tls_defaults of type bool",
+	},
 	{"Default", onDefaults(`{}`), nil},
 	{
 		"TrustedProxyCIDRs", `{"http_server_options":{"trusted_proxy_cidrs":["10.0.0.0/8","2001:db8::/32"]}}`, nil,
@@ -60,11 +67,11 @@ var tests = []struct {
 	},
 	{
 		"WrongTrustedProxyCIDRsType", `{"http_server_options":{"trusted_proxy_cidrs":"10.0.0.0/8"}}`,
-		"cannot unmarshal string into Go struct field HttpServerOptionsConfig.http_server_options.trusted_proxy_cidrs of type []string",
+		"cannot unmarshal string into Go struct field .http_server_options.trusted_proxy_cidrs of type []string",
 	},
 	{
 		"WrongTrustedProxyCIDRItemType", `{"http_server_options":{"trusted_proxy_cidrs":[42]}}`,
-		"cannot unmarshal number into Go struct field HttpServerOptionsConfig.http_server_options.trusted_proxy_cidrs of type string",
+		"cannot unmarshal number into .http_server_options.trusted_proxy_cidrs.0 of type string",
 	},
 	{"OldMonitor", `{"Monitor": {}}`, nil},
 	{"NullObject", `{"event_handlers": null}`, nil},
@@ -123,7 +130,7 @@ var tests = []struct {
 	},
 	{
 		"InvalidErrorOverridesResponseStatusCode", `{"error_overrides": {"400": [{"response": {"status_code": "not-an-int"}}]}}`,
-		"cannot unmarshal string into Go struct field ErrorResponse.error_overrides.response.status_code of type int",
+		"cannot unmarshal string into Go struct field .error_overrides.400.0.response.status_code of type int",
 	},
 	{
 		"InvalidErrorOverridesMissingRequired", `{"error_overrides": {"400": [{}]}}`,
