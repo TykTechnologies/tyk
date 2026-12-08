@@ -224,169 +224,200 @@ func (s *SuccessHandler) recordHit(r *http.Request, timing analytics.Latency, co
 
 	ip := request.RealIP(r)
 	if s.Spec.GlobalConfig.StoreAnalytics(ip) {
-
-		t := time.Now()
-
-		// Track the key ID if it exists
-		token := ctxGetAuthToken(r)
-
-		// Track version data
-		version := s.Spec.getVersionFromRequest(r)
-		if version == "" {
-			version = "Non Versioned"
-		}
-
-		// If OAuth, we need to grab it from the session, which may or may not exist
-		oauthClientID := ""
-		var alias string
-		session := ctxGetSession(r)
-		tags := make([]string, 0, estimateTagsCapacity(session, s.Spec))
-		if session != nil {
-			oauthClientID = session.OauthClientID
-			tags = append(tags, getSessionTags(session)...)
-			alias = session.Alias
-		}
-
-		if len(s.Spec.TagHeaders) > 0 {
-			tags = tagHeaders(r, s.Spec.TagHeaders, tags)
-		}
-
-		if len(s.Spec.Tags) > 0 {
-			tags = append(tags, s.Spec.Tags...)
-		}
-
-		if cached {
-			tags = append(tags, "cached-response")
-		}
-
-		tags = s.addTraceIDTag(r.Context(), tags)
-
-		rawRequest := ""
-		rawResponse := ""
-
-		if recordDetail(r, s.Spec) {
-			rawRequest = getRawRequest(r, s.Spec)
-
-			// responseCopy, unlike requestCopy, can be nil
-			// here - if the response was cached in
-			// mw_redis_cache, RecordHit gets passed a nil
-			// response copy.
-			// TODO: pass a copy of the cached response in
-			// mw_redis_cache instead? is there a reason not
-			// to include that in the analytics?
-			if responseCopy != nil && responseCopy.Body != nil {
-				// we need to delete the chunked transfer encoding header to avoid malformed body in our rawResponse
-				httputil.RemoveResponseTransferEncoding(responseCopy, "chunked")
-
-				responseContent, err := io.ReadAll(responseCopy.Body)
-				if err != nil {
-					log.Error("Couldn't read response body", err)
-				}
-
-				responseCopy.Body = respBodyReader(r, responseCopy)
-
-				// Get the wire format representation
-				var wireFormatRes bytes.Buffer
-				_ = writeRawResponse(&wireFormatRes, responseCopy, sentHeader)
-				responseCopy.Body = ioutil.NopCloser(bytes.NewBuffer(responseContent))
-				rawResponse = base64.StdEncoding.EncodeToString(wireFormatRes.Bytes())
-			}
-		}
-
-		trackEP := false
-		trackedPath := r.URL.Path
-		if p := ctxGetTrackedPath(r); p != "" {
-			trackEP = true
-			trackedPath = p
-		}
-
-		host := r.URL.Host
-		if host == "" && s.Spec.target != nil {
-			host = s.Spec.target.Host
-		}
-
-		record := analytics.AnalyticsRecord{
-			Method:        r.Method,
-			Host:          host,
-			Path:          trackedPath,
-			RawPath:       r.URL.Path,
-			OriginalPath:  ctxGetOriginalRequestPath(r),
-			ListenPath:    s.Spec.Proxy.ListenPath,
-			ContentLength: r.ContentLength,
-			UserAgent:     r.Header.Get(header.UserAgent),
-			Day:           t.Day(),
-			Month:         t.Month(),
-			Year:          t.Year(),
-			Hour:          t.Hour(),
-			ResponseCode:  code,
-			APIKey:        token,
-			TimeStamp:     t,
-			APIVersion:    version,
-			APIName:       s.Spec.Name,
-			APIID:         s.Spec.APIID,
-			OrgID:         s.Spec.OrgID,
-			OauthID:       oauthClientID,
-			RequestTime:   timing.Total,
-			RawRequest:    rawRequest,
-			RawResponse:   rawResponse,
-			IPAddress:     ip,
-			Geo:           analytics.GeoData{},
-			Network:       analytics.NetworkStats{},
-			Latency:       timing,
-			Tags:          tags,
-			Alias:         alias,
-			TrackPath:     trackEP,
-			ExpireAt:      t,
-		}
-
-		if s.Spec.GlobalConfig.AnalyticsConfig.EnableGeoIP {
-			record.GetGeo(ip, s.Gw.Analytics.GeoIPDB)
-		}
-
-		recordGraphDetails(&record, r, responseCopy, s.Spec)
-		// skip tagging subgraph requests for graphpump, it only handles generated supergraph requests
-		if s.Spec.GraphQL.Enabled && s.Spec.GraphQL.ExecutionMode != apidef.GraphQLExecutionModeSubgraph {
-			record.Tags = append(record.Tags, "tyk-graph-analytics")
-			record.ApiSchema = base64.StdEncoding.EncodeToString([]byte(s.Spec.GraphQL.Schema))
-		}
-
-		// An API-to-MCP proxy is MCP-managed without being marked MCP; its
-		// records describe MCP traffic too.
-		if s.Spec.IsMCPManaged() {
-			recordMCPDetails(&record, r)
-		}
-
-		expiresAfter := s.Spec.ExpireAnalyticsAfter
-
-		if s.Spec.GlobalConfig.EnforceOrgDataAge {
-			orgExpireDataTime := s.OrgSessionExpiry(s.Spec.OrgID)
-
-			if orgExpireDataTime > 0 {
-				expiresAfter = orgExpireDataTime
-			}
-		}
-
-		record.SetExpiry(expiresAfter)
-
-		if s.Spec.GlobalConfig.AnalyticsConfig.NormaliseUrls.Enabled {
-			NormalisePath(&record, &s.Spec.GlobalConfig)
-		}
-
-		if s.Spec.AnalyticsPlugin.Enabled {
-
-			//send to plugin
-			_ = s.Spec.AnalyticsPluginConfig.processRecord(&record)
-
-		}
-
-		err := s.Gw.Analytics.RecordHit(&record)
-		if err != nil {
-			log.WithError(err).Error("could not store analytic record")
-		}
+		s.recordAnalytics(r, ip, timing, code, responseCopy, cached, sentHeader)
 	}
 
 	// Report in health check
 	reportHealthValue(s.Spec, RequestLog, strconv.FormatInt(timing.Total, 10))
+}
+
+// recordAnalytics builds the analytics record of the hit and stores it.
+func (s *SuccessHandler) recordAnalytics(r *http.Request, ip string, timing analytics.Latency, code int, responseCopy *http.Response, cached bool, sentHeader http.Header) {
+	t := time.Now()
+
+	// Track the key ID if it exists
+	token := ctxGetAuthToken(r)
+
+	// Track version data
+	version := s.Spec.getVersionFromRequest(r)
+	if version == "" {
+		version = "Non Versioned"
+	}
+
+	// If OAuth, we need to grab it from the session, which may or may not exist
+	oauthClientID := ""
+	var alias string
+	session := ctxGetSession(r)
+	if session != nil {
+		oauthClientID = session.OauthClientID
+		alias = session.Alias
+	}
+
+	tags := s.recordTags(r, session, cached)
+
+	rawRequest, rawResponse := s.rawRecordedPayload(r, responseCopy, sentHeader)
+
+	trackEP := false
+	trackedPath := r.URL.Path
+	if p := ctxGetTrackedPath(r); p != "" {
+		trackEP = true
+		trackedPath = p
+	}
+
+	host := r.URL.Host
+	if host == "" && s.Spec.target != nil {
+		host = s.Spec.target.Host
+	}
+
+	record := analytics.AnalyticsRecord{
+		Method:        r.Method,
+		Host:          host,
+		Path:          trackedPath,
+		RawPath:       r.URL.Path,
+		OriginalPath:  ctxGetOriginalRequestPath(r),
+		ListenPath:    s.Spec.Proxy.ListenPath,
+		ContentLength: r.ContentLength,
+		UserAgent:     r.Header.Get(header.UserAgent),
+		Day:           t.Day(),
+		Month:         t.Month(),
+		Year:          t.Year(),
+		Hour:          t.Hour(),
+		ResponseCode:  code,
+		APIKey:        token,
+		TimeStamp:     t,
+		APIVersion:    version,
+		APIName:       s.Spec.Name,
+		APIID:         s.Spec.APIID,
+		OrgID:         s.Spec.OrgID,
+		OauthID:       oauthClientID,
+		RequestTime:   timing.Total,
+		RawRequest:    rawRequest,
+		RawResponse:   rawResponse,
+		IPAddress:     ip,
+		Geo:           analytics.GeoData{},
+		Network:       analytics.NetworkStats{},
+		Latency:       timing,
+		Tags:          tags,
+		Alias:         alias,
+		TrackPath:     trackEP,
+		ExpireAt:      t,
+	}
+
+	if s.Spec.GlobalConfig.AnalyticsConfig.EnableGeoIP {
+		record.GetGeo(ip, s.Gw.Analytics.GeoIPDB)
+	}
+
+	recordGraphDetails(&record, r, responseCopy, s.Spec)
+	// skip tagging subgraph requests for graphpump, it only handles generated supergraph requests
+	if s.Spec.GraphQL.Enabled && s.Spec.GraphQL.ExecutionMode != apidef.GraphQLExecutionModeSubgraph {
+		record.Tags = append(record.Tags, "tyk-graph-analytics")
+		record.ApiSchema = base64.StdEncoding.EncodeToString([]byte(s.Spec.GraphQL.Schema))
+	}
+
+	// An API-to-MCP proxy is MCP-managed without being marked MCP; its
+	// records describe MCP traffic too.
+	if s.Spec.IsMCPManaged() {
+		recordMCPDetails(&record, r)
+	}
+
+	record.SetExpiry(s.analyticsExpiry())
+
+	if s.Spec.GlobalConfig.AnalyticsConfig.NormaliseUrls.Enabled {
+		NormalisePath(&record, &s.Spec.GlobalConfig)
+	}
+
+	if s.Spec.AnalyticsPlugin.Enabled {
+
+		//send to plugin
+		_ = s.Spec.AnalyticsPluginConfig.processRecord(&record)
+
+	}
+
+	err := s.Gw.Analytics.RecordHit(&record)
+	if err != nil {
+		log.WithError(err).Error("could not store analytic record")
+	}
+}
+
+// recordTags returns the tags of the analytics record: session tags, tag
+// headers, API tags, the cached-response tag and the trace ID tag.
+func (s *SuccessHandler) recordTags(r *http.Request, session *user.SessionState, cached bool) []string {
+	tags := make([]string, 0, estimateTagsCapacity(session, s.Spec))
+	if session != nil {
+		tags = append(tags, getSessionTags(session)...)
+	}
+
+	if len(s.Spec.TagHeaders) > 0 {
+		tags = tagHeaders(r, s.Spec.TagHeaders, tags)
+	}
+
+	if len(s.Spec.Tags) > 0 {
+		tags = append(tags, s.Spec.Tags...)
+	}
+
+	if cached {
+		tags = append(tags, "cached-response")
+	}
+
+	return s.addTraceIDTag(r.Context(), tags)
+}
+
+// rawRecordedPayload returns the base64 encoded wire format of the request and
+// of the response for the analytics record. Both are empty when the hit is not
+// recorded in detail. When sentHeader is not nil it is recorded as the
+// response headers, see recordHit.
+func (s *SuccessHandler) rawRecordedPayload(r *http.Request, responseCopy *http.Response, sentHeader http.Header) (rawRequest, rawResponse string) {
+	if !recordDetail(r, s.Spec) {
+		return "", ""
+	}
+
+	rawRequest = getRawRequest(r, s.Spec)
+
+	// responseCopy, unlike requestCopy, can be nil
+	// here - if the response was cached in
+	// mw_redis_cache, RecordHit gets passed a nil
+	// response copy.
+	// TODO: pass a copy of the cached response in
+	// mw_redis_cache instead? is there a reason not
+	// to include that in the analytics?
+	if responseCopy == nil || responseCopy.Body == nil {
+		return rawRequest, ""
+	}
+
+	// we need to delete the chunked transfer encoding header to avoid malformed body in our rawResponse
+	httputil.RemoveResponseTransferEncoding(responseCopy, "chunked")
+
+	responseContent, err := io.ReadAll(responseCopy.Body)
+	if err != nil {
+		log.Error("Couldn't read response body", err)
+	}
+
+	responseCopy.Body = respBodyReader(r, responseCopy)
+
+	// Get the wire format representation
+	var wireFormatRes bytes.Buffer
+	if writeErr := writeRawResponse(&wireFormatRes, responseCopy, sentHeader); writeErr != nil {
+		log.WithError(writeErr).Warning("Couldn't write the response for analytics")
+	}
+	responseCopy.Body = ioutil.NopCloser(bytes.NewBuffer(responseContent))
+
+	return rawRequest, base64.StdEncoding.EncodeToString(wireFormatRes.Bytes())
+}
+
+// analyticsExpiry returns the expiry of the analytics record: the API setting,
+// or the organisation data age when it is enforced and set.
+func (s *SuccessHandler) analyticsExpiry() int64 {
+	expiresAfter := s.Spec.ExpireAnalyticsAfter
+
+	if s.Spec.GlobalConfig.EnforceOrgDataAge {
+		orgExpireDataTime := s.OrgSessionExpiry(s.Spec.OrgID)
+
+		if orgExpireDataTime > 0 {
+			expiresAfter = orgExpireDataTime
+		}
+	}
+
+	return expiresAfter
 }
 
 // classifyUpstreamError classifies upstream responses for structured access logs.

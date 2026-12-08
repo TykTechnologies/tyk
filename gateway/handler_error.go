@@ -274,7 +274,9 @@ func (e *ErrorHandler) handleErrorExtended(w http.ResponseWriter, r *http.Reques
 			rawRequest = getRawRequest(r, e.Spec)
 
 			var wireFormatRes bytes.Buffer
-			_ = writeRawResponse(&wireFormatRes, recordedResponse, sentHeader.Header())
+			if writeErr := writeRawResponse(&wireFormatRes, recordedResponse, sentHeader.Header()); writeErr != nil {
+				log.WithError(writeErr).Warning("Couldn't write the error response for analytics")
+			}
 			rawResponse = base64.StdEncoding.EncodeToString(wireFormatRes.Bytes())
 
 		}

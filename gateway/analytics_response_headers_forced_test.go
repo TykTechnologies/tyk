@@ -210,7 +210,8 @@ func TestCustomResponseWriter_SentHeaderSnapshot(t *testing.T) {
 			w.Header().Set(header.ContentType, header.ApplicationJSON)
 			w.Header().Set(header.XAuthResult, "failed")
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"auth failed"}`))
+			_, err := w.Write([]byte(`{"error":"auth failed"}`))
+			assert.NoError(t, err)
 			w.Header().Set("X-After-Write", "not-sent")
 		})
 
@@ -222,7 +223,8 @@ func TestCustomResponseWriter_SentHeaderSnapshot(t *testing.T) {
 		client, _, w := serve(t, true, func(w http.ResponseWriter) {
 			w.Header().Set(header.XAuthResult, "failed")
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte("auth failed"))
+			_, err := w.Write([]byte("auth failed"))
+			assert.NoError(t, err)
 		})
 
 		require.Equal(t, "text/plain; charset=utf-8", client.Get(header.ContentType),
@@ -233,7 +235,8 @@ func TestCustomResponseWriter_SentHeaderSnapshot(t *testing.T) {
 	t.Run("implicit 200 on Write", func(t *testing.T) {
 		client, _, w := serve(t, true, func(w http.ResponseWriter) {
 			w.Header().Set("X-Plugin", "value")
-			_, _ = w.Write([]byte(`<html></html>`))
+			_, err := w.Write([]byte(`<html></html>`))
+			assert.NoError(t, err)
 		})
 
 		assert.Equal(t, withoutWireOnlyHeaders(client), withoutWireOnlyHeaders(w.sentHeader))
@@ -252,7 +255,8 @@ func TestCustomResponseWriter_SentHeaderSnapshot(t *testing.T) {
 		_, _, w := serve(t, false, func(w http.ResponseWriter) {
 			w.Header().Set("X-Plugin", "value")
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte("auth failed"))
+			_, err := w.Write([]byte("auth failed"))
+			assert.NoError(t, err)
 		})
 
 		assert.Nil(t, w.sentHeader)
@@ -262,7 +266,8 @@ func TestCustomResponseWriter_SentHeaderSnapshot(t *testing.T) {
 		client, clientBody, w := serve(t, true, func(w http.ResponseWriter) {
 			w.Header().Set(header.XAuthResult, "failed")
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte("auth failed"))
+			_, err := w.Write([]byte("auth failed"))
+			assert.NoError(t, err)
 		})
 
 		res := w.getHttpResponse(httptest.NewRequest(http.MethodGet, "/", nil))

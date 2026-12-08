@@ -172,7 +172,8 @@ func startRawRespTest(t *testing.T, confGen ...func(*config.Config)) *Test {
 		w.Header().Set(rawRespUpstreamHeader, "upstream-value")
 		w.Header().Set("Cache-Control", "max-age=60")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"upstream":true}`))
+		_, err := w.Write([]byte(`{"upstream":true}`))
+		assert.NoError(t, err)
 	})
 
 	ts.AddDynamicHandler(rawRespUpstreamCORS, func(w http.ResponseWriter, _ *http.Request) {
@@ -180,7 +181,8 @@ func startRawRespTest(t *testing.T, confGen ...func(*config.Config)) *Test {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set(rawRespUpstreamHeader, "upstream-value")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"upstream":true}`))
+		_, err := w.Write([]byte(`{"upstream":true}`))
+		assert.NoError(t, err)
 	})
 
 	return ts
