@@ -27,6 +27,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/sanitize"
 )
 
@@ -215,11 +216,19 @@ type FileBundleGetter struct {
 
 // Get performs an HTTP GET request.
 func (g *HTTPBundleGetter) Get() ([]byte, error) {
-	tr := &(*http.DefaultTransport.(*http.Transport))
-	tr.TLSClientConfig = &tls.Config{
+	// Clone: the bundle client sets its own TLS config and must not change the
+	// transport that http.DefaultClient and others share.
+	shared, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("Error getting bundle: unexpected http.DefaultTransport type %T", http.DefaultTransport)
+	}
+	tr := shared.Clone()
+	// The clone has its own connection pool; close it when the download is done.
+	defer tr.CloseIdleConnections()
+	tr.TLSClientConfig = crypto.ClientTLSDefaults(&tls.Config{
 		InsecureSkipVerify: g.InsecureSkipVerify,
 		MaxVersion:         tls.VersionTLS12,
-	}
+	})
 	client := &http.Client{Transport: tr}
 	client.Timeout = 5 * time.Second
 
@@ -229,12 +238,13 @@ func (g *HTTPBundleGetter) Get() ([]byte, error) {
 		return nil, fmt.Errorf("Error getting bundle: %w", err)
 	}
 
+	defer resp.Body.Close()
+
 	if resp.StatusCode != 200 {
 		httpError := fmt.Sprintf("HTTP Error, got status code %d", resp.StatusCode)
 		return nil, errors.New(httpError)
 	}
 
-	defer resp.Body.Close()
 	return ioutil.ReadAll(resp.Body)
 }
 
