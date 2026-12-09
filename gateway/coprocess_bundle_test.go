@@ -819,6 +819,78 @@ func TestBundle_Verify(t *testing.T) {
 	}
 }
 
+func TestAddToSpec_AnalyticsPlugin(t *testing.T) {
+	pluginPath := "analyticsPlugin"
+	pluginFuncName := "addTag"
+	bundleDir := filepath.Join("middleware", "bundles", "test-bundle_hash")
+	getBundle := func() *Bundle {
+		return &Bundle{
+			Name: "analyticsBundle",
+			Path: bundleDir,
+			Spec: &APISpec{
+				APIDefinition: &apidef.APIDefinition{
+					CustomMiddlewareBundle: "test-bundle",
+				},
+			},
+			Manifest: apidef.BundleManifest{
+				FileList: []string{},
+				CustomMiddleware: apidef.MiddlewareSection{
+					TrafficLogs: apidef.MiddlewareDefinition{
+						Disabled: false,
+						Name:     pluginFuncName,
+						Path:     pluginPath,
+					},
+				},
+			},
+			Gw: &Gateway{},
+		}
+	}
+
+	t.Run("should add enabled plugin to spec", func(t *testing.T) {
+		bundle := getBundle()
+		bundle.AddToSpec()
+
+		assert.True(t, bundle.Spec.AnalyticsPlugin.Enabled)
+		assert.Equal(t, filepath.Join(bundleDir, pluginPath), bundle.Spec.AnalyticsPlugin.PluginPath,
+			"relative path from manifest should be resolved against the bundle directory")
+		assert.Equal(t, pluginFuncName, bundle.Spec.AnalyticsPlugin.FuncName)
+	})
+
+	t.Run("should keep absolute plugin path from manifest", func(t *testing.T) {
+		bundle := getBundle()
+		absPath := filepath.Join(string(filepath.Separator), "opt", "plugins", "analytics.so")
+		bundle.Manifest.CustomMiddleware.TrafficLogs.Path = absPath
+		bundle.AddToSpec()
+
+		assert.Equal(t, absPath, bundle.Spec.AnalyticsPlugin.PluginPath)
+	})
+
+	t.Run("should not touch analytics plugin from API definition when manifest has no traffic_logs", func(t *testing.T) {
+		bundle := getBundle()
+		bundle.Manifest.CustomMiddleware.TrafficLogs = apidef.MiddlewareDefinition{}
+		bundle.Spec.AnalyticsPlugin = apidef.AnalyticsPluginConfig{
+			Enabled:    true,
+			PluginPath: "plugins/analytics.so",
+			FuncName:   "MyAnalyticsPluginMaskJSONLoginBody",
+		}
+		bundle.AddToSpec()
+
+		assert.True(t, bundle.Spec.AnalyticsPlugin.Enabled)
+		assert.Equal(t, "plugins/analytics.so", bundle.Spec.AnalyticsPlugin.PluginPath,
+			"relative path from API definition must stay relative to the gateway working directory")
+	})
+
+	t.Run("should omit disabled plugin", func(t *testing.T) {
+		bundle := getBundle()
+		bundle.Manifest.CustomMiddleware.TrafficLogs.Disabled = true
+		bundle.AddToSpec()
+
+		assert.False(t, bundle.Spec.AnalyticsPlugin.Enabled)
+		assert.Empty(t, bundle.Spec.AnalyticsPlugin.PluginPath)
+		assert.Empty(t, bundle.Spec.AnalyticsPlugin.FuncName)
+	})
+}
+
 func createPEMFile(t *testing.T) *os.File {
 	t.Helper()
 

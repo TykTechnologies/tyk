@@ -161,6 +161,21 @@ func (b *Bundle) PartialVerify(bundleFs afero.Fs, skipVerify bool) error {
 func (b *Bundle) AddToSpec() {
 	b.Spec.CustomMiddleware = b.Manifest.CustomMiddleware
 
+	// Map analytics plugin from manifest to APISpec
+	if !b.Manifest.CustomMiddleware.TrafficLogs.Disabled && b.Manifest.CustomMiddleware.TrafficLogs.Name != "" {
+		b.Spec.AnalyticsPlugin.Enabled = true
+		b.Spec.AnalyticsPlugin.FuncName = b.Manifest.CustomMiddleware.TrafficLogs.Name
+		// The path comes from the bundle manifest, so it is relative to the bundle
+		// directory. Resolve it here, where its origin is known: a relative
+		// plugin_path set directly in the API definition must keep resolving
+		// against the gateway's working directory.
+		pluginPath := b.Manifest.CustomMiddleware.TrafficLogs.Path
+		if pluginPath != "" && !filepath.IsAbs(pluginPath) {
+			pluginPath = filepath.Join(b.Path, pluginPath)
+		}
+		b.Spec.AnalyticsPlugin.PluginPath = pluginPath
+	}
+
 	// Load Python interpreter if the
 	if loadedDrivers[b.Spec.CustomMiddleware.Driver] == nil && b.Spec.CustomMiddleware.Driver == apidef.PythonDriver {
 		var err error
