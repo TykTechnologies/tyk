@@ -188,8 +188,24 @@ func ordersRESTSourceSpec(upstreamURL string, withCancel bool) *APISpec {
 	return requireToken(mcpRuntimeOASSpec(doc, false))
 }
 
+// ordersMCPProxyRuntimeSpec is an API-to-MCP proxy over orders-rest that
+// allows every orders-rest operation, including the optional cancel_order.
 func ordersMCPProxyRuntimeSpec() *APISpec {
-	return requireToken(mcpRuntimeOASSpec(mcpRuntimeDoc("orders-mcp", oas.AdapterLoopURL("orders-rest")), false))
+	doc := mcpRuntimeDoc("orders-mcp", oas.AdapterLoopURL("orders-rest"))
+	doc.SetTykMCPServerExtension(allowMCPServerPrimitives("list_orders", "create_order", "cancel_order"))
+	return requireToken(mcpRuntimeOASSpec(doc, false))
+}
+
+func allowMCPServerPrimitives(operationIDs ...string) *oas.TykMCPServer {
+	primitives := make([]oas.TykMCPServerPrimitive, 0, len(operationIDs))
+	for _, operationID := range operationIDs {
+		allow := true
+		primitives = append(primitives, oas.TykMCPServerPrimitive{
+			Source: oas.TykMCPServerSource{OperationID: operationID},
+			Allow:  &allow,
+		})
+	}
+	return &oas.TykMCPServer{Primitives: primitives}
 }
 
 func githubMCPProxyRuntimeSpec(upstreamURL string) *APISpec {

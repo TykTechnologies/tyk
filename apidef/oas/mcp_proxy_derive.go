@@ -1231,15 +1231,9 @@ func expandMCPServerConfig(srcOAS *OAS, config *TykMCPServer, strict bool) (*Tyk
 		return nil, warnings, err
 	}
 
-	allowed := map[string]bool{}
-	if selection.explicitAllow {
-		for _, sourceKey := range selection.sourceKeys {
-			allowed[sourceKey] = true
-		}
-	} else {
-		for _, tool := range catalogue.tools {
-			allowed[tool.SourceKey] = true
-		}
+	allowed := make(map[string]bool, len(selection.sourceKeys))
+	for _, sourceKey := range selection.sourceKeys {
+		allowed[sourceKey] = true
 	}
 
 	expanded := &TykMCPServer{
@@ -1342,9 +1336,8 @@ type mcpToolViewCatalogue struct {
 }
 
 type mcpToolViewSelection struct {
-	sourceKeys    []string
-	overrides     map[string]TykMCPServerPrimitive
-	explicitAllow bool
+	sourceKeys []string
+	overrides  map[string]TykMCPServerPrimitive
 }
 
 func newMCPToolViewCatalogue(tools []DerivedTool) mcpToolViewCatalogue {
@@ -1398,10 +1391,6 @@ func buildMCPToolViewSelection(config *TykMCPServer, catalogue mcpToolViewCatalo
 			if err != nil {
 				return selection, warnings, err
 			}
-			primitiveAllowed := primitive.Allow != nil && *primitive.Allow
-			if primitiveAllowed {
-				selection.explicitAllow = true
-			}
 			tool, ok := catalogue.bySourceKey[sourceKey]
 			if !ok {
 				if strict {
@@ -1420,20 +1409,12 @@ func buildMCPToolViewSelection(config *TykMCPServer, catalogue mcpToolViewCatalo
 			}
 			selection.overrides[sourceKey] = primitive
 
-			if primitiveAllowed {
+			if primitive.Allow != nil && *primitive.Allow {
 				selection.sourceKeys = append(selection.sourceKeys, sourceKey)
 			}
 		}
 	}
 
-	if selection.explicitAllow {
-		return selection, warnings, nil
-	}
-
-	selection.sourceKeys = make([]string, 0, len(catalogue.tools))
-	for _, tool := range catalogue.tools {
-		selection.sourceKeys = append(selection.sourceKeys, tool.SourceKey)
-	}
 	return selection, warnings, nil
 }
 

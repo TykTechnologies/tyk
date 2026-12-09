@@ -840,7 +840,7 @@ func TestHandleAddMCP_DryRunExpandReturnsExpandedWithoutPersisting(t *testing.T)
 	assert.Equal(t, []string{"create_order", "list_orders"}, mcpPrimitiveNames(ext.Primitives))
 	for _, primitive := range ext.Primitives {
 		require.NotNil(t, primitive.Allow)
-		assert.True(t, *primitive.Allow)
+		assert.False(t, *primitive.Allow, "nothing written allows no tool")
 		assert.NotNil(t, primitive.Annotations)
 		assert.NotNil(t, primitive.InputSchema)
 	}
