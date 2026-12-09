@@ -30,6 +30,9 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: false
   # startsWith covers pull_request_target too
   BASE_REF: ${{startsWith(github.event_name, 'pull_request') && github.base_ref || github.ref_name}}
+# Jobs that need more declare it themselves.
+permissions:
+  contents: read
 jobs:
   dep-guard:
     if: github.event_name == 'pull_request'
