@@ -1719,24 +1719,26 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 	// which copies res.Header into rw.Header.
 	augmentMCPWWWAuthenticate(res, logreq, p.TykAPISpec)
 
-	p.HandleResponse(rw, res, ses)
-	return ProxyResponse{UpstreamLatency: upstreamLatency, Response: inres}
+	// Only snapshot the headers sent to the client when the response is going
+	// to be recorded in detail (withCache is false for streaming responses,
+	// which are never recorded in detail).
+	snapshotSentHeader := withCache && recordDetail(req, p.TykAPISpec)
+	sentHeader := p.handleResponse(rw, res, ses, snapshotSentHeader)
+
+	return ProxyResponse{UpstreamLatency: upstreamLatency, Response: inres, sentHeader: sentHeader}
 }
 
 func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response, ses *user.SessionState) error {
-	// Remove hop-by-hop headers listed in the
-	// "Connection" header of the response.
-	if c := res.Header.Get(header.Connection); c != "" {
-		for _, f := range strings.Split(c, ",") {
-			if f = strings.TrimSpace(f); f != "" {
-				res.Header.Del(f)
-			}
-		}
-	}
+	p.handleResponse(rw, res, ses, false)
+	return nil
+}
 
-	for _, h := range hopHeaders {
-		res.Header.Del(h)
-	}
+// handleResponse writes res to rw. When snapshotSentHeader is true, it returns a
+// snapshot of rw.Header() taken right before the headers are written to the
+// client, i.e. the upstream headers merged with the headers set on rw by
+// request-phase middleware. The snapshot is used for analytics (TT-18239).
+func (p *ReverseProxy) handleResponse(rw http.ResponseWriter, res *http.Response, ses *user.SessionState, snapshotSentHeader bool) http.Header {
+	removeResponseHopByHopHeaders(res.Header)
 	defer res.Body.Close()
 
 	// Close connections
@@ -1748,13 +1750,11 @@ func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response
 
 	copyHeader(rw.Header(), res.Header, p.Gw.GetConfig().IgnoreCanonicalMIMEHeaderKey)
 
-	announcedTrailers := len(res.Trailer)
-	if announcedTrailers > 0 {
-		trailerKeys := make([]string, 0, len(res.Trailer))
-		for k := range res.Trailer {
-			trailerKeys = append(trailerKeys, k)
-		}
-		rw.Header().Add("Trailer", strings.Join(trailerKeys, ", "))
+	announcedTrailers := announceTrailers(rw.Header(), res.Trailer)
+
+	var sentHeader http.Header
+	if snapshotSentHeader {
+		sentHeader = rw.Header().Clone()
 	}
 
 	// do not write on a hijacked connection
@@ -1783,18 +1783,60 @@ func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response
 		p.handleCopyError(rw, err, isStreaming)
 	}
 
-	if len(res.Trailer) == announcedTrailers {
-		copyHeader(rw.Header(), res.Trailer, p.Gw.GetConfig().IgnoreCanonicalMIMEHeaderKey)
-		return nil
-	}
+	p.copyResponseTrailers(rw.Header(), res.Trailer, announcedTrailers)
 
-	for k, vv := range res.Trailer {
-		k = http.TrailerPrefix + k
-		for _, v := range vv {
-			rw.Header().Add(k, v)
+	return sentHeader
+}
+
+// removeResponseHopByHopHeaders removes the hop-by-hop headers from the
+// response headers h, including the ones listed in its "Connection" header.
+func removeResponseHopByHopHeaders(h http.Header) {
+	// Remove hop-by-hop headers listed in the
+	// "Connection" header of the response.
+	if c := h.Get(header.Connection); c != "" {
+		for _, f := range strings.Split(c, ",") {
+			if f = strings.TrimSpace(f); f != "" {
+				h.Del(f)
+			}
 		}
 	}
-	return nil
+
+	for _, hh := range hopHeaders {
+		h.Del(hh)
+	}
+}
+
+// announceTrailers announces the keys of trailer in the "Trailer" header of h
+// and returns the number of announced trailers.
+func announceTrailers(h http.Header, trailer http.Header) int {
+	if len(trailer) == 0 {
+		return 0
+	}
+
+	trailerKeys := make([]string, 0, len(trailer))
+	for k := range trailer {
+		trailerKeys = append(trailerKeys, k)
+	}
+	h.Add("Trailer", strings.Join(trailerKeys, ", "))
+
+	return len(trailer)
+}
+
+// copyResponseTrailers copies the response trailers to h once the body was
+// written. Trailers not announced before the body are sent with the
+// http.TrailerPrefix.
+func (p *ReverseProxy) copyResponseTrailers(h http.Header, trailer http.Header, announcedTrailers int) {
+	if len(trailer) == announcedTrailers {
+		copyHeader(h, trailer, p.Gw.GetConfig().IgnoreCanonicalMIMEHeaderKey)
+		return
+	}
+
+	for k, vv := range trailer {
+		k = http.TrailerPrefix + k
+		for _, v := range vv {
+			h.Add(k, v)
+		}
+	}
 }
 
 // flushInterval returns the p.FlushInterval value, conditionally

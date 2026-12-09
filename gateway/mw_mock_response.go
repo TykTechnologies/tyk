@@ -332,7 +332,11 @@ func (s *realHitRecorder) hit(rw http.ResponseWriter, r *http.Request, res *http
 
 	ms := DurationToMillisecond(time.Since(start))
 	latency := analytics.Latency{Total: int64(ms), Upstream: 0, Gateway: int64(ms)}
-	s.successHandler.RecordHit(r, latency, res.StatusCode, res, true)
+	// hit is called once the mock response was written to rw, so rw.Header() holds
+	// exactly the headers sent to the client, including the ones set by earlier
+	// middleware (CORS, version headers, plugins, ...) (TT-18239).
+	sentHeader := sentHeaderSnapshot(rw, r, s.successHandler.Spec)
+	s.successHandler.recordHit(r, latency, res.StatusCode, res, true, sentHeader)
 	s.successHandler.RecordAccessLog(r, res, latency)
 	s.successHandler.Base().RecordMetrics(rw, r, res.StatusCode, latency, res)
 }
