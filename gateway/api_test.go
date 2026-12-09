@@ -4344,6 +4344,51 @@ func TestSyncedKeyLifetime(t *testing.T) {
 			remoteTTL:        remote(7200, nil),
 			expectedLifetime: 1000,
 		},
+		{
+			name: "API not loaded, unforced global lifetime is ignored, management layer TTL is used",
+			conf: func(c *config.Config) {
+				c.ForceGlobalSessionLifetime = false
+				c.GlobalSessionLifetime = 1800
+			},
+			session:          user.SessionState{SessionLifetime: 0, AccessRights: notLoaded},
+			remoteTTL:        remote(-1, nil),
+			expectRemoteCall: true,
+			expectedLifetime: -1,
+		},
+		{
+			name: "API not loaded, unforced global lifetime does not override key lifetime",
+			conf: func(c *config.Config) {
+				c.ForceGlobalSessionLifetime = false
+				c.GlobalSessionLifetime = 1800
+			},
+			session:          user.SessionState{SessionLifetime: 3600, AccessRights: notLoaded},
+			remoteTTL:        remote(3600, nil),
+			expectRemoteCall: true,
+			expectedLifetime: 3600,
+		},
+		{
+			name: "API not loaded, management layer error, unforced global lifetime is not a fallback",
+			conf: func(c *config.Config) {
+				c.ForceGlobalSessionLifetime = false
+				c.GlobalSessionLifetime = 1800
+			},
+			session:          user.SessionState{SessionLifetime: 0, AccessRights: notLoaded},
+			remoteTTL:        remote(0, errors.New("rpc down")),
+			expectRemoteCall: true,
+			expectedLifetime: 0,
+		},
+		{
+			name: "API loaded without lifetime, unforced global lifetime is ignored",
+			conf: func(c *config.Config) {
+				c.ForceGlobalSessionLifetime = false
+				c.GlobalSessionLifetime = 1800
+			},
+			session: user.SessionState{AccessRights: map[string]user.AccessDefinition{
+				"loaded-no-lifetime": {APIID: "loaded-no-lifetime", Versions: []string{"Default"}},
+			}},
+			remoteTTL:        remote(7200, nil),
+			expectedLifetime: 0,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -4351,10 +4396,16 @@ func TestSyncedKeyLifetime(t *testing.T) {
 			ts := StartTest(tc.conf)
 			defer ts.Close()
 
-			ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
-				spec.APIID = "loaded"
-				spec.SessionLifetime = 1000
-			})
+			ts.Gw.BuildAndLoadAPI(
+				func(spec *APISpec) {
+					spec.APIID = "loaded"
+					spec.SessionLifetime = 1000
+				},
+				func(spec *APISpec) {
+					spec.APIID = "loaded-no-lifetime"
+					spec.Proxy.ListenPath = "/loaded-no-lifetime/"
+				},
+			)
 
 			remoteCalled := false
 			var remoteTTL func() (int64, error)
