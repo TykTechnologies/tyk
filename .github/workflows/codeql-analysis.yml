@@ -54,6 +54,19 @@ jobs:
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
       with:
         go-version-file: go.mod
+        cache: false
+
+    # Restore the module cache that CI tests saves on master. This workflow
+    # never saves one, so pull requests don't add multi-GB cache entries.
+    - name: Resolve Go module cache path
+      id: go-env
+      run: echo "modcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Go module cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ steps.go-env.outputs.modcache }}
+        key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
 
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
