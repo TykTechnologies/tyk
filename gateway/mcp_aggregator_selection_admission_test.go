@@ -21,7 +21,7 @@ import (
 var longToolName = "export_order_volumes_" + strings.Repeat("x", 125-len("export_order_volumes_"))
 
 // narrowOrdersMCPProxySpec is an API-to-MCP proxy over orders-rest whose own
-// tool view (x-tyk-mcp-server in allow mode) exposes list_orders only.
+// tool view (x-tyk-mcp-server) allows list_orders only.
 func narrowOrdersMCPProxySpec() *APISpec {
 	doc := mcpRuntimeDoc("orders-narrow", oas.AdapterLoopURL("orders-rest"))
 	allow := true

@@ -320,7 +320,7 @@ func deriveMCPAdapterCatalogue(rest *APISpec, proxies []*APISpec) (mcpAdapterCat
 				"api_id":      proxy.APIID,
 				"api_name":    proxy.Name,
 				"rest_api_id": rest.APIID,
-			}).Warnf("REST-as-MCP proxy exposes no tools; set allow: true on the primitives in %s to expose them", oas.ExtensionTykMCPServer)
+			}).Warnf("REST-as-MCP proxy exposes no tools: no primitive in %s has allow: true for an existing source operation", oas.ExtensionTykMCPServer)
 		}
 
 		toolViews[proxy.APIID] = view

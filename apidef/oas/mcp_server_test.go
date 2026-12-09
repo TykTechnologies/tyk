@@ -608,6 +608,35 @@ func TestExpandMCPServerConfig_AllowFalseOnlyMarksNoneAllowed(t *testing.T) {
 	}
 }
 
+func TestExpandMCPServerConfig_OverridesWithoutAllowMarkNoneAllowed(t *testing.T) {
+	t.Parallel()
+
+	src := newDeriveTestOAS(openapi3.NewPaths(
+		openapi3.WithPath("/orders", &openapi3.PathItem{
+			Get:  &openapi3.Operation{OperationID: "list_orders"},
+			Post: &openapi3.Operation{OperationID: "create_order"},
+		}),
+	))
+
+	expanded, warnings, err := ExpandMCPServerConfig(src, &TykMCPServer{
+		Primitives: []TykMCPServerPrimitive{
+			{Source: TykMCPServerSource{OperationID: "list_orders"}, Name: "orders", Description: "Lists orders"},
+		},
+	})
+
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+	assert.Equal(t, []string{"create_order", "orders"}, primitiveNames(expanded.Primitives))
+	for _, primitive := range expanded.Primitives {
+		require.NotNil(t, primitive.Allow)
+		assert.False(t, *primitive.Allow, primitive.Name)
+	}
+	orders := primitiveByName(expanded.Primitives, "orders")
+	require.NotNil(t, orders)
+	assert.Equal(t, "list_orders", orders.Source.OperationID)
+	assert.Equal(t, "Lists orders", orders.Description)
+}
+
 func TestExpandMCPServerConfigTolerant_StalePrimitiveSource(t *testing.T) {
 	t.Parallel()
 

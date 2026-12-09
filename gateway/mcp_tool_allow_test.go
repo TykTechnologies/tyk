@@ -71,13 +71,12 @@ func TestAPIToMCPProxyWithEveryPrimitiveDisallowedRefusesToolCalls(t *testing.T)
 					hidden = append(hidden, entry)
 				}
 			}
-			require.NotEmpty(t, noTools)
-			for _, entry := range noTools {
-				assert.Equal(t, "orders-closed", entry.Data["api_id"])
-				assert.Equal(t, "orders-closed", entry.Data["api_name"])
-				assert.Contains(t, entry.Message, "allow: true")
-				assert.Contains(t, entry.Message, oas.ExtensionTykMCPServer)
-			}
+			require.Len(t, noTools, 1)
+			assert.Equal(t, "orders-closed", noTools[0].Data["api_id"])
+			assert.Equal(t, "orders-closed", noTools[0].Data["api_name"])
+			assert.Equal(t, "orders-rest", noTools[0].Data["rest_api_id"])
+			assert.Contains(t, noTools[0].Message, "allow: true")
+			assert.Contains(t, noTools[0].Message, oas.ExtensionTykMCPServer)
 			assert.Equal(t, tc.sibling, len(hidden) == 1, "hidden-tool warnings: %d", len(hidden))
 		})
 	}
