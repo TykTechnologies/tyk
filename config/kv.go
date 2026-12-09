@@ -8,12 +8,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/storage/kv"
+	"github.com/TykTechnologies/storage/kv/providers/consul"
+	"github.com/TykTechnologies/storage/kv/providers/vault"
 	"github.com/TykTechnologies/storage/kv/registry"
+
+	"github.com/TykTechnologies/tyk/internal/crypto"
 )
+
+// KVFactories returns provider factories to add to the registry's own ones,
+// built with opts. The gateway passes its enterprise providers this way.
+type KVFactories func(opts ...kv.FactoryOption) map[kv.ProviderType]kv.ProviderFactory
 
 type kvLogger struct{ l *logrus.Logger }
 
@@ -52,7 +61,7 @@ func LoadAndInitKVRegistry(
 	ctx context.Context,
 	paths []string,
 	conf *Config,
-	factories map[kv.ProviderType]kv.ProviderFactory,
+	factories KVFactories,
 ) (*registry.Registry, error) {
 	err := Load(paths, conf)
 	if err != nil {
@@ -69,7 +78,7 @@ func LoadAndInitKVRegistry(
 		ctx,
 		marshaledBytes,
 		registry.WithDefaultStores(buildKVConfig(conf)),
-		registry.WithFactories(factories),
+		registry.WithFactories(kvFactories(factories, kvFactoryOptions(conf)...)),
 		registry.WithInitLogger(kvLogger{l: log.AsLogrus()}),
 	)
 	if err != nil {
@@ -77,6 +86,40 @@ func LoadAndInitKVRegistry(
 	}
 
 	return r, nil
+}
+
+// kvFactoryOptions returns the options of the provider factories for conf. The
+// registry is built before the gateway applies the config, so legacy_tls_defaults
+// is read from conf, not from the process-wide setting.
+func kvFactoryOptions(conf *Config) []kv.FactoryOption {
+	if !conf.LegacyTLSDefaultsEnabled() {
+		return nil
+	}
+
+	// The KV store settings have no cipher list, so legacy_tls_defaults applies.
+	return []kv.FactoryOption{kv.WithTLSCipherSuites(crypto.LegacyCipherSuites())}
+}
+
+// kvFactories returns the factories to register on top of the registry's own:
+// with opts, the Vault and Consul factories rebuilt with them, then the ones
+// extra returns. It returns nil when there is nothing to add.
+func kvFactories(extra KVFactories, opts ...kv.FactoryOption) map[kv.ProviderType]kv.ProviderFactory {
+	all := make(map[kv.ProviderType]kv.ProviderFactory)
+
+	if len(opts) > 0 {
+		all[kv.Vault] = vault.NewFactory(opts...)
+		all[kv.Consul] = consul.NewFactory(opts...)
+	}
+
+	if extra != nil {
+		maps.Copy(all, extra(opts...))
+	}
+
+	if len(all) == 0 {
+		return nil
+	}
+
+	return all
 }
 
 // buildKVConfig translates the legacy tyk.conf KV blocks (vault, consul, file,

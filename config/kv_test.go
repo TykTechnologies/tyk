@@ -94,10 +94,12 @@ func TestLoadAndInitKVRegistry_UserDefinedStoreFromConfigFile(t *testing.T) {
 func TestLoadAndInitKVRegistry_InjectedFactoryBuildsCustomStore(t *testing.T) {
 	const customType kv.ProviderType = "fake_secrets_manager"
 
-	factories := map[kv.ProviderType]kv.ProviderFactory{
-		customType: func(_ json.RawMessage) (kv.Provider, error) {
-			return fakeProvider{value: "from-ee-provider"}, nil
-		},
+	factories := func(...kv.FactoryOption) map[kv.ProviderType]kv.ProviderFactory {
+		return map[kv.ProviderType]kv.ProviderFactory{
+			customType: func(_ json.RawMessage) (kv.Provider, error) {
+				return fakeProvider{value: "from-ee-provider"}, nil
+			},
+		}
 	}
 
 	path := writeTempConf(t, `{

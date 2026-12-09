@@ -1853,7 +1853,7 @@ func (gw *Gateway) initSystem() error {
 			gw.ctx,
 			confPaths,
 			&gwConfig,
-			enterpriseKVFactories(),
+			enterpriseKVFactories,
 		)
 		if err != nil {
 			return err
