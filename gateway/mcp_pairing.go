@@ -168,14 +168,14 @@ func mcpProxyPairingRefusal(proxy, source *APISpec) string {
 		return "source API not loaded"
 	case !source.IsOAS:
 		return "source API is a Classic API; REST-as-MCP sources must be Tyk OAS APIs"
-	case source.OrgID != "" && proxy.OrgID != "" && source.OrgID != proxy.OrgID:
+	case !pairing.OrgsCompatible(source.OrgID, proxy.OrgID):
 		return "source API belongs to another organisation"
 	}
 	return ""
 }
 
 func newMCPPairingSnapshot(proxiesByRESTID map[string][]*APISpec, sourcesByID map[string]*APISpec) (pairing.Snapshot, error) {
-	records := make([]pairing.Record, 0, len(proxiesByRESTID))
+	var records []pairing.Record
 	for restID, proxies := range proxiesByRESTID {
 		for _, proxy := range proxies {
 			records = append(records, pairing.Record{

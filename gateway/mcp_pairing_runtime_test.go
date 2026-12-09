@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,9 @@ func TestMCPProxyWithMissingSourceDoesNotBreakOtherProxies(t *testing.T) {
 	t.Cleanup(ts.Close)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[]`))
+		if _, err := w.Write([]byte(`[]`)); err != nil {
+			t.Errorf("w.Write: %v", err)
+		}
 	}))
 	t.Cleanup(backend.Close)
 
@@ -32,6 +35,7 @@ func TestMCPProxyWithMissingSourceDoesNotBreakOtherProxies(t *testing.T) {
 		runtimeRESTSourceSpec("billing-rest", backend.URL, "list_invoices"),
 		runtimeMCPProxySpec("billing-mcp", "billing-rest"),
 		runtimeMCPProxySpec("inventory-mcp", "inventory-rest"),
+		foreignOrdersProxy(),
 	}
 	hook := log.GetTestHook(t)
 	ts.Gw.LoadAPI(healthy...)
@@ -57,11 +61,24 @@ func TestMCPProxyWithMissingSourceDoesNotBreakOtherProxies(t *testing.T) {
 	orphan := postModernToolsList(t, ts, "/inventory-mcp/", key)
 	assert.Equal(t, http.StatusForbidden, orphan.status, orphan.body)
 
-	warnings := logEntriesWithMessage(hook, mcpProxyPairingOmittedMsg)
-	require.Len(t, warnings, 1)
-	assert.Equal(t, "inventory-mcp", warnings[0].Data["proxy_api_id"])
-	assert.Equal(t, "inventory-rest", warnings[0].Data["source_rest_api_id"])
-	assert.Equal(t, "source API not loaded", warnings[0].Data["reason"])
+	_, foreignKey := ts.CreateSession(func(s *user.SessionState) {
+		s.OrgID = "other-org"
+		s.AccessRights = map[string]user.AccessDefinition{"foreign-orders-mcp": {APIID: "foreign-orders-mcp", APIName: "foreign-orders-mcp"}}
+	})
+	foreign := postModernToolsList(t, ts, "/foreign-orders-mcp/", foreignKey)
+	assert.Equal(t, http.StatusForbidden, foreign.status, foreign.body)
+	// Plain "Forbidden" is the adapter-hop denial, not an auth or org failure.
+	assert.Equal(t, "Forbidden\n", orphan.body)
+	assert.Equal(t, "Forbidden\n", foreign.body)
+
+	reasons := map[string]any{}
+	for _, warning := range logEntriesWithMessage(hook, mcpProxyPairingOmittedMsg) {
+		reasons[fmt.Sprintf("%v -> %v", warning.Data["proxy_api_id"], warning.Data["source_rest_api_id"])] = warning.Data["reason"]
+	}
+	assert.Equal(t, map[string]any{
+		"inventory-mcp -> inventory-rest":   "source API not loaded",
+		"foreign-orders-mcp -> orders-rest": "source API belongs to another organisation",
+	}, reasons)
 	for _, entry := range hook.AllEntries() {
 		assert.False(t, entry.Level <= logrus.ErrorLevel && entry.Message == "failed to synthesize REST-as-MCP adapters")
 	}
@@ -71,6 +88,14 @@ func TestMCPProxyWithMissingSourceDoesNotBreakOtherProxies(t *testing.T) {
 	recovered := postModernToolsList(t, ts, "/inventory-mcp/", key)
 	require.Equal(t, http.StatusOK, recovered.status, recovered.body)
 	assert.Equal(t, []string{"list_items"}, recovered.tools)
+}
+
+// foreignOrdersProxy pairs with the healthy orders-rest source from another org,
+// so the orders adapter exists but must refuse this caller.
+func foreignOrdersProxy() *APISpec {
+	doc := mcpRuntimeDoc("foreign-orders-mcp", oas.AdapterLoopURL("orders-rest"))
+	doc.GetTykExtension().Info.OrgID = "other-org"
+	return requireToken(mcpRuntimeOASSpec(doc, false))
 }
 
 func runtimeRESTSourceSpec(apiID, upstreamURL, operationID string) *APISpec {
