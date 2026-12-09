@@ -30,6 +30,9 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: false
   # startsWith covers pull_request_target too
   BASE_REF: ${{startsWith(github.event_name, 'pull_request') && github.base_ref || github.ref_name}}
+# Jobs that need more declare it themselves.
+permissions:
+  contents: read
 jobs:
   dep-guard:
     if: github.event_name == 'pull_request'
@@ -294,7 +297,7 @@ jobs:
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
           tags: ${{ steps.ci_metadata_ee.outputs.tags }}
           labels: ${{ steps.ci_metadata_ee.outputs.labels }}
           build-args: |
@@ -459,7 +462,7 @@ jobs:
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
           tags: ${{ steps.ci_metadata_fips.outputs.tags }}
           labels: ${{ steps.ci_metadata_fips.outputs.labels }}
           build-args: |
@@ -623,7 +626,7 @@ jobs:
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
           tags: ${{ steps.ci_metadata_std.outputs.tags }}
           labels: ${{ steps.ci_metadata_std.outputs.labels }}
           build-args: |
