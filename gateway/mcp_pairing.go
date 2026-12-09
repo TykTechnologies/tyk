@@ -16,6 +16,11 @@ import (
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
 )
 
+const (
+	mcpProxyPairingOmittedMsg  = "REST-as-MCP proxy omitted from pairing"
+	mcpSourceAdapterOmittedMsg = "REST-as-MCP adapter omitted for source API"
+)
+
 type mcpAdapterCatalogue struct {
 	unionTools []oas.DerivedTool
 	toolViews  map[string]oas.MCPToolView
@@ -32,6 +37,9 @@ type pendingMCPProxyPairing struct {
 	restAPIID string
 }
 
+// synthesizeMCPAdapterSpecs appends one hidden adapter per paired REST source.
+// A source whose adapter cannot be built is left out with a warning, and the
+// returned snapshot pairs only the proxies whose adapter was synthesised.
 func synthesizeMCPAdapterSpecs(specs []*APISpec, existing map[string]*APISpec) ([]*APISpec, pairing.Snapshot, error) {
 	analysis, err := analyzeMCPPairingsForSynthesis(specs)
 	if err != nil {
@@ -39,25 +47,25 @@ func synthesizeMCPAdapterSpecs(specs []*APISpec, existing map[string]*APISpec) (
 	}
 
 	out := append([]*APISpec(nil), specs...)
+	omittedSource := false
 	for _, restID := range analysis.snapshot.ReferencedRESTAPIIDs() {
-		source := analysis.sourcesByID[restID]
-		if source == nil {
-			return specs, pairing.Snapshot{}, fmt.Errorf("paired REST API %q is not loaded", restID)
-		}
-
+		proxies := analysis.proxiesByRESTID[restID]
 		adapterID := pairing.CanonicalAdapterAPIID(restID)
-		var existingAdapter *APISpec
-		if existing != nil {
-			existingAdapter = existing[adapterID]
-		}
-
-		adapterSpec, err := buildMCPAdapterSpec(source, analysis.proxiesByRESTID[restID], existingAdapter)
+		adapterSpec, err := buildMCPAdapterSpec(analysis.sourcesByID[restID], proxies, existing[adapterID])
 		if err != nil {
-			return specs, pairing.Snapshot{}, err
+			logMCPSourceAdapterOmitted(restID, callerProxyIDs(proxies), err.Error())
+			delete(analysis.proxiesByRESTID, restID)
+			omittedSource = true
+			continue
 		}
 		out = append(out, adapterSpec)
 	}
 
+	if omittedSource {
+		if analysis.snapshot, err = newMCPPairingSnapshot(analysis.proxiesByRESTID, analysis.sourcesByID); err != nil {
+			return specs, pairing.Snapshot{}, err
+		}
+	}
 	return out, analysis.snapshot, nil
 }
 
@@ -102,14 +110,15 @@ func (gw *Gateway) findInternalHTTPHandlerForLoop(apiNameOrID string, caller *AP
 	return handler, targetAPI, true
 }
 
+// computeMCPPairing returns the pairing snapshot loadApps would install for specs.
 func computeMCPPairing(specs []*APISpec) (pairing.Snapshot, error) {
-	analysis, err := analyzeMCPPairingsForSynthesis(specs)
-	if err != nil {
-		return pairing.Snapshot{}, err
-	}
-	return analysis.snapshot, nil
+	_, snapshot, err := synthesizeMCPAdapterSpecs(specs, nil)
+	return snapshot, err
 }
 
+// analyzeMCPPairingsForSynthesis indexes the specs and pairs each MCP proxy
+// with its source REST API. A proxy whose source cannot be paired is left out
+// with a warning; the other proxies are unaffected.
 func analyzeMCPPairingsForSynthesis(specs []*APISpec) (mcpPairingSynthesisAnalysis, error) {
 	analysis := mcpPairingSynthesisAnalysis{
 		sourcesByID:     make(map[string]*APISpec, len(specs)),
@@ -126,41 +135,74 @@ func analyzeMCPPairingsForSynthesis(specs []*APISpec) (mcpPairingSynthesisAnalys
 		if !spec.IsPairedMCPAdapterProxy() {
 			continue
 		}
-		_, restAPIID, ok := pairedMCPAdapterTarget(spec.Proxy.TargetURL)
-		if ok {
+		if _, restAPIID, ok := pairedMCPAdapterTarget(spec.Proxy.TargetURL); ok {
 			pairedProxies = append(pairedProxies, pendingMCPProxyPairing{spec: spec, restAPIID: restAPIID})
-			analysis.proxiesByRESTID[restAPIID] = append(analysis.proxiesByRESTID[restAPIID], spec)
 		}
 	}
 
-	records := make([]pairing.Record, 0, len(pairedProxies))
 	for _, paired := range pairedProxies {
-		source := analysis.sourcesByID[paired.restAPIID]
-		if source == nil || source.APIDefinition == nil {
-			return mcpPairingSynthesisAnalysis{}, fmt.Errorf("paired REST API %q is not loaded", paired.restAPIID)
+		if reason := mcpProxyPairingRefusal(paired.spec, analysis.sourcesByID[paired.restAPIID]); reason != "" {
+			logMCPProxyPairingOmitted(paired.spec.APIID, paired.restAPIID, reason)
+			continue
 		}
-		if !source.IsOAS {
-			return mcpPairingSynthesisAnalysis{}, fmt.Errorf("paired REST API %q is a Classic API; REST-as-MCP sources must be Tyk OAS APIs", paired.restAPIID)
-		}
-
-		records = append(records, pairing.Record{
-			SourceRESTAPIID:  paired.restAPIID,
-			SourceOrgID:      source.OrgID,
-			CallerProxyAPIID: paired.spec.APIID,
-			CallerProxyOrgID: paired.spec.OrgID,
-		})
+		analysis.proxiesByRESTID[paired.restAPIID] = append(analysis.proxiesByRESTID[paired.restAPIID], paired.spec)
 	}
 
 	for _, proxies := range analysis.proxiesByRESTID {
 		sort.Slice(proxies, func(i, j int) bool { return proxies[i].APIID < proxies[j].APIID })
 	}
 
-	snapshot, err := pairing.NewSnapshot(records)
+	snapshot, err := newMCPPairingSnapshot(analysis.proxiesByRESTID, analysis.sourcesByID)
 	if err != nil {
 		return mcpPairingSynthesisAnalysis{}, err
 	}
 	analysis.snapshot = snapshot
 	return analysis, nil
+}
+
+// mcpProxyPairingRefusal returns why proxy cannot be paired with source, or
+// an empty string when it can.
+func mcpProxyPairingRefusal(proxy, source *APISpec) string {
+	switch {
+	case source == nil || source.APIDefinition == nil:
+		return "source API not loaded"
+	case !source.IsOAS:
+		return "source API is a Classic API; REST-as-MCP sources must be Tyk OAS APIs"
+	case source.OrgID != "" && proxy.OrgID != "" && source.OrgID != proxy.OrgID:
+		return "source API belongs to another organisation"
+	}
+	return ""
+}
+
+func newMCPPairingSnapshot(proxiesByRESTID map[string][]*APISpec, sourcesByID map[string]*APISpec) (pairing.Snapshot, error) {
+	records := make([]pairing.Record, 0, len(proxiesByRESTID))
+	for restID, proxies := range proxiesByRESTID {
+		for _, proxy := range proxies {
+			records = append(records, pairing.Record{
+				SourceRESTAPIID:  restID,
+				SourceOrgID:      sourcesByID[restID].OrgID,
+				CallerProxyAPIID: proxy.APIID,
+				CallerProxyOrgID: proxy.OrgID,
+			})
+		}
+	}
+	return pairing.NewSnapshot(records)
+}
+
+func logMCPProxyPairingOmitted(proxyAPIID, sourceRESTAPIID, reason string) {
+	log.WithFields(logrus.Fields{
+		"proxy_api_id":       proxyAPIID,
+		"source_rest_api_id": sourceRESTAPIID,
+		"reason":             reason,
+	}).Warn(mcpProxyPairingOmittedMsg)
+}
+
+func logMCPSourceAdapterOmitted(sourceRESTAPIID string, proxyAPIIDs []string, reason string) {
+	log.WithFields(logrus.Fields{
+		"source_rest_api_id": sourceRESTAPIID,
+		"proxy_api_ids":      proxyAPIIDs,
+		"reason":             reason,
+	}).Warn(mcpSourceAdapterOmittedMsg)
 }
 
 func buildMCPAdapterSpec(rest *APISpec, proxies []*APISpec, existing *APISpec) (*APISpec, error) {
