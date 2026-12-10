@@ -23,7 +23,7 @@ require (
 	github.com/TykTechnologies/murmur3 v0.0.0-20230310161213-aad17efd5632
 	github.com/TykTechnologies/openid2go v0.1.3
 	github.com/TykTechnologies/opentelemetry v0.0.26
-	github.com/TykTechnologies/storage v1.5.1-0.20261209174108-152b0441c675
+	github.com/TykTechnologies/storage v1.7.1-0.20261209193351-1ed29eef7aaf
 	github.com/TykTechnologies/structviewer v1.2.0
 	github.com/TykTechnologies/tyk-pump v1.18.0-rc2.0.20261202071212-98cc27664710
 	github.com/akutz/memconn v0.1.0
