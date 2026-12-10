@@ -2,8 +2,6 @@ package gateway
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -208,81 +206,9 @@ func (gw *Gateway) urlRewrite(meta *apidef.URLRewriteMeta, r *http.Request) (str
 		ctxSetUrlRewritePath(r, r.URL.Path)
 	}
 
-	// Each secret is resolved once, so the host check below compares against
-	// the values this rewrite used, without a second lookup in the secret store.
-	varsReq := r
-	if len(matchGroups) > 0 && strings.Contains(rewriteToPath, "$secret_") {
-		varsReq = r.WithContext(context.WithValue(r.Context(), resolvedSecretsKey{}, map[string]string{}))
-	}
-
-	newpath = gw.ReplaceTykVariables(varsReq, newpath, true)
-
-	if len(matchGroups) > 0 {
-		newpath = keepSingleLeadingSlash(rewriteToPath, newpath)
-
-		if gw.requestValueSetsHost(varsReq, rewriteToPath, newpath) {
-			return path, errRewriteHostFromRequest
-		}
-	}
+	newpath = gw.ReplaceTykVariables(r, newpath, true)
 
 	return newpath, nil
-}
-
-// errRewriteHostFromRequest is returned when a value from the request would
-// set the scheme, user info, host or port of the rewritten URL.
-var errRewriteHostFromRequest = errors.New("the rewritten URL can't take its host from the request")
-
-// resolvedSecretsKey is the context key of a map from secret reference to the
-// value it resolved to. When a request carries one, replaceVariables reuses
-// those values instead of asking the secret store again.
-type resolvedSecretsKey struct{}
-
-// keepSingleLeadingSlash keeps a rewritten path that the API manager started
-// with a single "/" from starting with "//". An empty value at the start, as
-// with "/$1/$2" and an empty $1, would otherwise make the rest read as a host
-// and be dropped from the path.
-func keepSingleLeadingSlash(rewriteTo, rewritten string) string {
-	if strings.HasPrefix(rewriteTo, "/") && !strings.HasPrefix(rewriteTo, "//") && strings.HasPrefix(rewritten, "//") {
-		return "/" + strings.TrimLeft(rewritten, "/")
-	}
-	return rewritten
-}
-
-// requestValueSetsHost reports whether values from the request changed the
-// scheme, user info, host or port of rewritten, the result of rewriteTo. Only
-// a host that the API manager wrote, literally or through a variable only they
-// set, may send the request to another server or, through tyk://, to another
-// API.
-//
-// It rebuilds the rewrite with every request value (numbered captures and
-// $tyk_context variables) left empty, and compares the two URLs. That second
-// pass runs only when the rewritten URL has a host and rewriteTo has a
-// variable; a rewrite_to without variables was written by the API manager.
-func (gw *Gateway) requestValueSetsHost(r *http.Request, rewriteTo, rewritten string) bool {
-	if !strings.Contains(rewritten, "//") || !strings.Contains(rewriteTo, "$") {
-		return false
-	}
-
-	got, err := url.Parse(rewritten)
-	if err != nil || got.Host == "" {
-		return false
-	}
-
-	withoutRequest := r.WithContext(r.Context())
-	ctxSetData(withoutRequest, map[string]interface{}{})
-
-	apiManagerOnly := dollarMatch.ReplaceAllString(rewriteTo, "")
-	apiManagerOnly = gw.ReplaceTykVariables(withoutRequest, apiManagerOnly, true)
-	apiManagerOnly = keepSingleLeadingSlash(rewriteTo, apiManagerOnly)
-
-	want, err := url.Parse(apiManagerOnly)
-	if err != nil {
-		return true
-	}
-
-	return !strings.EqualFold(got.Scheme, want.Scheme) ||
-		!strings.EqualFold(got.Host, want.Host) ||
-		got.User.String() != want.User.String()
 }
 
 // ReplaceTykVariables implements a variable replacement hook. It will replace
@@ -294,47 +220,47 @@ func (gw *Gateway) ReplaceTykVariables(r *http.Request, in string, escape bool) 
 	if strings.Contains(in, secretsConfLabel) {
 		contextData := ctxGetData(r)
 		vars := secretsConfMatch.FindAllString(in, -1)
-		in = gw.replaceVariables(r.Context(), in, vars, contextData, secretsConfLabel, escape)
+		in = gw.replaceVariables(in, vars, contextData, secretsConfLabel, escape)
 	}
 
 	if strings.Contains(in, envLabel) {
 		contextData := ctxGetData(r)
 		vars := envValueMatch.FindAllString(in, -1)
-		in = gw.replaceVariables(r.Context(), in, vars, contextData, envLabel, escape)
+		in = gw.replaceVariables(in, vars, contextData, envLabel, escape)
 	}
 
 	if strings.Contains(in, vaultLabel) {
 		contextData := ctxGetData(r)
 		vars := vaultMatch.FindAllString(in, -1)
-		in = gw.replaceVariables(r.Context(), in, vars, contextData, vaultLabel, escape)
+		in = gw.replaceVariables(in, vars, contextData, vaultLabel, escape)
 	}
 
 	if strings.Contains(in, consulLabel) {
 		contextData := ctxGetData(r)
 		vars := consulMatch.FindAllString(in, -1)
-		in = gw.replaceVariables(r.Context(), in, vars, contextData, consulLabel, escape)
+		in = gw.replaceVariables(in, vars, contextData, consulLabel, escape)
 	}
 
 	if strings.Contains(in, contextLabel) {
 		contextData := ctxGetData(r)
 		vars := contextMatch.FindAllString(in, -1)
-		in = gw.replaceVariables(r.Context(), in, vars, contextData, contextLabel, escape)
+		in = gw.replaceVariables(in, vars, contextData, contextLabel, escape)
 	}
 
 	if strings.Contains(in, metaLabel) {
 		vars := metaMatch.FindAllString(in, -1)
 		session := ctxGetSession(r)
 		if session == nil {
-			in = gw.replaceVariables(r.Context(), in, vars, nil, metaLabel, escape)
+			in = gw.replaceVariables(in, vars, nil, metaLabel, escape)
 		} else {
-			in = gw.replaceVariables(r.Context(), in, vars, session.MetaData, metaLabel, escape)
+			in = gw.replaceVariables(in, vars, session.MetaData, metaLabel, escape)
 		}
 	}
 	//todo add config_data
 	return in
 }
 
-func (gw *Gateway) replaceVariables(reqCtx context.Context, in string, vars []string, vals map[string]interface{}, label string, escape bool) string {
+func (gw *Gateway) replaceVariables(in string, vars []string, vals map[string]interface{}, label string, escape bool) string {
 
 	emptyStringFn := func(key, in, val string) string {
 		in = strings.Replace(in, val, "", -1)
@@ -352,21 +278,53 @@ func (gw *Gateway) replaceVariables(reqCtx context.Context, in string, vars []st
 
 		switch label {
 
-		case secretsConfLabel, envLabel, vaultLabel, consulLabel:
+		case secretsConfLabel:
 
-			ref := label + key
-			resolved, recording := reqCtx.Value(resolvedSecretsKey{}).(map[string]string)
-			if val, ok := resolved[ref]; recording && ok {
-				in = strings.Replace(in, v, val, -1)
+			secrets := gw.GetConfig().Secrets
+
+			val, ok := secrets[key]
+			if !ok || val == "" {
+				in = emptyStringFn(key, in, v)
 				continue
 			}
 
-			val, ok := gw.lookupSecret(label, key)
-			if recording {
-				resolved[ref] = val
-			}
-			if !ok {
+			in = strings.Replace(in, v, val, -1)
+
+		case envLabel:
+
+			val := os.Getenv(fmt.Sprintf("TYK_SECRET_%s", strings.ToUpper(key)))
+			if val == "" {
 				in = emptyStringFn(key, in, v)
+				continue
+			}
+
+			in = strings.Replace(in, v, val, -1)
+
+		case vaultLabel:
+
+			if err := gw.setUpVault(); err != nil {
+				in = emptyStringFn(key, in, v)
+				continue
+			}
+
+			val, err := gw.vaultKVStore.Get(key)
+			if err != nil {
+				in = emptyStringFn(key, in, v)
+				continue
+			}
+
+			in = strings.Replace(in, v, val, -1)
+
+		case consulLabel:
+
+			if err := gw.setUpConsul(); err != nil {
+				in = emptyStringFn(key, in, v)
+				continue
+			}
+
+			val, err := gw.consulKVStore.Get(key)
+			if err != nil {
+				in = strings.Replace(in, v, "", -1)
 				continue
 			}
 
@@ -390,33 +348,6 @@ func (gw *Gateway) replaceVariables(reqCtx context.Context, in string, vars []st
 	}
 
 	return in
-}
-
-// lookupSecret returns the value of the secret key in the store that label
-// names. It returns false when the store can't be reached, the key is missing
-// or its value is empty.
-func (gw *Gateway) lookupSecret(label, key string) (string, bool) {
-	switch label {
-	case secretsConfLabel:
-		val, ok := gw.GetConfig().Secrets[key]
-		return val, ok && val != ""
-	case envLabel:
-		val := os.Getenv(fmt.Sprintf("TYK_SECRET_%s", strings.ToUpper(key)))
-		return val, val != ""
-	case vaultLabel:
-		if err := gw.setUpVault(); err != nil {
-			return "", false
-		}
-		val, err := gw.vaultKVStore.Get(key)
-		return val, err == nil
-	case consulLabel:
-		if err := gw.setUpConsul(); err != nil {
-			return "", false
-		}
-		val, err := gw.consulKVStore.Get(key)
-		return val, err == nil
-	}
-	return "", false
 }
 
 func valToStr(v interface{}) string {
@@ -592,10 +523,6 @@ func (m *URLRewriteMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 	oldPath := r.URL.String()
 
 	p, err := m.Gw.urlRewrite(umeta, r)
-	if errors.Is(err, errRewriteHostFromRequest) {
-		m.Logger().WithField("path", umeta.Path).Warning("URL rewrite blocked: ", err)
-		return err, http.StatusBadRequest
-	}
 	if err != nil {
 		log.Error(err)
 		return err, http.StatusInternalServerError
