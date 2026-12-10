@@ -2379,7 +2379,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 			continue
 		}
 
-		if rxPaths[i].Status == Internal && rxPaths[i].internalMatchesMethod(r.Method) {
+		if r.Method == rxPaths[i].Internal.Method && rxPaths[i].Status == Internal {
 			// MCP primitive VEMs return 404 to avoid exposing internal-only endpoints.
 			// They can only be accessed via JSON-RPC routing (MCP, A2A, etc.), not via generic looping.
 			if a.IsMCP() && mcp.IsPrimitiveVEMPath(rxPaths[i].Internal.Path) {
@@ -2459,7 +2459,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 
 		// MCP primitive VEMs: continue checking for BlackList even outside whitelist mode.
 		// This allows explicit BlackList entries to block primitives without Allow.
-		if a.IsMCP() && rxPaths[i].Status == Internal && rxPaths[i].internalMatchesMethod(r.Method) {
+		if a.IsMCP() && rxPaths[i].Status == Internal && r.Method == rxPaths[i].Internal.Method {
 			if mcp.IsPrimitiveVEMPath(rxPaths[i].Internal.Path) {
 				if httpctx.IsJsonRPCRouting(r) {
 					continue // Keep looking for WhiteList/BlackList
@@ -2473,7 +2473,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 			case WhiteList, BlackList, Ignored:
 				// These are handled in the switch above, continue to process them
 			case Internal:
-				if rxPaths[i].internalMatchesMethod(r.Method) {
+				if r.Method == rxPaths[i].Internal.Method {
 					if ctxLoopingEnabled(r) {
 						// Regular internal endpoints use generic looping check.
 						return a.getURLStatus(rxPaths[i].Status), nil
