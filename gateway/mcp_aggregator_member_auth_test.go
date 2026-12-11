@@ -171,3 +171,29 @@ func TestMCPAggregatorEnforcesItsOwnScopeCheckOnAggregatedNames(t *testing.T) {
 	require.Equal(t, http.StatusOK, allowed.status, allowed.body)
 	assert.Nil(t, allowed.rpc.Error, allowed.body)
 }
+
+func TestMCPAggregatorServesMutualTLSAllowListMember(t *testing.T) {
+	ts, _, _ := startMCPAggregatorRuntimeTest(t)
+	upstream := newMCPRoutingUpstream(t, namedTools("list_issues")...)
+	upstream.call = answering(`{"content":[{"type":"text","text":"0 issues"}]}`)
+	member := remoteMCPProxyRuntimeSpec("member-mcp", upstream.URL)
+	member.UseMutualTLSAuth = true
+	member.ClientCertificates = []string{"unknown-cert-id"}
+	ts.Gw.LoadAPI(member, companyToolsRuntimeSpec(aggregated("member-mcp", "m")))
+	key := companyToolsKey(t, ts)
+
+	list := postModernToolsList(t, ts, "/company-tools/", key)
+	require.Equal(t, http.StatusOK, list.status, list.body)
+	assert.Equal(t, []string{"m__list_issues"}, list.tools)
+
+	call := postMCPToolsCall(t, ts, key, toolCallParams("m__list_issues", `{}`, ""))
+	require.Equal(t, http.StatusOK, call.status, call.body)
+	assert.Nil(t, call.rpc.Error, call.body)
+
+	_, memberKey := ts.CreateSession(func(s *user.SessionState) {
+		s.OrgID = mcpAggregatorRuntimeOrg
+		s.AccessRights = map[string]user.AccessDefinition{"member-mcp": {APIID: "member-mcp", APIName: "member-mcp"}}
+	})
+	direct := postModernToolsList(t, ts, "/member-mcp/", memberKey)
+	assert.Equal(t, http.StatusForbidden, direct.status, "a direct call without a client certificate is still rejected: %s", direct.body)
+}
