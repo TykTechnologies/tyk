@@ -421,6 +421,16 @@ func scopeToPolicyMapForRequest(manual map[string]string, binding *Binding) map[
 	return merged
 }
 
+// defaultPoliciesForRequest never combines the two lists, so a registry binding cannot
+// widen what an API definition's own default policies grant.
+func defaultPoliciesForRequest(apiDefaults []string, binding *Binding) []string {
+	if len(apiDefaults) > 0 || binding == nil {
+		return apiDefaults
+	}
+
+	return binding.DefaultPolicies
+}
+
 // unmarshalIdPs decodes the gateway feed payload into IdP records. It tolerates
 // both transports: the RPC feed delivers a bare JSON array, while the direct-
 // Dashboard HTTP feed wraps it in a NodeResponseOK envelope
