@@ -2,11 +2,13 @@ package kv
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 
 	vaultapi "github.com/hashicorp/vault/api"
 
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 )
 
 // SecretReader allows mocking Vault in tests without a real instance.
@@ -115,6 +117,14 @@ func (v *Vault) Put(key string, value string) error {
 
 func newVault(conf config.VaultConfig) (Store, error) {
 	defaultCfg := vaultapi.DefaultConfig()
+
+	// The Vault settings have no cipher list, so legacy_tls_defaults applies
+	// when it is on. DefaultConfig gives the client its own transport with a TLS
+	// config, which the TLS settings from the environment (VAULT_CACERT, ...)
+	// also modify.
+	if transport, ok := defaultCfg.HttpClient.Transport.(*http.Transport); ok {
+		crypto.ClientTLSDefaults(transport.TLSClientConfig)
+	}
 
 	if conf.Address != "" {
 		defaultCfg.Address = conf.Address
