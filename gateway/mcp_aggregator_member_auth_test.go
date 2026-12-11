@@ -29,6 +29,7 @@ func TestMCPAggregatorServesAuthenticatedMembers(t *testing.T) {
 		api.AuthConfigs = map[string]apidef.AuthConfig{authType: {Name: name, AuthHeaderName: "Authorization"}}
 	}
 	for name, configure := range map[string]func(*apidef.APIDefinition){
+		// Regression control: auth token members already worked before the fix.
 		"auth token": func(api *apidef.APIDefinition) {
 			api.UseStandardAuth = true
 			authConfig(api, apidef.AuthTokenType, "authToken")
