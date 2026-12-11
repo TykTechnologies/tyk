@@ -126,7 +126,7 @@ func (m *MCPAggregatorMiddleware) ProcessRequest(w http.ResponseWriter, r *http.
 		}
 		w.WriteHeader(http.StatusAccepted)
 	case mcp.MethodPing:
-		writeMCPAggregatorResult(w, state.ID, map[string]any{})
+		writeMCPAggregatorResult(w, state.ID, map[string]any{"resultType": "complete"})
 	case mcp.MethodToolsList:
 		catalogue := mcpAggregatorDispatcher{gw: m.Gw, aggregator: m.Spec}.toolsCatalogue(r)
 		if mcpAggregatorClientGone(r) {
@@ -220,7 +220,10 @@ func (m *MCPAggregatorMiddleware) toolsListResult(catalogue mcpAggregatorCatalog
 	if err != nil {
 		tools = json.RawMessage(`[]`)
 	}
-	result := map[string]json.RawMessage{"tools": tools}
+	result := map[string]json.RawMessage{"tools": tools, "resultType": json.RawMessage(`"complete"`)}
+	if meta, err := marshalMCPAggregatorJSON(map[string]any{mcpsdk.MetaKeyServerInfo: m.serverInfo()}); err == nil {
+		result["_meta"] = meta
+	}
 	mcp.SetPrivateCacheHints(result)
 	return result
 }
