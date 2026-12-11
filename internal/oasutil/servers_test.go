@@ -71,6 +71,18 @@ func TestParseServerUrl(t *testing.T) {
 					},
 				},
 			}},
+			{"accepts pattern with repetition braces", "https://{subdomain:[a-z]{2,5}}.example.com/{version:v[0-9]{1,2}}", &oasutil.ServerUrl{
+				Url:           "https://{subdomain:[a-z]{2,5}}.example.com/{version:v[0-9]{1,2}}",
+				UrlNormalized: "https://{subdomain}.example.com/{version}",
+				Variables: map[string]*openapi3.ServerVariable{
+					"subdomain": {
+						Default: oasutil.DefaultServerUrlPrefix + "1",
+					},
+					"version": {
+						Default: oasutil.DefaultServerUrlPrefix + "2",
+					},
+				},
+			}},
 		} {
 			t.Run(tCase.name, func(t *testing.T) {
 				res, err := oasutil.ParseServerUrl(tCase.input)

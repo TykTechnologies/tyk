@@ -130,11 +130,19 @@ func (p *serverUrlParser) extractValueBetweenBraces() (serverVariable, error) {
 
 	p.pos++
 	start := p.pos
+	// depth tracks braces nested in the pattern, e.g. {id:[0-9]{2}}, as gorilla/mux allows.
+	depth := 0
 
 	for p.pos < len(p.url) {
 		ch := p.url[p.pos]
 
 		switch {
+		case ch == openCurlyBrace && strings.Contains(p.url[start:p.pos], ":"):
+			depth++
+			p.pos++
+		case ch == closeCurlyBrace && depth > 0:
+			depth--
+			p.pos++
 		case ch == closeCurlyBrace && p.pos == start:
 			return serverVariable{}, ErrEmptyVariableName
 		case ch == closeCurlyBrace:
