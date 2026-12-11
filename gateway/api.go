@@ -1032,7 +1032,7 @@ func (gw *Gateway) handleAddKey(keyName, sessionString, orgId string, remoteTTL 
 		log.
 			WithError(err).
 			WithField("key", gw.obfuscateKey(keyName)).
-			Error("Failed to to get key TLL from management storage")
+			Error("Failed to get key TTL from management storage")
 		return
 	}
 
