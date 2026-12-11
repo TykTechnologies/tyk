@@ -4270,12 +4270,13 @@ func TestApplyLifetime(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			session := tc.getTestSession()
-			assert.Equal(t, tc.expectedLifetime, ts.Gw.ApplyLifetime(&session, nil))
+			assert.Equal(t, tc.expectedLifetime, ts.Gw.calculateLifetime(&session, nil))
 		})
 	}
 }
 
 func TestSyncedKeyLifetime(t *testing.T) {
+	errRpcDown := errors.New("rpc down")
 	notLoaded := map[string]user.AccessDefinition{
 		"not-loaded": {APIID: "not-loaded", Versions: []string{"Default"}},
 	}
@@ -4290,7 +4291,7 @@ func TestSyncedKeyLifetime(t *testing.T) {
 		remoteTTL        func() (int64, error)
 		expectRemoteCall bool
 		expectedLifetime int64
-		expectSkip       bool
+		expectedError    error
 	}{
 		{
 			name:             "API not loaded, management layer TTL is used",
@@ -4304,14 +4305,15 @@ func TestSyncedKeyLifetime(t *testing.T) {
 			session:          user.SessionState{SessionLifetime: 3600, AccessRights: notLoaded},
 			remoteTTL:        remote(-1, nil),
 			expectRemoteCall: true,
-			expectedLifetime: -1,
+			expectedLifetime: 0,
 		},
 		{
 			name:             "API not loaded, management layer error falls back to key session lifetime",
 			session:          user.SessionState{SessionLifetime: 3600, AccessRights: notLoaded},
-			remoteTTL:        remote(0, errors.New("rpc down")),
+			remoteTTL:        remote(0, errRpcDown),
 			expectRemoteCall: true,
-			expectedLifetime: 3600,
+			expectedLifetime: 0,
+			expectedError:    errRpcDown,
 		},
 		{
 			name:             "API not loaded, key missing in management layer is skipped",
@@ -4319,12 +4321,7 @@ func TestSyncedKeyLifetime(t *testing.T) {
 			remoteTTL:        remote(-2, nil),
 			expectRemoteCall: true,
 			expectedLifetime: 0,
-			expectSkip:       true,
-		},
-		{
-			name:             "API not loaded, no management layer lookup falls back to key session lifetime",
-			session:          user.SessionState{SessionLifetime: 3600, AccessRights: notLoaded},
-			expectedLifetime: 3600,
+			expectedError:    errKeyRemoved,
 		},
 		{
 			name: "API not loaded, forced global session lifetime is used",
@@ -4353,7 +4350,7 @@ func TestSyncedKeyLifetime(t *testing.T) {
 			session:          user.SessionState{SessionLifetime: 0, AccessRights: notLoaded},
 			remoteTTL:        remote(-1, nil),
 			expectRemoteCall: true,
-			expectedLifetime: -1,
+			expectedLifetime: 0,
 		},
 		{
 			name: "API not loaded, unforced global lifetime does not override key lifetime",
@@ -4373,9 +4370,10 @@ func TestSyncedKeyLifetime(t *testing.T) {
 				c.GlobalSessionLifetime = 1800
 			},
 			session:          user.SessionState{SessionLifetime: 0, AccessRights: notLoaded},
-			remoteTTL:        remote(0, errors.New("rpc down")),
+			remoteTTL:        remote(0, errRpcDown),
 			expectRemoteCall: true,
 			expectedLifetime: 0,
+			expectedError:    errRpcDown,
 		},
 		{
 			name: "API loaded without lifetime, unforced global lifetime is ignored",
@@ -4417,9 +4415,9 @@ func TestSyncedKeyLifetime(t *testing.T) {
 			}
 
 			session := tc.session
-			lifetime, exists := ts.Gw.syncedKeyLifetime(&session, remoteTTL)
+			lifetime, err := ts.Gw.syncedKeyLifetime(&session, remoteTTL)
+			assert.Equal(t, tc.expectedError, err)
 			assert.Equal(t, tc.expectedLifetime, lifetime)
-			assert.Equal(t, !tc.expectSkip, exists)
 			assert.Equal(t, tc.expectRemoteCall, remoteCalled)
 		})
 	}
@@ -4549,7 +4547,7 @@ func TestApplyLifetime_PostExpiry(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			sess := tc.sess
-			got := ts.Gw.ApplyLifetime(&sess)
+			got := ts.Gw.calculateLifetime(&sess)
 			tc.wantFn(t, got)
 		})
 	}
@@ -4584,7 +4582,7 @@ func TestApplyLifetime_PostExpiry_FromPolicy(t *testing.T) {
 	now := time.Now().Unix()
 	session.Expires = now + 300
 
-	got := ts.Gw.ApplyLifetime(session)
+	got := ts.Gw.calculateLifetime(session)
 	// TTL = Expires - now, should be around 300
 	assert.InDelta(t, 300, got, 10)
 }

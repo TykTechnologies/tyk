@@ -87,6 +87,7 @@ const (
 
 var (
 	ErrRequestMalformed = errors.New("request malformed")
+	errKeyRemoved       = errors.New("err key removed")
 )
 
 // apiModifyKeySuccess represents when a Key modification was successful
@@ -357,7 +358,7 @@ func (gw *Gateway) resetQuotaAndSaveSession(
 		gw.GlobalSessionManager.ResetQuota(keyName, session, isHashed) // io op
 	}
 
-	lifetime := gw.ApplyLifetime(session, specs...)
+	lifetime := gw.calculateLifetime(session, specs...)
 	return gw.GlobalSessionManager.UpdateSession(keyName, session, lifetime, isHashed)
 }
 
@@ -385,25 +386,49 @@ func (gw *Gateway) GetApiSpecsFromAccessRights(sess *user.SessionState) []*APISp
 	return apis
 }
 
-// ApplyLifetime calculates the lifetime for the key. It considers the access rights and the bigger lifetime will be used
-func (gw *Gateway) ApplyLifetime(sess *user.SessionState, specs ...*APISpec) int64 {
+// hasAtLeastOneApi checks if session has at least one active API persistent in storage
+func (gw *Gateway) hasAtLeastOneApi(sess *user.SessionState) bool {
+	if sess == nil {
+		return false
+	}
+
+	for apiID := range sess.AccessRights {
+		if spec := gw.getApiSpec(apiID); spec != nil {
+			return true
+		}
+	}
+
+	return false
+}
+
+// calculateLifetime calculates the lifetime for the key. It considers the access rights and the bigger lifetime will be used
+func (gw *Gateway) calculateLifetime(sess *user.SessionState, specs ...*APISpec) int64 {
 	var lifetime int64
 
 	if len(sess.AccessRights) > 0 {
 		specs = gw.GetApiSpecsFromAccessRights(sess)
 	}
 
+	cfg := gw.GetConfig()
+
 	for _, spec := range specs {
-		if spec != nil {
-			sessionLifeTime := sess.Lifetime(spec.GetSessionLifetimeRespectsKeyExpiration(), spec.SessionLifetime, gw.GetConfig().ForceGlobalSessionLifetime, gw.GetConfig().GlobalSessionLifetime)
-			// -1 means "never delete" (persist forever), which is the maximum possible lifetime
-			if sessionLifeTime == -1 {
-				return -1
-			}
-			// uses the greater lifetime
-			if sessionLifeTime > lifetime {
-				lifetime = sessionLifeTime
-			}
+		if spec == nil {
+			continue
+		}
+
+		sessionLifeTime := sess.Lifetime(
+			spec.GetSessionLifetimeRespectsKeyExpiration(),
+			spec.SessionLifetime,
+			cfg.ForceGlobalSessionLifetime,
+			cfg.GlobalSessionLifetime,
+		)
+		// -1 means "never delete" (persist forever), which is the maximum possible lifetime
+		if sessionLifeTime == -1 {
+			return -1
+		}
+		// uses the greater lifetime
+		if sessionLifeTime > lifetime {
+			lifetime = sessionLifeTime
 		}
 	}
 
@@ -958,29 +983,34 @@ func (gw *Gateway) feedKeyListingWorkers(c context.Context, keys []string, jobs 
 }
 
 // syncedKeyLifetime returns the lifetime of a synced key, using the management layer TTL when none of its APIs are loaded.
-// It returns false if the key no longer exists in the management layer.
-func (gw *Gateway) syncedKeyLifetime(sess *user.SessionState, remoteTTL func() (int64, error)) (int64, bool) {
-	if len(sess.AccessRights) == 0 || len(gw.GetApiSpecsFromAccessRights(sess)) > 0 {
-		return gw.ApplyLifetime(sess, nil), true
+func (gw *Gateway) syncedKeyLifetime(sess *user.SessionState, remoteTTL func() (int64, error)) (int64, error) {
+	const (
+		// -2 means that key does not exist
+		ttlKeyDoesNotExist = -2
+		// -1 means the key has no expiry in the management layer
+		ttlPersistent = -1
+	)
+
+	if gw.hasAtLeastOneApi(sess) {
+		return gw.calculateLifetime(sess, nil), nil
 	}
 
 	conf := gw.GetConfig()
-	if !conf.ForceGlobalSessionLifetime && remoteTTL != nil {
-		ttl, err := remoteTTL()
-		switch {
-		case err != nil:
-			log.Warning("Failed to get key TTL from management layer, using local session lifetime")
-			log.WithError(err).Debug("Management layer key TTL lookup error")
-		case ttl == -2:
-			// the key was removed from the management layer
-			return 0, false
-		case ttl > 0 || ttl == -1:
-			// -1 means the key has no expiry in the management layer
-			return ttl, true
-		}
+	if conf.ForceGlobalSessionLifetime {
+		return conf.GlobalSessionLifetime, nil
 	}
 
-	return sess.Lifetime(conf.SessionLifetimeRespectsKeyExpiration, 0, conf.ForceGlobalSessionLifetime, conf.GlobalSessionLifetime), true
+	switch ttl, err := remoteTTL(); {
+	case err != nil:
+		return 0, err
+	case ttl == ttlKeyDoesNotExist:
+		return 0, errKeyRemoved
+	default:
+		if ttl == ttlPersistent {
+			ttl = 0 // inform local (edge) storage that the key is persistent
+		}
+		return ttl, nil
+	}
 }
 
 func (gw *Gateway) handleAddKey(keyName, sessionString, orgId string, remoteTTL func() (int64, error)) {
@@ -996,11 +1026,16 @@ func (gw *Gateway) handleAddKey(keyName, sessionString, orgId string, remoteTTL 
 		return
 	}
 
-	lifetime, exists := gw.syncedKeyLifetime(sess, remoteTTL)
-	if !exists {
-		log.WithField("key", gw.obfuscateKey(keyName)).Debug("Key no longer exists in management layer, skipping update")
+	lifetime, err := gw.syncedKeyLifetime(sess, remoteTTL)
+	if err != nil {
+		// if network error occurs retry has to be scheduled... auto-recovery mechanism is needed
+		log.
+			WithError(err).
+			WithField("key", gw.obfuscateKey(keyName)).
+			Error("Failed to to get key TLL from management storage")
 		return
 	}
+
 	err = gw.GlobalSessionManager.UpdateSession(keyName, sess, lifetime, gw.GetConfig().HashKeys)
 	if err != nil {
 		log.WithFields(logrus.Fields{
