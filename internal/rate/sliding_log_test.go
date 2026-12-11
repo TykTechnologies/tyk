@@ -138,13 +138,14 @@ func (s *SlidingLogSuite) TestSuccessFlow() {
 	s.False(blocked)
 	s.Equal(Stats{Count: 1, Limit: 3, Remaining: 1, Reset: 0}, res)
 
-	// last slot: reset is a full period from now
+	// last slot: reset is when the oldest entry leaves the window; all hits
+	// here are microseconds apart, so that is just under a full period
 	res, blocked, err = rl.Do(s.ctx(), s.key, 3, 10)
 	s.Require().NoError(err)
 	s.False(blocked)
 	s.Equal(2, res.Count)
 	s.Equal(0, res.Remaining)
-	s.Equal(10*time.Second, res.Reset)
+	s.InDelta(10, res.Reset.Seconds(), .1)
 
 	// over the limit: reset is when the oldest of the last 3 entries leaves the window
 	res, blocked, err = rl.Do(s.ctx(), s.key, 3, 10)
@@ -192,6 +193,65 @@ func (s *SlidingLogSuite) TestTwoNodes() {
 	s.Equal(4, res.Count)
 	s.Equal(0, res.Remaining)
 	s.InDelta(6, res.Reset.Seconds(), .1, "blocked hit is logged too, so the slot frees with the 4m54s old entry")
+}
+
+// TestResetOnLastSlot covers TT-19572: the hit that takes the last slot reports
+// the reset of the oldest entry in the window, not a full period from now, so
+// X-RateLimit-Reset never moves backwards on the 429 that follows.
+func (s *SlidingLogSuite) TestResetOnLastSlot() {
+	const limit, per = int64(5), int64(60)
+
+	now := s.redisNow()
+	s.seed(
+		now.Add(-20*time.Second), // hit 1
+		now.Add(-15*time.Second), // hit 2
+		now.Add(-10*time.Second), // hit 3
+		now.Add(-5*time.Second),  // hit 4
+	)
+
+	rl := NewSlidingLogRedis(s.db, blockAtLimit)
+	resetAt := func(res Stats) time.Time { return s.redisNow().Add(res.Reset) }
+
+	// hit 5 takes the last slot: it frees when hit 1 leaves the window
+	res, blocked, err := rl.Do(s.ctx(), s.key, limit, per)
+	s.Require().NoError(err)
+	s.False(blocked)
+	s.Equal(4, res.Count)
+	s.Equal(0, res.Remaining)
+	s.InDelta(40, res.Reset.Seconds(), .1, "hit 1 + 60s")
+	lastAllowed := resetAt(res)
+
+	// hit 6 is blocked and logged: the slot after it frees when hit 2 leaves
+	res, blocked, err = rl.Do(s.ctx(), s.key, limit, per)
+	s.Require().NoError(err)
+	s.True(blocked)
+	s.Equal(0, res.Remaining)
+	s.InDelta(45, res.Reset.Seconds(), .1, "hit 2 + 60s")
+	firstBlocked := resetAt(res)
+	s.False(firstBlocked.Before(lastAllowed), "reset moved backwards on the first 429")
+
+	// further blocked hits never move the reset backwards
+	prev := firstBlocked
+	for i := 0; i < 3; i++ {
+		res, blocked, err = rl.Do(s.ctx(), s.key, limit, per)
+		s.Require().NoError(err)
+		s.True(blocked)
+		next := resetAt(res)
+		s.False(next.Before(prev), "reset moved backwards on blocked hit %d", i+7)
+		prev = next
+	}
+}
+
+// TestResetOnLastSlotLimitOne checks a limit of 1: the only hit in the window is
+// the current one, so the reset stays a full period from now.
+func (s *SlidingLogSuite) TestResetOnLastSlotLimitOne() {
+	rl := NewSlidingLogRedis(s.db, blockAtLimit)
+
+	res, blocked, err := rl.Do(s.ctx(), s.key, 1, 10)
+	s.Require().NoError(err)
+	s.False(blocked)
+	s.Equal(0, res.Remaining)
+	s.InDelta(10, res.Reset.Seconds(), .1)
 }
 
 // TestScriptErrorBlocks checks that a failing script blocks and surfaces the error.

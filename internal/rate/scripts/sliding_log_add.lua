@@ -56,8 +56,13 @@ if remaining < 0 then
 	remaining = 0
 end
 
+-- The next slot frees when the oldest of the last max_allowed entries leaves
+-- the window. Look it up whenever remaining is 0, the last allowed hit included:
+-- the gateway only reports a reset then, and falling back to now on the last
+-- allowed hit made X-RateLimit-Reset jump backwards on the following 429.
+-- The current hit is already in the set, and blocked hits are logged too.
 local earliest_next = now_str
-if count >= max_allowed then
+if remaining == 0 then
 	local oldest = redis.call("ZRANGE", key, -max_allowed, -max_allowed)
 	if #oldest > 0 then
 		earliest_next = oldest[1]
