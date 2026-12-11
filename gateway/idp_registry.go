@@ -38,6 +38,8 @@ type IdP struct {
 // ScopeMapping is the value type of IdP.APIMappings; the map key is the api_id.
 type ScopeMapping struct {
 	ScopeToPolicy map[string]string `json:"scope_to_policy"`
+	// DefaultPolicies apply to this IdP's tokens for this API when the API definition sets none.
+	DefaultPolicies []string `json:"default_policies,omitempty"`
 }
 
 // idpFeedEnvelope is the NodeResponseOK wrapper the dashboard /system/clientidps
@@ -49,14 +51,16 @@ type idpFeedEnvelope struct {
 }
 
 // Binding is the reverse-index value: the registry maps an api_id to the set of
-// IdPs bound to it, each carrying that API's scope_to_policy overrides.
+// IdPs bound to it, each carrying that API's scope_to_policy overrides and default
+// policies.
 //
 // A binding is self-contained: the owning Organisation, issuer and JWKS URI are
 // copied from the one IdP record it was built from, so the key, issuer and
 // scope mapping used for a request can never come from different records, even
 // when two Organisations share a client_idp_id.
 type Binding struct {
-	ScopeToPolicy map[string]string
+	ScopeToPolicy   map[string]string
+	DefaultPolicies []string
 	// OrgID is the Organisation owning both the IdP and the bound API.
 	OrgID   string
 	IdPID   string
@@ -188,12 +192,13 @@ func (r *IdPRegistry) rebuild(idps []IdP) {
 				continue
 			}
 			bindingsByAPI[apiID] = append(bindingsByAPI[apiID], Binding{
-				OrgID:          idp.OrgID,
-				IdPID:          idp.ID,
-				Issuer:         idp.Issuer,
-				JWKSURI:        idp.JWKSURI,
-				ScopeToPolicy:  sm.ScopeToPolicy,
-				ScopeClaimName: idp.ScopeClaimName,
+				OrgID:           idp.OrgID,
+				IdPID:           idp.ID,
+				Issuer:          idp.Issuer,
+				JWKSURI:         idp.JWKSURI,
+				ScopeToPolicy:   sm.ScopeToPolicy,
+				DefaultPolicies: sm.DefaultPolicies,
+				ScopeClaimName:  idp.ScopeClaimName,
 			})
 			indexed = true
 		}
