@@ -107,6 +107,12 @@ func (m *CertificateCheckMW) ProcessRequest(w http.ResponseWriter, r *http.Reque
 		return nil, http.StatusOK
 	}
 
+	// An aggregator's in-process call has no TLS connection; the aggregator
+	// has already authenticated the caller.
+	if isTrustedMCPAggregatorLoop(m.Gw, m.Spec, r) {
+		return nil, http.StatusOK
+	}
+
 	if m.Spec.UseMutualTLSAuth {
 		certIDs := append(m.Spec.ClientCertificates, m.Spec.GlobalConfig.Security.Certificates.API...)
 		apiCerts := m.Gw.CertificateManager.List(certIDs, certs.CertificatePublic)
