@@ -268,7 +268,7 @@ func TestJWTClaimsOnly_Detection(t *testing.T) {
 				scopeMap = scopeToPolicyMapForRequest(spec.GetScopeToPolicyMapping(), nil)
 			}
 
-			assert.Equal(t, tc.expected, mw.claimsOnlyMode(scopeMap))
+			assert.Equal(t, tc.expected, mw.claimsOnlyMode(scopeMap, spec.JWTDefaultPolicies))
 		})
 	}
 
@@ -277,7 +277,7 @@ func TestJWTClaimsOnly_Detection(t *testing.T) {
 		spec.IsOAS = false
 		mw := &JWTMiddleware{BaseMiddleware: &BaseMiddleware{Spec: spec}}
 
-		assert.False(t, mw.claimsOnlyMode(nil))
+		assert.False(t, mw.claimsOnlyMode(nil, spec.JWTDefaultPolicies))
 	})
 }
 

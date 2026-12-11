@@ -924,7 +924,7 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 	binding := ctxGetMatchedBinding(r)
 	scopeMap := scopeToPolicyMapForRequest(k.Spec.GetScopeToPolicyMapping(), binding)
 	defaultPolicies := defaultPoliciesForRequest(k.Spec.JWTDefaultPolicies, binding)
-	claimsOnly := k.claimsOnlyMode(scopeMap)
+	claimsOnly := k.claimsOnlyMode(scopeMap, defaultPolicies)
 
 	// Generate a virtual token
 	data := []byte(baseFieldData)
@@ -1244,8 +1244,8 @@ const claimsOnlySessionLifetime int64 = 3600
 // for this request: a Tyk OAS API without any policy source (base policy claim,
 // client ID base field, default policies, scope claim, effective scope-to-policy
 // mapping) and with at least one custom claim rule that restricts access.
-func (k *JWTMiddleware) claimsOnlyMode(scopeMap map[string]string) bool {
-	if !k.Spec.IsOAS || len(scopeMap) > 0 || len(k.Spec.JWTDefaultPolicies) > 0 ||
+func (k *JWTMiddleware) claimsOnlyMode(scopeMap map[string]string, defaultPolicies []string) bool {
+	if !k.Spec.IsOAS || len(scopeMap) > 0 || len(defaultPolicies) > 0 ||
 		k.Spec.JWTPolicyFieldName != "" || k.Spec.JWTClientIDBaseField != "" ||
 		k.Spec.GetScopeClaimName() != "" {
 		return false

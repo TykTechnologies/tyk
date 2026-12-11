@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/internal/uuid"
 	"github.com/TykTechnologies/tyk/test"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -212,7 +214,7 @@ func TestIdPRegistry_JWT_RegistryDefaultPolicies(t *testing.T) {
 			loadRegistryJWTAPI(ts, tc.apiDefaults, tc.apiScopes)
 			ts.Gw.idpRegistry.rebuild([]IdP{registryDefaultsIdP("idp-1", registryDefaultsIssuer, tc.idpScopes, tc.mapping)})
 
-			userID := uniqueUserID(t)
+			userID := uuid.New()
 
 			_, _ = ts.Run(t, test.TestCase{
 				Path:    registryDefaultsPath,
@@ -240,7 +242,7 @@ func TestIdPRegistry_JWT_DefaultPoliciesPerIdP(t *testing.T) {
 	})
 
 	for issuer, want := range map[string]string{"partner-issuer": polA, "internal-issuer": polD} {
-		userID := uniqueUserID(t) + issuer
+		userID := uuid.New()
 
 		_, _ = ts.Run(t, test.TestCase{
 			Path:    registryDefaultsPath,
@@ -257,7 +259,7 @@ func TestIdPRegistry_JWT_RegistryDefaultsChangeUpdatesSession(t *testing.T) {
 	defer ts.Close()
 
 	polA, polD := registryDefaultsPolicy(ts), registryDefaultsPolicy(ts)
-	userID := uniqueUserID(t)
+	userID := uuid.New()
 	call := test.TestCase{
 		Path:    registryDefaultsPath,
 		Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, userID, nil)},
@@ -303,7 +305,7 @@ func TestIdPRegistry_JWT_UnresolvableDefaultPolicy(t *testing.T) {
 
 		resp, err := ts.Run(t, test.TestCase{
 			Path:    registryDefaultsPath,
-			Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, uniqueUserID(t), nil)},
+			Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, uuid.New(), nil)},
 		})
 		require.NoError(t, err)
 
@@ -315,6 +317,37 @@ func TestIdPRegistry_JWT_UnresolvableDefaultPolicy(t *testing.T) {
 
 	assert.NotEqual(t, http.StatusOK, fromAPIDefinition)
 	assert.Equal(t, fromAPIDefinition, fromRegistry)
+}
+
+func TestIdPRegistry_JWT_OASRegistryDefaultsNotClaimsOnly(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	polA := registryDefaultsPolicy(ts)
+
+	spec := buildJWTTestAPI(registryDefaultsAPIID, true, func(jwtConf *oas.JWT) {
+		jwtConf.Source = ""
+		jwtConf.CustomClaimValidation = blockingClaimRule("trusted-client")
+	})
+	spec.Proxy.ListenPath = registryDefaultsPath
+	ts.Gw.LoadAPI(spec)
+	ts.Gw.idpRegistry.rebuild([]IdP{
+		registryDefaultsIdP("idp-1", registryDefaultsIssuer, "", ScopeMapping{DefaultPolicies: []string{polA}}),
+	})
+
+	userID := uuid.New()
+
+	_, _ = ts.Run(t, test.TestCase{
+		Path: registryDefaultsPath,
+		Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, userID,
+			jwt.MapClaims{"client_id": "trusted-client"})},
+		Code: http.StatusOK,
+	})
+
+	assert.Equal(t, []string{polA}, sessionPolicyIDs(ts, userID))
+
+	_, claimsOnlySession := ts.storedSession(ts.claimsOnlySessionID(registryDefaultsAPIID, userID))
+	assert.False(t, claimsOnlySession)
 }
 
 func registryDefaultsPolicy(ts *Test) string {
@@ -363,12 +396,6 @@ func registryDefaultsToken(issuer, userID string, claims jwt.MapClaims) string {
 			tokenClaims[name] = value
 		}
 	})
-}
-
-func uniqueUserID(t *testing.T) string {
-	t.Helper()
-
-	return fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
 }
 
 func sessionPolicyIDs(ts *Test, userID string) []string {
