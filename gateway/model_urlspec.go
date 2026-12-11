@@ -229,13 +229,6 @@ func (u *URLSpec) modeSpecificSpec(mode URLStatus) (interface{}, bool) {
 	}
 }
 
-// internalMatchesMethod reports whether an internal endpoint applies to method.
-// An internal endpoint with no method applies to every method, as an empty
-// method does for the ignored, allow and block lists.
-func (u *URLSpec) internalMatchesMethod(method string) bool {
-	return u.Internal.Method == "" || u.Internal.Method == method
-}
-
 // matchesMethod checks if the given method matches the method required by the URLSpec for the current status.
 func (u *URLSpec) matchesMethod(method string) bool {
 	switch u.Status {
@@ -274,7 +267,7 @@ func (u *URLSpec) matchesMethod(method string) bool {
 	case ValidateJSONRequest:
 		return method == u.ValidatePathMeta.Method
 	case Internal:
-		return u.internalMatchesMethod(method)
+		return method == u.Internal.Method
 	case GoPlugin:
 		return method == u.GoPluginMeta.Meta.Method
 	case PersistGraphQL:
