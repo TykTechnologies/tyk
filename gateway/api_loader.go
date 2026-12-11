@@ -898,8 +898,11 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if d.SH.Spec.target.Scheme == "tyk" {
 		// Paired proxies hand their session to the synthetic adapter, which
-		// derives the MCP session owner from it.
-		if !d.SH.Spec.IsPairedMCPAdapterProxy() {
+		// derives the MCP session owner from it. The aggregator's loop trust
+		// ends at the member: only the session is handed over.
+		if d.SH.Spec.IsPairedMCPAdapterProxy() {
+			ctxSetMCPAggregatorLoopTrust(r, nil)
+		} else {
 			endMCPAggregatorLoopSession(r)
 		}
 		handler, targetSpec, found := d.Gw.findInternalHTTPHandlerForLoop(d.SH.Spec.target.Host, d.SH.Spec, r)
