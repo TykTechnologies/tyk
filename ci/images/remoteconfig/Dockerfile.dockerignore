@@ -1,0 +1,8 @@
+# Used by BuildKit for ci/images/remoteconfig/Dockerfile only.
+.git
+.github
+coverage
+dist
+tyk
+test/goplugins/*.so
+**/*.so
