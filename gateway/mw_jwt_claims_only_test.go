@@ -718,3 +718,34 @@ func TestJWTClaimsOnly_SessionLifetimeIsBounded(t *testing.T) {
 		assert.LessOrEqual(t, ttl, claimsOnlySessionLifetime)
 	})
 }
+
+func TestJWTClaimsOnly_RegistryDefaultPoliciesNotClaimsOnly(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	polA := registryDefaultsPolicy(ts)
+
+	spec := buildJWTTestAPI(registryDefaultsAPIID, true, func(jwtConf *oas.JWT) {
+		jwtConf.Source = ""
+		jwtConf.CustomClaimValidation = blockingClaimRule("trusted-client")
+	})
+	spec.Proxy.ListenPath = registryDefaultsPath
+	ts.Gw.LoadAPI(spec)
+	ts.Gw.idpRegistry.rebuild([]IdP{
+		registryDefaultsIdP("idp-1", registryDefaultsIssuer, "", ScopeMapping{DefaultPolicies: []string{polA}}),
+	})
+
+	userID := uuid.New()
+
+	_, _ = ts.Run(t, test.TestCase{
+		Path: registryDefaultsPath,
+		Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, userID,
+			jwt.MapClaims{"client_id": "trusted-client"})},
+		Code: http.StatusOK,
+	})
+
+	assert.Equal(t, []string{polA}, sessionPolicyIDs(ts, userID))
+
+	_, claimsOnlySession := ts.storedSession(ts.claimsOnlySessionID(registryDefaultsAPIID, userID))
+	assert.False(t, claimsOnlySession)
+}
