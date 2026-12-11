@@ -268,7 +268,7 @@ func TestJWTClaimsOnly_Detection(t *testing.T) {
 				scopeMap = scopeToPolicyMapForRequest(spec.GetScopeToPolicyMapping(), nil)
 			}
 
-			assert.Equal(t, tc.expected, mw.claimsOnlyMode(scopeMap))
+			assert.Equal(t, tc.expected, mw.claimsOnlyMode(scopeMap, spec.JWTDefaultPolicies))
 		})
 	}
 
@@ -277,7 +277,7 @@ func TestJWTClaimsOnly_Detection(t *testing.T) {
 		spec.IsOAS = false
 		mw := &JWTMiddleware{BaseMiddleware: &BaseMiddleware{Spec: spec}}
 
-		assert.False(t, mw.claimsOnlyMode(nil))
+		assert.False(t, mw.claimsOnlyMode(nil, spec.JWTDefaultPolicies))
 	})
 }
 
@@ -717,4 +717,35 @@ func TestJWTClaimsOnly_SessionLifetimeIsBounded(t *testing.T) {
 		assert.Greater(t, ttl, int64(0))
 		assert.LessOrEqual(t, ttl, claimsOnlySessionLifetime)
 	})
+}
+
+func TestJWTClaimsOnly_RegistryDefaultPoliciesNotClaimsOnly(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	polA := registryDefaultsPolicy(ts)
+
+	spec := buildJWTTestAPI(registryDefaultsAPIID, true, func(jwtConf *oas.JWT) {
+		jwtConf.Source = ""
+		jwtConf.CustomClaimValidation = blockingClaimRule("trusted-client")
+	})
+	spec.Proxy.ListenPath = registryDefaultsPath
+	ts.Gw.LoadAPI(spec)
+	ts.Gw.idpRegistry.rebuild([]IdP{
+		registryDefaultsIdP("idp-1", registryDefaultsIssuer, "", ScopeMapping{DefaultPolicies: []string{polA}}),
+	})
+
+	userID := uuid.New()
+
+	_, _ = ts.Run(t, test.TestCase{
+		Path: registryDefaultsPath,
+		Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, userID,
+			jwt.MapClaims{"client_id": "trusted-client"})},
+		Code: http.StatusOK,
+	})
+
+	assert.Equal(t, []string{polA}, sessionPolicyIDs(ts, userID))
+
+	_, claimsOnlySession := ts.storedSession(ts.claimsOnlySessionID(registryDefaultsAPIID, userID))
+	assert.False(t, claimsOnlySession)
 }
