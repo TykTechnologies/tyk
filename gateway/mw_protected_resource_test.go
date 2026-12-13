@@ -823,6 +823,62 @@ func TestJWTMiddleware_PRM_MissingAuth_Returns401(t *testing.T) {
 	})
 }
 
+// TestJWTMiddleware_PRM_InvalidToken_Returns401 covers tokens that cannot be
+// parsed or verified. On a PRM-enabled API they must 401 with an RFC 6750
+// invalid_token challenge so MCP clients re-authenticate; without PRM the
+// legacy 403 is kept.
+func TestJWTMiddleware_PRM_InvalidToken_Returns401(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	prm := &oas.ProtectedResourceMetadata{
+		Enabled:              true,
+		Resource:             "https://api.example.com",
+		AuthorizationServers: []string{"https://auth.example.com"},
+	}
+	prmDoc := jwtPRMOAS("/jwt-prm-invalid/", prm)
+	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.UseKeylessAccess = false
+		spec.EnableJWT = true
+		spec.JWTSigningMethod = HMACSign
+		spec.Proxy.ListenPath = "/jwt-prm-invalid/"
+		spec.IsOAS = true
+		spec.OAS = prmDoc
+	}, func(spec *APISpec) {
+		spec.UseKeylessAccess = false
+		spec.EnableJWT = true
+		spec.JWTSigningMethod = HMACSign
+		spec.Proxy.ListenPath = "/jwt-noprm-invalid/"
+	})
+
+	for name, token := range map[string]string{
+		"malformed token":        "not-a-token",
+		"unexpected signing alg": CreateJWKToken(),
+	} {
+		t.Run(name+" with PRM returns 401 invalid_token", func(t *testing.T) {
+			resp, _ := ts.Run(t, test.TestCase{
+				Method:  http.MethodGet,
+				Path:    "/jwt-prm-invalid/test",
+				Headers: map[string]string{"Authorization": "Bearer " + token},
+				Code:    http.StatusUnauthorized,
+			})
+			wwwAuth := resp.Header.Get(header.WWWAuthenticate)
+			assert.Contains(t, wwwAuth, `error="invalid_token"`)
+			assert.Contains(t, wwwAuth, `resource_metadata=`)
+		})
+
+		t.Run(name+" without PRM keeps 403", func(t *testing.T) {
+			resp, _ := ts.Run(t, test.TestCase{
+				Method:  http.MethodGet,
+				Path:    "/jwt-noprm-invalid/test",
+				Headers: map[string]string{"Authorization": "Bearer " + token},
+				Code:    http.StatusForbidden,
+			})
+			assert.Empty(t, resp.Header.Get(header.WWWAuthenticate))
+		})
+	}
+}
+
 // TestJWTMiddleware_MissingAuth_NoPRM_KeepsLegacy400 is a backward-compatibility
 // regression guard. The 400 -> 401 change on missing auth is gated
 // on PRM being enabled; a JWT API without PRM must keep returning the historic
