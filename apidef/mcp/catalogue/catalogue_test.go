@@ -21,7 +21,9 @@ type fakeMCPUpstream struct {
 	t     *testing.T
 	mu    sync.Mutex
 	pages [][]string
-	sse   bool
+	// details adds fields to the tools/list entry of the named tool.
+	details map[string]map[string]any
+	sse     bool
 	// contentType replaces the event-stream Content-Type when set.
 	contentType string
 	session     string
@@ -92,7 +94,11 @@ func (f *fakeMCPUpstream) toolsListPage(cursor string) (map[string]any, error) {
 	}
 	tools := make([]map[string]any, 0, len(f.pages[page]))
 	for _, name := range f.pages[page] {
-		tools = append(tools, map[string]any{"name": name, "inputSchema": map[string]any{"type": "object"}})
+		tool := map[string]any{"name": name, "inputSchema": map[string]any{"type": "object"}}
+		for k, v := range f.details[name] {
+			tool[k] = v
+		}
+		tools = append(tools, tool)
 	}
 	res := map[string]any{"tools": tools}
 	if page+1 < len(f.pages) {
@@ -174,6 +180,41 @@ func TestFetchToolNames(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "repeated")
 	})
+}
+
+func TestFetchTools(t *testing.T) {
+	t.Parallel()
+
+	upstream := &fakeMCPUpstream{
+		t:     t,
+		pages: [][]string{{"create_issue"}, {"delete_repo"}},
+		details: map[string]map[string]any{
+			"create_issue": {"description": "Create an issue"},
+			"delete_repo": {
+				"description": "Delete a repository",
+				"annotations": map[string]any{"title": "Delete", "destructiveHint": true, "readOnlyHint": false},
+			},
+		},
+	}
+	server := httptest.NewServer(upstream)
+	t.Cleanup(server.Close)
+
+	tools, err := FetchTools(context.Background(), server.Client(), server.URL, nil)
+	require.NoError(t, err)
+	require.Len(t, tools, 2)
+
+	assert.Equal(t, "create_issue", tools[0].Name)
+	assert.Equal(t, "Create an issue", tools[0].Description)
+	assert.Nil(t, tools[0].Annotations)
+	assert.JSONEq(t, `{"type":"object"}`, string(tools[0].InputSchema))
+
+	assert.Equal(t, "delete_repo", tools[1].Name)
+	assert.Equal(t, "Delete a repository", tools[1].Description)
+	assert.JSONEq(t, `{"title":"Delete","destructiveHint":true,"readOnlyHint":false}`, string(tools[1].Annotations))
+
+	encoded, err := json.Marshal(tools[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"name":"create_issue","description":"Create an issue","inputSchema":{"type":"object"}}`, string(encoded))
 }
 
 // repeatedCursorHandler initializes through upstream and then answers every
