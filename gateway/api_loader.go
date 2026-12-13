@@ -35,6 +35,7 @@ import (
 	"github.com/TykTechnologies/tyk/internal/httpctx"
 	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
+	"github.com/TykTechnologies/tyk/internal/middleware"
 	"github.com/TykTechnologies/tyk/internal/otel"
 	"github.com/TykTechnologies/tyk/internal/service/newrelic"
 )
@@ -1109,12 +1110,19 @@ func (gw *Gateway) registerMCPPRMSuffixRoutes(spec *APISpec, router *mux.Router)
 	if spec == nil || !spec.IsMCPManaged() {
 		return
 	}
-	prm := spec.GetPRMConfig()
-	if prm == nil {
+	if !spec.IsPRMEnabled() {
 		return
 	}
+	// The oauth2 scheme's block wins over the deprecated top-level one,
+	// matching PRMMiddleware.
+	var mirror bool
+	if _, oauth2PRM := spec.GetOAuth2PRMConfig(); oauth2PRM != nil {
+		mirror = oauth2PRM.IsMirrorMode(spec.IsMCPManaged())
+	} else {
+		mirror = spec.GetPRMConfig().IsMirrorMode(spec.IsMCPManaged())
+	}
 	brokerEnabled := spec.MCP != nil && spec.MCP.OAuthBroker != nil && spec.MCP.OAuthBroker.Enabled
-	if brokerEnabled && prm.IsMirrorMode(spec.IsMCPManaged()) {
+	if brokerEnabled && mirror {
 		gw.registerMCPASBrokerRoutes(spec, router)
 	}
 
@@ -1138,7 +1146,7 @@ func (gw *Gateway) registerMCPPRMSuffixRoutes(spec *APISpec, router *mux.Router)
 	// request with `invalid_target` because mcp-remote sends the
 	// gateway URL as the resource (per the mirrored PRM doc) but the
 	// upstream AS only knows the upstream URL.
-	if prm.IsMirrorMode(spec.IsMCPManaged()) && !brokerEnabled {
+	if mirror && !brokerEnabled {
 		gw.registerMCPASProxyRoutes(spec, router)
 	}
 }
@@ -1191,7 +1199,16 @@ func (gw *Gateway) registerMCPASProxyRoutes(spec *APISpec, router *mux.Router) {
 func (gw *Gateway) mcpPRMSuffixHandler(spec *APISpec) http.HandlerFunc {
 	mw := &PRMMiddleware{BaseMiddleware: &BaseMiddleware{Spec: spec, Gw: gw}}
 	prm := spec.GetPRMConfig()
+	name, oauth2PRM := spec.GetOAuth2PRMConfig()
 	return func(w http.ResponseWriter, r *http.Request) {
+		// The oauth2 scheme's block wins over the deprecated one, as in
+		// PRMMiddleware.ProcessRequest.
+		if oauth2PRM != nil {
+			if _, code := mw.serveOAuth2PRM(w, r, name, oauth2PRM); code != middleware.StatusRespond {
+				http.Error(w, "upstream PRM unavailable", http.StatusBadGateway)
+			}
+			return
+		}
 		// Reuse the mirror serving path directly. For static-mode APIs we
 		// fall back to assembling from the configured fields.
 		if prm == nil {
