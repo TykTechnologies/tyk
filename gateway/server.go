@@ -122,6 +122,10 @@ type Gateway struct {
 	configMu          sync.Mutex
 	configViewerCache *configViewerCache
 
+	// remoteConfig backs the test-only /tyk/remote_config endpoint. It is an
+	// empty struct unless the binary is built with the remoteconfig tag.
+	remoteConfig remoteConfigState
+
 	kvResolvers []func() error
 
 	ctx context.Context
@@ -1017,6 +1021,9 @@ func (gw *Gateway) loadControlAPIEndpoints(muxer *mux.Router) {
 
 	r.HandleFunc("/schema", gw.schemaHandler).Methods(http.MethodGet)
 
+	// Test-only; a no-op unless built with the remoteconfig tag.
+	gw.loadRemoteConfigEndpoints(r)
+
 	mainLog.Debug("Loaded API Endpoints")
 }
 
@@ -1864,6 +1871,10 @@ func (gw *Gateway) initSystem() error {
 
 		gw.kvRegistry = reg
 		gw.kvResolver = resolver.NewResolver(gw.kvRegistry)
+
+		// Test-only: apply persisted remote config overrides on top of file
+		// and env. A no-op unless built with the remoteconfig tag.
+		gwConfig = gw.remoteConfigStartup(gwConfig)
 
 		// Compile error override regex patterns and build indexed lookup
 		// Compilation failures are logged as warnings and those rules are skipped
