@@ -17,19 +17,38 @@ permissions:
 jobs:
   visor:
     runs-on: ubuntu-latest
+    env:
+      VISOR_PROVIDER: ${{ vars.VISOR_PROVIDER || 'bedrock' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Check Visor Bedrock credentials
+      - name: Check Visor provider settings
         id: visor_key
         if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        shell: bash
         env:
-          AWS_BEDROCK_API_KEY: ${{ secrets.VISOR_BEDROCK_API_KEY }}
+          HAS_KEY: >-
+            ${{ (env.VISOR_PROVIDER == 'bedrock' && secrets.VISOR_BEDROCK_API_KEY != '') ||
+                (env.VISOR_PROVIDER == 'fireworks' && secrets.FIREWORKS_API_KEY != '') ||
+                (env.VISOR_PROVIDER == 'google' && secrets.GOOGLE_API_KEY != '') ||
+                (env.VISOR_PROVIDER == 'openai' && secrets.VISOR_OPENAI_API_KEY != '') }}
+          MODEL: >-
+            ${{ (env.VISOR_PROVIDER == 'bedrock' && (vars.VISOR_BEDROCK_MODEL || 'us.amazon.ergo-1.0')) ||
+                (env.VISOR_PROVIDER == 'fireworks' && vars.VISOR_FIREWORKS_MODEL) ||
+                (env.VISOR_PROVIDER == 'google' && vars.VISOR_GOOGLE_MODEL) ||
+                (env.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_MODEL) || '' }}
         run: |
-          if [ -z "$AWS_BEDROCK_API_KEY" ]; then
-            echo "::error::Visor review unavailable. VISOR_BEDROCK_API_KEY is missing."
+          set -euo pipefail
+          case "$VISOR_PROVIDER" in
+            fireworks) provider=openai ;;
+            bedrock|google|openai) provider=$VISOR_PROVIDER ;;
+            *) echo "::error::Unsupported VISOR_PROVIDER"; exit 1 ;;
+          esac
+          if [[ "$HAS_KEY" != true || ! "$MODEL" =~ ^[[:graph:]]+$ ]]; then
+            echo "::error::Set the API key and VISOR_${VISOR_PROVIDER^^}_MODEL for $VISOR_PROVIDER"
             exit 1
           fi
+          printf 'provider=%s\nmodel=%s\n' "$provider" "$MODEL" >> "$GITHUB_OUTPUT"
       - name: Install verified Probe search binary
         if: steps.visor_key.outcome == 'success'
         id: probe
@@ -49,19 +68,30 @@ jobs:
           tar -xzf "$dir/probe.tar.gz" -C "$dir" --strip-components=1 "$asset/probe"
           "$dir/probe" --version
           echo "path=$dir/probe" >> "$GITHUB_OUTPUT"
-      - uses: probelabs/visor@420eb6e5763bdef80c4e046867496672b9b70ae6 # Amazon Ergo support
+      - uses: probelabs/visor@f364beca01abf53935a613bbe715d080d0d866c7 # Amazon Ergo support
         if: steps.probe.outcome == 'success'
         timeout-minutes: 15
         with:
-          ai-provider: bedrock
-          ai-model: us.amazon.ergo-1.0
+          ai-provider: ${{ steps.visor_key.outputs.provider }}
+          ai-model: ${{ steps.visor_key.outputs.model }}
+          fail-on-api-error: 'true'
           app-id: ${{ secrets.PROBE_APP_ID }}
           private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
           installation-id: ${{ secrets.PROBE_APP_INSTALLATION_ID }}
         env:
-          AWS_BEDROCK_API_KEY: ${{ secrets.VISOR_BEDROCK_API_KEY }}
+          AWS_BEDROCK_API_KEY: ${{ env.VISOR_PROVIDER == 'bedrock' && secrets.VISOR_BEDROCK_API_KEY || '' }}
+          GOOGLE_API_KEY: ${{ env.VISOR_PROVIDER == 'google' && secrets.GOOGLE_API_KEY || '' }}
+          GOOGLE_API_URL: ${{ env.VISOR_PROVIDER == 'google' && (vars.VISOR_GOOGLE_API_URL || secrets.GOOGLE_API_URL) || '' }}
+          OPENAI_API_KEY: >-
+            ${{ (env.VISOR_PROVIDER == 'fireworks' && secrets.FIREWORKS_API_KEY) ||
+                (env.VISOR_PROVIDER == 'openai' && secrets.VISOR_OPENAI_API_KEY) || '' }}
+          OPENAI_API_URL: >-
+            ${{ (env.VISOR_PROVIDER == 'fireworks' && 'https://api.fireworks.ai/inference/v1') ||
+                (env.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_API_URL) || '' }}
           PROBE_PATH: ${{ steps.probe.outputs.path }}
-          AWS_REGION: us-west-2
-          MODEL_NAME: us.amazon.ergo-1.0
+          AWS_REGION: ${{ vars.VISOR_AWS_REGION || 'us-west-2' }}
+          FORCE_PROVIDER: ${{ steps.visor_key.outputs.provider }}
+          MODEL_NAME: ${{ steps.visor_key.outputs.model }}
+          VISOR_LOCAL_SEARCH_ONLY: 'true'
           DISABLE_FALLBACK: '1'
           MAX_TOOL_ITERATIONS: '8'
