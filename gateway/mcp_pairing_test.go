@@ -153,7 +153,11 @@ func TestDeriveMCPAdapterCatalogue_SkipsStaleOverrideAndLogsWarning(t *testing.T
 
 func TestBuildAdapterSpec_ReusesSDKAdapterAndUpdatesTools(t *testing.T) {
 	rest := restSourceSpec("rest-1", "org-1", true)
-	proxy := pairedMCPProxySpec("proxy-1", "org-1", "rest-1", nil)
+	proxy := pairedMCPProxySpec("proxy-1", "org-1", "rest-1", &oas.TykMCPServer{
+		Primitives: []oas.TykMCPServerPrimitive{
+			{Source: oas.TykMCPServerSource{OperationID: "list_orders"}, Allow: boolPtr(true)},
+		},
+	})
 
 	first, err := buildMCPAdapterSpec(rest, []*APISpec{proxy}, nil)
 	require.NoError(t, err)

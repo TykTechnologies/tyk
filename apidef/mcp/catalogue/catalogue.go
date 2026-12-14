@@ -24,7 +24,30 @@ const (
 	sessionCloseTimeout = 2 * time.Second
 )
 
-// FetchToolNames lists every tool name an MCP server exposes over
+// Tool is one entry of an MCP server's tools/list result. Annotations and
+// InputSchema are kept as the upstream sent them.
+type Tool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
+	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
+}
+
+// FetchToolNames lists every tool name an MCP server exposes. It is
+// FetchTools reduced to the names.
+func FetchToolNames(ctx context.Context, client *http.Client, url string, header http.Header) ([]string, error) {
+	tools, err := FetchTools(ctx, client, url, header)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		names = append(names, tool.Name)
+	}
+	return names, nil
+}
+
+// FetchTools lists every tool an MCP server exposes over
 // Streamable HTTP: initialize, notifications/initialized, then tools/list
 // following nextCursor until the last page, then a best-effort session DELETE.
 // JSON and text/event-stream responses are accepted.
@@ -33,7 +56,7 @@ const (
 // Redirects are never followed, whatever the client's policy, so header
 // cannot reach another host; a 3xx response is an error. The caller bounds
 // the call through ctx and the client's timeout.
-func FetchToolNames(ctx context.Context, client *http.Client, url string, header http.Header) ([]string, error) {
+func FetchTools(ctx context.Context, client *http.Client, url string, header http.Header) ([]Tool, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -61,7 +84,7 @@ func FetchToolNames(ctx context.Context, client *http.Client, url string, header
 		return nil, err
 	}
 
-	var names []string
+	var tools []Tool
 	seenCursors := map[string]struct{}{}
 	cursor := ""
 	for page := 0; page < maxPages; page++ {
@@ -70,19 +93,15 @@ func FetchToolNames(ctx context.Context, client *http.Client, url string, header
 			params["cursor"] = cursor
 		}
 		var result struct {
-			Tools []struct {
-				Name string `json:"name"`
-			} `json:"tools"`
+			Tools      []Tool `json:"tools"`
 			NextCursor string `json:"nextCursor"`
 		}
 		if err := s.call(ctx, "tools/list", params, &result); err != nil {
 			return nil, err
 		}
-		for _, tool := range result.Tools {
-			names = append(names, tool.Name)
-		}
+		tools = append(tools, result.Tools...)
 		if result.NextCursor == "" {
-			return names, nil
+			return tools, nil
 		}
 		if _, repeated := seenCursors[result.NextCursor]; repeated {
 			return nil, fmt.Errorf("tools/list returned repeated cursor %q", result.NextCursor)

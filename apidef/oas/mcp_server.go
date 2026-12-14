@@ -14,9 +14,9 @@ type TykMCPServer struct {
 }
 
 // TykMCPServerPrimitive selects and overrides one source REST primitive in a
-// proxy-specific MCP view. If no primitive has allow:true, the proxy exposes
-// all source-derived primitives and applies entries here as metadata overrides.
-// If any primitive has allow:true, only allow:true primitives are exposed.
+// proxy-specific MCP view. Only primitives with allow:true are exposed; a
+// proxy with no allow:true primitive exposes no tools. Overrides on other
+// primitives are kept but have no effect until the primitive is allowed.
 type TykMCPServerPrimitive struct {
 	// Source selects the source REST operation for this primitive.
 	Source TykMCPServerSource `bson:"source,omitempty" json:"source,omitempty"`
@@ -28,7 +28,7 @@ type TykMCPServerPrimitive struct {
 	Annotations *DerivedToolAnnotations `bson:"annotations,omitempty" json:"annotations,omitempty"`
 	// Parameters configures MCP-facing argument names and descriptions.
 	Parameters []TykMCPServerParameter `bson:"parameters,omitempty" json:"parameters,omitempty"`
-	// Allow exposes this primitive when any primitive uses explicit allow mode.
+	// Allow exposes this primitive when true. Unset or false hides it.
 	Allow *bool `bson:"allow,omitempty" json:"allow,omitempty"`
 
 	// InputSchema is populated in expanded responses with the final MCP tool input schema.
