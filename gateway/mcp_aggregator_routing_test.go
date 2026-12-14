@@ -362,6 +362,8 @@ func TestMCPAggregatorListIsPrivateAndImmediatelyStale(t *testing.T) {
 			assert.Equal(t, []string{"github__list_issues", "orders__list_orders"}, names)
 			assert.JSONEq(t, `"private"`, string(result["cacheScope"]))
 			assert.JSONEq(t, `0`, string(result["ttlMs"]))
+			assert.JSONEq(t, `"complete"`, string(result["resultType"]))
+			assert.JSONEq(t, `{"io.modelcontextprotocol/serverInfo":{"name":"company-tools","version":"`+VERSION+`"}}`, string(result["_meta"]))
 		})
 	}
 }
@@ -424,7 +426,7 @@ func TestMCPAggregatorAnswersPing(t *testing.T) {
 
 	res := postMCPTestCall(t, ts, "/company-tools/", modernCall(mcp.MethodPing, key))
 
-	assert.JSONEq(t, `{}`, string(mcpTestResultObjectRaw(t, res)))
+	assert.JSONEq(t, `{"resultType":"complete"}`, string(mcpTestResultObjectRaw(t, res)))
 	assert.Contains(t, res.body, `"id":9`)
 	assert.Empty(t, github.observed(mcp.MethodPing), "ping is answered by the aggregator itself")
 
