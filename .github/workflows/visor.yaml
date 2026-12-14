@@ -20,11 +20,27 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: probelabs/visor@02e893ad11b66319b0fca1a43622038171c1a159  # main
+      - name: Check Visor Bedrock credentials
+        if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        env:
+          AWS_BEDROCK_API_KEY: ${{ secrets.VISOR_BEDROCK_API_KEY }}
+        run: |
+          if [ -z "$AWS_BEDROCK_API_KEY" ]; then
+            echo "::error::Visor review unavailable. VISOR_BEDROCK_API_KEY is missing."
+            exit 1
+          fi
+      - uses: probelabs/visor@d8c9bdda75c3c8f39b979df9733f4ed4d5e4f6cf # Amazon Ergo support
+        if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        timeout-minutes: 15
         with:
+          ai-provider: bedrock
+          ai-model: us.amazon.ergo-1.0
           app-id: ${{ secrets.PROBE_APP_ID }}
           private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
           installation-id: ${{ secrets.PROBE_APP_INSTALLATION_ID }}
         env:
-          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-          GOOGLE_API_URL: ${{ secrets.GOOGLE_API_URL }}
+          AWS_BEDROCK_API_KEY: ${{ secrets.VISOR_BEDROCK_API_KEY }}
+          AWS_REGION: us-west-2
+          MODEL_NAME: us.amazon.ergo-1.0
+          DISABLE_FALLBACK: '1'
+          MAX_TOOL_ITERATIONS: '8'
