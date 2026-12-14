@@ -65,18 +65,18 @@ jobs:
         run: |
           set -euo pipefail
           case "$RUNNER_ARCH" in
-            X64) arch=x86_64; sha=3411e492070d62057abcdc2f46bc3abb40d88983f3da94a442367b93729a7b76 ;;
-            ARM64) arch=aarch64; sha=b45ba9f6571be79ce0c93586fa697b058d8fc6d6d5e0fdf91f9473b4cd105e0c ;;
+            X64) arch=x86_64; sha=f0ea6a6f0ece44ccd4ebd621553a89faf01b77d836ee0ff8603b3e3b3ed9cc51 ;;
+            ARM64) arch=aarch64; sha=245b18f1b692f566e2cce1a0e3333271ba8e2f4712e9a74b924069c277c8c5ca ;;
             *) echo "::error::Unsupported Probe architecture $RUNNER_ARCH"; exit 1 ;;
           esac
           dir=$(mktemp -d "$RUNNER_TEMP/visor-probe.XXXXXXXX")
-          asset="probe-v0.6.0-rc346-${arch}-unknown-linux-musl"
-          curl -fsSL --retry 3 --max-time 60 "https://github.com/probelabs/probe/releases/download/v0.6.0-rc346/$asset.tar.gz" -o "$dir/probe.tar.gz"
+          asset="probe-v0.6.0-rc348-${arch}-unknown-linux-musl"
+          curl -fsSL --retry 3 --max-time 60 "https://github.com/probelabs/probe/releases/download/v0.6.0-rc348/$asset.tar.gz" -o "$dir/probe.tar.gz"
           echo "$sha  $dir/probe.tar.gz" | sha256sum --check
           tar -xzf "$dir/probe.tar.gz" -C "$dir" --strip-components=1 "$asset/probe"
           "$dir/probe" --version
           echo "path=$dir/probe" >> "$GITHUB_OUTPUT"
-      - uses: probelabs/visor@91e3e353c435b9b5efd4bd05ccb8bf126184a6f7 # Amazon Ergo support
+      - uses: probelabs/visor@46aff1fc0c6a129ff05811ae7cfa84bd14d195ff # v0.1.200
         if: steps.probe.outcome == 'success'
         timeout-minutes: 15
         with:
