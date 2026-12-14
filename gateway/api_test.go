@@ -1271,6 +1271,30 @@ func TestKeyHandler_KeyHash(t *testing.T) {
 	})
 }
 
+func TestWithKeyHash(t *testing.T) {
+	t.Run("session with key ID gets the stored hash", func(t *testing.T) {
+		session := user.SessionState{OrgID: "default"}
+		session.KeyID = "key-id"
+
+		got, ok := withKeyHash(session).(keyDetailWithHash)
+		require.True(t, ok)
+		assert.Equal(t, storage.HashKey("key-id", true), got.KeyHash)
+		assert.Equal(t, "default", got.OrgID)
+	})
+
+	t.Run("session without key ID is returned unchanged", func(t *testing.T) {
+		session := user.SessionState{OrgID: "default"}
+
+		assert.Equal(t, session, withKeyHash(session))
+	})
+
+	t.Run("non-session object is returned unchanged", func(t *testing.T) {
+		msg := apiStatusMessage{Status: "error", Message: "not found"}
+
+		assert.Equal(t, msg, withKeyHash(msg))
+	})
+}
+
 func TestHashKeyHandler(t *testing.T) {
 	t.Skip() // DeleteAllKeys interferes with other tests.
 
