@@ -87,9 +87,9 @@ func (m *MCPAggregatorLoopAuthBypassMiddleware) ProcessRequest(_ http.ResponseWr
 	if !ok {
 		return nil, http.StatusOK
 	}
-	// The trust applies to this hop only; a further loop must authenticate.
-	ctxSetMCPAggregatorLoopTrust(r, nil)
-
+	// The trust stays on the request for the aggregated proxy's own self-loops
+	// and is checked again on each; endMCPAggregatorLoopSession drops it
+	// before the request reaches another API.
 	if !m.validLoopTrust(r, trust) {
 		m.Logger().WithFields(map[string]interface{}{
 			"api_id":            m.Spec.APIID,
@@ -156,10 +156,11 @@ func (m *MCPAggregatorLoopAuthRestoreMiddleware) ProcessRequest(_ http.ResponseW
 	return nil, http.StatusOK
 }
 
-// endMCPAggregatorLoopSession drops an aggregator loop session before the
-// aggregated proxy loops into another API, which must then authenticate the
-// request on its own terms.
+// endMCPAggregatorLoopSession drops an aggregator loop trust and session
+// before the aggregated proxy loops into another API, which must then
+// authenticate the request on its own terms.
 func endMCPAggregatorLoopSession(r *http.Request) {
+	ctxSetMCPAggregatorLoopTrust(r, nil)
 	session := ctxGetSession(r)
 	if session == nil || session.MetaData[mcpAggregatorLoopSessionMetaKey] == nil {
 		return
