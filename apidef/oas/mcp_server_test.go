@@ -207,7 +207,7 @@ func TestDeriveMCPToolView_AllowsAliasForInvalidSourceOperationIDName(t *testing
 	assert.Equal(t, "create_order", view.Tools[0].Name)
 }
 
-func TestDeriveMCPToolView_PrimitivesWithoutAllowDoNotRestrictExposure(t *testing.T) {
+func TestDeriveMCPToolView_OverridesWithoutAllowExposeNoTools(t *testing.T) {
 	t.Parallel()
 
 	src := newDeriveTestOAS(openapi3.NewPaths(
@@ -228,8 +228,7 @@ func TestDeriveMCPToolView_PrimitivesWithoutAllowDoNotRestrictExposure(t *testin
 	})
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	require.Len(t, view.Tools, 2)
-	assert.Equal(t, []string{"create_order", "list_orders"}, view.ToolNames())
+	assert.Empty(t, view.Tools)
 }
 
 func TestDeriveMCPToolView_AppliesAnnotationOverrides(t *testing.T) {
@@ -249,6 +248,7 @@ func TestDeriveMCPToolView_AppliesAnnotationOverrides(t *testing.T) {
 			{
 				Source: TykMCPServerSource{OperationID: "list_orders"},
 				Name:   "orders",
+				Allow:  boolPtr(true),
 				Annotations: &DerivedToolAnnotations{
 					Title:           "Fetch orders",
 					ReadOnlyHint:    boolPtr(false),
@@ -294,6 +294,7 @@ func TestDeriveMCPToolView_ParameterRenamePreservesOrderAndSourceName(t *testing
 		Primitives: []TykMCPServerPrimitive{
 			{
 				Source: TykMCPServerSource{OperationID: "list_orders"},
+				Allow:  boolPtr(true),
 				Parameters: []TykMCPServerParameter{
 					{Param: "customer_id", Name: "customer"},
 				},
@@ -316,7 +317,7 @@ func TestDeriveMCPToolView_ParameterRenamePreservesOrderAndSourceName(t *testing
 	}, tool.ParamLocations)
 }
 
-func TestDeriveMCPToolView_AllowTrueEnablesExplicitAllowMode(t *testing.T) {
+func TestDeriveMCPToolView_ExposesOnlyAllowTrueToolsWithOverrides(t *testing.T) {
 	t.Parallel()
 
 	src := newDeriveTestOAS(openapi3.NewPaths(
@@ -329,37 +330,39 @@ func TestDeriveMCPToolView_AllowTrueEnablesExplicitAllowMode(t *testing.T) {
 
 	view, warnings, err := DeriveMCPToolView(src, &TykMCPServer{
 		Primitives: []TykMCPServerPrimitive{
-			{Source: TykMCPServerSource{OperationID: "list_orders"}, Allow: boolPtr(false)},
-			{Source: TykMCPServerSource{OperationID: "create_order"}, Allow: boolPtr(true)},
+			{Source: TykMCPServerSource{OperationID: "list_orders"}, Name: "orders", Allow: boolPtr(false)},
+			{Source: TykMCPServerSource{OperationID: "create_order"}, Name: "place_order", Description: "Place an order", Allow: boolPtr(true)},
 			{Source: TykMCPServerSource{OperationID: "delete_order"}},
 		},
 	})
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
 	require.Len(t, view.Tools, 1)
-	assert.Equal(t, []string{"create_order"}, view.ToolNames())
+	assert.Equal(t, []string{"place_order"}, view.ToolNames())
+	assert.Equal(t, "Place an order", view.Tools[0].Description)
 }
 
-func TestDeriveMCPToolView_AllowFalseOnlyDoesNotRestrictExposure(t *testing.T) {
+func TestDeriveMCPToolView_AllowFalseOnlyExposesNoTools(t *testing.T) {
 	t.Parallel()
 
 	src := newDeriveTestOAS(openapi3.NewPaths(
 		openapi3.WithPath("/orders", &openapi3.PathItem{
-			Get:    &openapi3.Operation{OperationID: "list_orders", Summary: "list orders"},
-			Post:   &openapi3.Operation{OperationID: "create_order", Summary: "create order"},
-			Delete: &openapi3.Operation{OperationID: "delete_order", Summary: "delete order"},
+			Get:  &openapi3.Operation{OperationID: "list_orders", Summary: "list orders"},
+			Post: &openapi3.Operation{OperationID: "create_order", Summary: "create order"},
+		}),
+		openapi3.WithPath("/search", &openapi3.PathItem{
+			Get: &openapi3.Operation{OperationID: "search", Summary: "search"},
 		}),
 	))
 
-	view, warnings, err := DeriveMCPToolView(src, &TykMCPServer{
-		Primitives: []TykMCPServerPrimitive{
-			{Source: TykMCPServerSource{OperationID: "list_orders"}, Allow: boolPtr(false)},
-			{Source: TykMCPServerSource{OperationID: "delete_order"}, Allow: boolPtr(false)},
-		},
-	})
+	view, warnings, err := DeriveMCPToolView(src, &TykMCPServer{Primitives: []TykMCPServerPrimitive{
+		{Source: TykMCPServerSource{OperationID: "list_orders"}, Allow: boolPtr(false)},
+		{Source: TykMCPServerSource{OperationID: "create_order"}, Allow: boolPtr(false)},
+		{Source: TykMCPServerSource{OperationID: "search"}, Allow: boolPtr(false)},
+	}})
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	assert.Equal(t, []string{"create_order", "delete_order", "list_orders"}, view.ToolNames())
+	assert.Empty(t, view.Tools)
 }
 
 func TestDeriveMCPToolView_PathMethodSourceForOperationWithoutOperationID(t *testing.T) {
@@ -440,7 +443,7 @@ func TestDeriveMCPToolView_PathMethodSourceRejectsDuplicateExposedParameterNames
 	assert.Contains(t, err.Error(), `duplicate exposed parameter name "header_x"`)
 }
 
-func TestDeriveMCPToolView_DefaultsToAllCanonicalTools(t *testing.T) {
+func TestDeriveMCPToolView_NothingWrittenExposesNoTools(t *testing.T) {
 	t.Parallel()
 
 	src := newDeriveTestOAS(openapi3.NewPaths(
@@ -450,14 +453,18 @@ func TestDeriveMCPToolView_DefaultsToAllCanonicalTools(t *testing.T) {
 		}),
 	))
 
-	view, warnings, err := DeriveMCPToolView(src, nil)
-	require.NoError(t, err)
-	assert.Empty(t, warnings)
-	require.Len(t, view.Tools, 2)
-	assert.Equal(t, []string{"create_order", "list_orders"}, view.ToolNames())
+	for name, config := range map[string]*TykMCPServer{
+		"nil config":       nil,
+		"empty primitives": {Primitives: []TykMCPServerPrimitive{}},
+	} {
+		view, warnings, err := DeriveMCPToolView(src, config)
+		require.NoError(t, err, name)
+		assert.Empty(t, warnings, name)
+		assert.Empty(t, view.Tools, name)
+	}
 }
 
-func TestExpandMCPServerConfig_AllSelectedWhenConfigOmitted(t *testing.T) {
+func TestExpandMCPServerConfig_NoneAllowedWhenConfigOmitted(t *testing.T) {
 	t.Parallel()
 
 	src := newDeriveTestOAS(openapi3.NewPaths(
@@ -493,7 +500,7 @@ func TestExpandMCPServerConfig_AllSelectedWhenConfigOmitted(t *testing.T) {
 	assert.Equal(t, []string{"create_order", "list_orders"}, primitiveNames(expanded.Primitives))
 	for _, primitive := range expanded.Primitives {
 		require.NotNil(t, primitive.Allow)
-		assert.True(t, *primitive.Allow)
+		assert.False(t, *primitive.Allow)
 		assert.NotEmpty(t, primitive.Name)
 		assert.NotNil(t, primitive.Annotations)
 		assert.NotNil(t, primitive.InputSchema)
@@ -573,6 +580,61 @@ func TestExpandMCPServerConfig_PartialSelectionIncludesUnselectedPrimitives(t *t
 	deleteOrder := primitiveByName(expanded.Primitives, "delete_order")
 	require.NotNil(t, deleteOrder)
 	assert.False(t, *deleteOrder.Allow)
+}
+
+func TestExpandMCPServerConfig_AllowFalseOnlyMarksNoneAllowed(t *testing.T) {
+	t.Parallel()
+
+	src := newDeriveTestOAS(openapi3.NewPaths(
+		openapi3.WithPath("/orders", &openapi3.PathItem{
+			Get:  &openapi3.Operation{OperationID: "list_orders"},
+			Post: &openapi3.Operation{OperationID: "create_order"},
+		}),
+	))
+
+	expanded, warnings, err := ExpandMCPServerConfig(src, &TykMCPServer{
+		Primitives: []TykMCPServerPrimitive{
+			{Source: TykMCPServerSource{OperationID: "list_orders"}, Name: "orders", Allow: boolPtr(false)},
+			{Source: TykMCPServerSource{OperationID: "create_order"}, Allow: boolPtr(false)},
+		},
+	})
+
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+	assert.Equal(t, []string{"create_order", "orders"}, primitiveNames(expanded.Primitives))
+	for _, primitive := range expanded.Primitives {
+		require.NotNil(t, primitive.Allow)
+		assert.False(t, *primitive.Allow, primitive.Name)
+	}
+}
+
+func TestExpandMCPServerConfig_OverridesWithoutAllowMarkNoneAllowed(t *testing.T) {
+	t.Parallel()
+
+	src := newDeriveTestOAS(openapi3.NewPaths(
+		openapi3.WithPath("/orders", &openapi3.PathItem{
+			Get:  &openapi3.Operation{OperationID: "list_orders"},
+			Post: &openapi3.Operation{OperationID: "create_order"},
+		}),
+	))
+
+	expanded, warnings, err := ExpandMCPServerConfig(src, &TykMCPServer{
+		Primitives: []TykMCPServerPrimitive{
+			{Source: TykMCPServerSource{OperationID: "list_orders"}, Name: "orders", Description: "Lists orders"},
+		},
+	})
+
+	require.NoError(t, err)
+	assert.Empty(t, warnings)
+	assert.Equal(t, []string{"create_order", "orders"}, primitiveNames(expanded.Primitives))
+	for _, primitive := range expanded.Primitives {
+		require.NotNil(t, primitive.Allow)
+		assert.False(t, *primitive.Allow, primitive.Name)
+	}
+	orders := primitiveByName(expanded.Primitives, "orders")
+	require.NotNil(t, orders)
+	assert.Equal(t, "list_orders", orders.Source.OperationID)
+	assert.Equal(t, "Lists orders", orders.Description)
 }
 
 func TestExpandMCPServerConfigTolerant_StalePrimitiveSource(t *testing.T) {
@@ -860,6 +922,7 @@ func TestDeriveMCPToolView_AcceptsMaxLengthToolOverrideName(t *testing.T) {
 			{
 				Source: TykMCPServerSource{OperationID: "list_orders"},
 				Name:   name,
+				Allow:  boolPtr(true),
 			},
 		},
 	})
@@ -913,6 +976,7 @@ func TestDeriveMCPToolView_RejectsInvalidParameterOverrideNames(t *testing.T) {
 				Primitives: []TykMCPServerPrimitive{
 					{
 						Source: TykMCPServerSource{OperationID: "list_orders"},
+						Allow:  boolPtr(true),
 						Parameters: []TykMCPServerParameter{
 							{Param: "status", Name: tc.overrideName},
 						},
