@@ -16,6 +16,15 @@ permissions:
 
 jobs:
   visor:
+    # Skip untrusted events before checking out code or accessing credentials.
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') ||
+      (github.event_name == 'issues' &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) ||
+      (github.event_name == 'issue_comment' &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
     runs-on: ubuntu-latest
     env:
       VISOR_PROVIDER: ${{ vars.VISOR_PROVIDER || 'bedrock' }}
@@ -24,7 +33,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Check Visor provider settings
         id: visor_key
-        if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
         shell: bash
         env:
           HAS_KEY: >-
@@ -68,7 +76,7 @@ jobs:
           tar -xzf "$dir/probe.tar.gz" -C "$dir" --strip-components=1 "$asset/probe"
           "$dir/probe" --version
           echo "path=$dir/probe" >> "$GITHUB_OUTPUT"
-      - uses: probelabs/visor@f364beca01abf53935a613bbe715d080d0d866c7 # Amazon Ergo support
+      - uses: probelabs/visor@91e3e353c435b9b5efd4bd05ccb8bf126184a6f7 # Amazon Ergo support
         if: steps.probe.outcome == 'success'
         timeout-minutes: 15
         with:
@@ -95,3 +103,5 @@ jobs:
           VISOR_LOCAL_SEARCH_ONLY: 'true'
           DISABLE_FALLBACK: '1'
           MAX_TOOL_ITERATIONS: '8'
+          PROBE_MAX_OUTPUT_TOKENS: ${{ vars.VISOR_TOOL_OUTPUT_TOKENS || '4096' }}
+          MAX_RESPONSE_TOKENS: ${{ vars.VISOR_MAX_RESPONSE_TOKENS || (env.VISOR_PROVIDER == 'bedrock' && '16384') || '' }}
