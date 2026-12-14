@@ -1147,7 +1147,7 @@ type Config struct {
 	ProxySSLCipherSuites []string `json:"proxy_ssl_ciphers"`
 
 	// Keeps the TLS cipher suites that Tyk offered before it was built with Go 1.27, for TLS connections whose configuration leaves the cipher suites unset.
-	// When enabled, the Gateway listeners and its outgoing connections (upstreams, MDCB, webhooks, JWKS and others) accept and offer the 3DES and RSA key exchange cipher suites.
+	// When enabled, the Gateway listeners and its outgoing connections (upstreams, Redis, KV stores such as Vault, Consul, AWS Secrets Manager and Azure Key Vault, MDCB, webhooks, JWKS and others) accept and offer the 3DES and RSA key exchange cipher suites.
 	// It does not change TLS versions: the Gateway requires TLS 1.2 unless `http_server_options.min_version` or `proxy_ssl_min_version` say otherwise.
 	// Explicit settings such as `http_server_options.min_version`, `http_server_options.ssl_ciphers`, `proxy_ssl_min_version` and `proxy_ssl_ciphers` always take precedence.
 	//
