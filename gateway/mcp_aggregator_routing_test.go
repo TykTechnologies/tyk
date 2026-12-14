@@ -301,6 +301,7 @@ func TestMCPAggregatorListsToolsRenamedOnTheAggregatedProxy(t *testing.T) {
 		Source:      oas.TykMCPServerSource{OperationID: "list_issues"},
 		Name:        "list_open_issues",
 		Description: "Lists the open issues of the acme repositories",
+		Allow:       boolPtr(true),
 	}}})
 	ts.Gw.LoadAPI(
 		requireToken(mcpRuntimeOASSpec(source, false)),
