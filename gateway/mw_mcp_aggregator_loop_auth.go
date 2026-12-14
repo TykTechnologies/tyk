@@ -118,19 +118,32 @@ func (m *MCPAggregatorLoopAuthBypassMiddleware) ProcessRequest(_ http.ResponseWr
 }
 
 func (m *MCPAggregatorLoopAuthBypassMiddleware) validLoopTrust(r *http.Request, trust *mcpAggregatorLoopTrust) bool {
+	return validMCPAggregatorLoopTrust(m.Gw, m.Spec, r, trust)
+}
+
+// validMCPAggregatorLoopTrust reports whether trust admits r into spec, an
+// aggregated MCP proxy that the trust's aggregator references.
+func validMCPAggregatorLoopTrust(gw *Gateway, spec *APISpec, r *http.Request, trust *mcpAggregatorLoopTrust) bool {
 	servedAPIID := trust.UpstreamAPIID
 	if trust.VersionAPIID != "" {
 		servedAPIID = trust.VersionAPIID
 	}
-	if m.Gw == nil || servedAPIID != m.Spec.APIID || trust.OrgID != m.Spec.OrgID {
+	if gw == nil || servedAPIID != spec.APIID || trust.OrgID != spec.OrgID {
 		return false
 	}
 	if trust.Probe {
 		method := ctxGetMCPMethod(r)
 		return method == mcp.MethodServerDiscover || method == mcp.MethodToolsList
 	}
-	agg, ok := m.Gw.mcpAggregatorIndex.Lookup(trust.AggregatorAPIID)
-	return ok && agg.OrgID == trust.OrgID && m.Gw.mcpAggregatorIndex.Allows(trust.AggregatorAPIID, trust.UpstreamAPIID)
+	agg, ok := gw.mcpAggregatorIndex.Lookup(trust.AggregatorAPIID)
+	return ok && agg.OrgID == trust.OrgID && gw.mcpAggregatorIndex.Allows(trust.AggregatorAPIID, trust.UpstreamAPIID)
+}
+
+// isTrustedMCPAggregatorLoop reports whether r is an aggregator's in-process
+// call into spec carrying a valid loop trust.
+func isTrustedMCPAggregatorLoop(gw *Gateway, spec *APISpec, r *http.Request) bool {
+	trust, ok := ctxGetMCPAggregatorLoopTrust(r)
+	return ok && mcpAggregatorLoopAuthEnabledForSpec(spec) && validMCPAggregatorLoopTrust(gw, spec, r, trust)
 }
 
 // MCPAggregatorLoopAuthRestoreMiddleware ends the authentication skip started
