@@ -49,7 +49,7 @@ jobs:
           tar -xzf "$dir/probe.tar.gz" -C "$dir" --strip-components=1 "$asset/probe"
           "$dir/probe" --version
           echo "path=$dir/probe" >> "$GITHUB_OUTPUT"
-      - uses: probelabs/visor@3329e01b4d9eb297a18785af0fb2b84c969bfbd0 # Amazon Ergo support
+      - uses: probelabs/visor@420eb6e5763bdef80c4e046867496672b9b70ae6 # Amazon Ergo support
         if: steps.probe.outcome == 'success'
         timeout-minutes: 15
         with:
