@@ -33,8 +33,8 @@ func TestMCPProxyWithMissingSourceDoesNotBreakOtherProxies(t *testing.T) {
 		ordersRESTSourceSpec(backend.URL, false),
 		ordersMCPProxyRuntimeSpec(),
 		runtimeRESTSourceSpec("billing-rest", backend.URL, "list_invoices"),
-		runtimeMCPProxySpec("billing-mcp", "billing-rest"),
-		runtimeMCPProxySpec("inventory-mcp", "inventory-rest"),
+		runtimeMCPProxySpec("billing-mcp", "billing-rest", "list_invoices"),
+		runtimeMCPProxySpec("inventory-mcp", "inventory-rest", "list_items"),
 		foreignOrdersProxy(),
 	}
 	hook := log.GetTestHook(t)
@@ -95,6 +95,7 @@ func TestMCPProxyWithMissingSourceDoesNotBreakOtherProxies(t *testing.T) {
 func foreignOrdersProxy() *APISpec {
 	doc := mcpRuntimeDoc("foreign-orders-mcp", oas.AdapterLoopURL("orders-rest"))
 	doc.GetTykExtension().Info.OrgID = "other-org"
+	doc.SetTykMCPServerExtension(allowMCPServerPrimitives("list_orders", "create_order"))
 	return requireToken(mcpRuntimeOASSpec(doc, false))
 }
 
@@ -106,8 +107,11 @@ func runtimeRESTSourceSpec(apiID, upstreamURL, operationID string) *APISpec {
 	return requireToken(mcpRuntimeOASSpec(doc, false))
 }
 
-func runtimeMCPProxySpec(apiID, restAPIID string) *APISpec {
-	return requireToken(mcpRuntimeOASSpec(mcpRuntimeDoc(apiID, oas.AdapterLoopURL(restAPIID)), false))
+// runtimeMCPProxySpec is an API-to-MCP proxy over restAPIID that allows the given operations.
+func runtimeMCPProxySpec(apiID, restAPIID string, operationIDs ...string) *APISpec {
+	doc := mcpRuntimeDoc(apiID, oas.AdapterLoopURL(restAPIID))
+	doc.SetTykMCPServerExtension(allowMCPServerPrimitives(operationIDs...))
+	return requireToken(mcpRuntimeOASSpec(doc, false))
 }
 
 func postModernToolsCall(t *testing.T, ts *Test, listenPath, key, tool string) (int, string) {
