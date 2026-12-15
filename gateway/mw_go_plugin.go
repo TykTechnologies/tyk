@@ -13,6 +13,7 @@ import (
 	"github.com/TykTechnologies/tyk-pump/analytics"
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/goplugin"
+	"github.com/TykTechnologies/tyk/header"
 	"github.com/TykTechnologies/tyk/internal/httpctx"
 	"github.com/TykTechnologies/tyk/internal/middleware"
 	"github.com/TykTechnologies/tyk/pkg/errpack"
@@ -32,6 +33,16 @@ var (
 	)
 )
 
+// sentErrorResponseKey is the request context key for sentErrorResponse.
+type sentErrorResponseKey struct{}
+
+// sentErrorResponse carries an error response that was already written to the
+// client by a middleware (e.g. a Go plugin rejecting the request with a 4xx/5xx)
+// to the ErrorHandler, which records it in analytics but must not write a
+// response itself (writeResponse=false). Only set when the request is recorded
+// in detail.
+var sentErrorResponse = httpctx.NewValue[*http.Response](sentErrorResponseKey{})
+
 // customResponseWriter is a wrapper around standard http.ResponseWriter
 // plus it tracks if response was sent and what status code was sent
 type customResponseWriter struct {
@@ -41,13 +52,60 @@ type customResponseWriter struct {
 	copyData       bool
 	data           []byte
 	dataLength     int64
+	// sentHeader is a snapshot of the headers taken when they were written to
+	// the client. Only taken when copyData is set (detailed recording).
+	sentHeader http.Header
+	// sniffPending is set while net/http may still add a sniffed Content-Type
+	// to the headers sent to the client (no Content-Type set, no body yet).
+	sniffPending bool
+}
+
+// snapshotSentHeader records the headers as they are written to the client,
+// i.e. on the first WriteHeader or Write call.
+func (w *customResponseWriter) snapshotSentHeader() {
+	if !w.copyData || w.responseSent {
+		return
+	}
+	w.sentHeader = w.ResponseWriter.Header().Clone()
+	_, haveType := w.sentHeader[header.ContentType]
+	w.sniffPending = !haveType && w.sentHeader.Get(header.TransferEncoding) == ""
+}
+
+// recordSniffedContentType mirrors net/http, which sets a sniffed Content-Type
+// on the response when the handler did not set one and the body is not empty,
+// so the recorded headers match the ones received by the client.
+func (w *customResponseWriter) recordSniffedContentType(statusCode int, b []byte) {
+	if !w.sniffPending || len(b) == 0 {
+		return
+	}
+	w.sniffPending = false
+	if !bodyAllowedForStatus(statusCode) {
+		return
+	}
+	w.sentHeader.Set(header.ContentType, http.DetectContentType(b))
+}
+
+// bodyAllowedForStatus reports whether a given response status code permits a
+// body. See RFC 7230, section 3.3 (same as the unexported net/http function).
+func bodyAllowedForStatus(status int) bool {
+	switch {
+	case status >= 100 && status <= 199:
+		return false
+	case status == http.StatusNoContent:
+		return false
+	case status == http.StatusNotModified:
+		return false
+	}
+	return true
 }
 
 func (w *customResponseWriter) Write(b []byte) (int, error) {
+	w.snapshotSentHeader()
 	w.responseSent = true
 	if w.statusCodeSent == 0 {
 		w.statusCodeSent = http.StatusOK // no WriteHeader was called so it will be set to StatusOK in actual ResponseWriter
 	}
+	w.recordSniffedContentType(w.statusCodeSent, b)
 
 	// send actual data
 	num, err := w.ResponseWriter.Write(b)
@@ -69,12 +127,15 @@ func (w *customResponseWriter) Write(b []byte) (int, error) {
 }
 
 func (w *customResponseWriter) WriteHeader(statusCode int) {
+	w.snapshotSentHeader()
 	w.responseSent = true
 	w.statusCodeSent = statusCode
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
 func (w *customResponseWriter) Flush() {
+	// headers are sent without a body, net/http won't sniff a Content-Type
+	w.sniffPending = false
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
@@ -353,6 +414,21 @@ func (m *GoPluginMiddleware) handleErrorResponse(
 
 	if rw.responseSent {
 		err = fmt.Errorf("%w: %w", ErrResponseErrorSent, err)
+
+		// The plugin wrote the error response itself, so the ErrorHandler won't
+		// write one and has nothing to record. Hand over what the client got
+		// (status, headers, body) for the analytics RawResponse (TT-18239).
+		if rw.copyData {
+			res := rw.getHttpResponse(r)
+			if rw.sentHeader != nil {
+				// headers as they were written to the client
+				res.Header = rw.sentHeader
+			} else {
+				// the live header map can still change after this point
+				res.Header = res.Header.Clone()
+			}
+			sentErrorResponse.Set(r, res)
+		}
 	}
 
 	return err, rw.statusCodeSent

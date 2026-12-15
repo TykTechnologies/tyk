@@ -98,6 +98,28 @@ func (d *dispatcher) Dispatch(_ context.Context, object *coprocess.Object) (*cop
 				Values: []string{"false"},
 			})
 		}
+	// TT-18239: hooks ending the request early with return overrides and headers.
+	case "testPreHookReturnOverrides":
+		object.Request.ReturnOverrides.ResponseCode = 200
+		object.Request.ReturnOverrides.ResponseBody = "overridden by plugin"
+		object.Request.ReturnOverrides.Headers = map[string]string{
+			"Content-Type": "text/plain",
+			"X-Override":   "override-value",
+		}
+	case "testPreHookReturnOverridesError":
+		object.Request.ReturnOverrides.ResponseCode = 403
+		object.Request.ReturnOverrides.ResponseError = "rejected by plugin"
+		object.Request.ReturnOverrides.Headers = map[string]string{
+			"X-Override-Error": "error-value",
+		}
+	case "testPreHookReturnOverridesOverrideError":
+		object.Request.ReturnOverrides.ResponseCode = 418
+		object.Request.ReturnOverrides.ResponseError = "teapot by plugin"
+		object.Request.ReturnOverrides.OverrideError = true
+		object.Request.ReturnOverrides.Headers = map[string]string{
+			"Content-Type":     "text/plain",
+			"X-Override-Error": "override-error-value",
+		}
 	case "testAuthHook1":
 		req := object.Request
 		token := req.Headers["Authorization"]

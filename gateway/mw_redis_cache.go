@@ -267,6 +267,10 @@ func (m *RedisCacheMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	// headers sent to the client, including the ones set by request-phase
+	// middleware, are what we want to record in analytics (TT-18239)
+	sentHeader := sentHeaderSnapshot(w, r, m.Spec)
+
 	w.WriteHeader(newRes.StatusCode)
 	if newRes.StatusCode != http.StatusNotModified {
 		_ = m.Proxy.CopyResponse(w, newRes.Body, 0)
@@ -277,7 +281,7 @@ func (m *RedisCacheMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 		ms := DurationToMillisecond(time.Since(t1))
 		latency := analytics.Latency{Total: int64(ms), Upstream: 0, Gateway: int64(ms)}
 		r = m.Spec.PrepareRequestToLogShallowClone(r)
-		m.sh.RecordHit(r, latency, newRes.StatusCode, newRes, true)
+		m.sh.recordHit(r, latency, newRes.StatusCode, newRes, true, sentHeader)
 		m.sh.RecordAccessLog(r, newRes, latency)
 		m.sh.Base().RecordMetrics(w, r, newRes.StatusCode, latency, newRes)
 	}
