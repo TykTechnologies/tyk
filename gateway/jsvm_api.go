@@ -16,6 +16,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/redis"
 	"github.com/TykTechnologies/tyk/storage"
 	"github.com/TykTechnologies/tyk/user"
@@ -133,9 +134,9 @@ func (h *JSVMAPIHelper) MakeHTTPRequest(jsonHRO string) (string, error) {
 		maxSSLVersion = h.Spec.Proxy.Transport.SSLMaxVersion
 	}
 
-	tr := &http.Transport{TLSClientConfig: &tls.Config{
+	tr := &http.Transport{TLSClientConfig: crypto.ClientTLSDefaults(&tls.Config{
 		MaxVersion: maxSSLVersion,
-	}}
+	})}
 
 	if cert := h.Gw.getUpstreamCertificate(r.Host, h.Spec); cert != nil {
 		tr.TLSClientConfig.Certificates = []tls.Certificate{*cert}

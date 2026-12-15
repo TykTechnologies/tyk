@@ -44,10 +44,11 @@ type recordedEvent struct {
 }
 
 type fakeBase struct {
-	logger    *logrus.Entry
-	metrics   []recordedMetric
-	cacheHits []string
-	events    []recordedEvent
+	logger       *logrus.Entry
+	metrics      []recordedMetric
+	actorMetrics []recordedMetric
+	cacheHits    []string
+	events       []recordedEvent
 	// cert is returned by GetClientCertificate; certErr overrides it when set.
 	cert    *tls.Certificate
 	certErr error
@@ -82,6 +83,10 @@ func (f *fakeBase) GetClientCertificate(certID string) (*tls.Certificate, error)
 		return nil, fmt.Errorf("certificate %q not found", certID)
 	}
 	return f.cert, nil
+}
+
+func (f *fakeBase) RecordActorAcquisition(_ context.Context, outcome, provider string, d time.Duration) {
+	f.actorMetrics = append(f.actorMetrics, recordedMetric{outcome: outcome, provider: provider, duration: d})
 }
 
 // --- helpers ---
@@ -248,6 +253,40 @@ func TestProcessRequest_SuccessSpanMetricAudit(t *testing.T) {
 	assert.Equal(t, "downstream-app", meta["oauth2_exchanged_azp"])
 	assert.NotContains(t, meta, "oauth2_subject_jti")
 	assert.NotContains(t, meta, "sub")
+}
+
+func TestProcessRequest_ResourceFieldFollowsTheWire(t *testing.T) {
+	tests := []struct {
+		name         string
+		audience     string
+		grantType    string
+		wantResource []string
+	}{
+		{name: "URL audience logs the derived resource", audience: "https://api.internal", wantResource: []string{"https://api.internal"}},
+		{name: "client id audience logs no resource", audience: "abc123"},
+		{name: "jwt-bearer logs no resource", audience: "https://api.internal", grantType: oas.OAuth2ProviderGrantJWTBearer},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			idp := okIdP(t, 0, "downstream-app")
+			t.Cleanup(idp.Close)
+			p := provider("corpIdP", idp.URL, false)
+			p.GrantType = tc.grantType
+			p.DefaultTarget.Audience = tc.audience
+
+			base := newFakeBase()
+			processInTrace(t, newMiddleware(base, nil), exchangeState(p), installRecorder(t))
+
+			require.Len(t, base.events, 1)
+			meta := base.events[0].meta
+			assert.Equal(t, tc.audience, meta["oauth2_audience"])
+			if tc.wantResource == nil {
+				assert.NotContains(t, meta, "oauth2_resource")
+				return
+			}
+			assert.Equal(t, tc.wantResource, meta["oauth2_resource"])
+		})
+	}
 }
 
 // TestProcessRequest_IdPErrorEmitsFailed pins TC3/TC8: an IdP rejection records
@@ -421,4 +460,39 @@ func TestProcessRequest_StepUpRequired(t *testing.T) {
 	// Never audited as a failure, and the challenge is never cached.
 	assert.Empty(t, base.events, "a step-up challenge must not fire an audit event")
 	assert.Empty(t, fc.items, "a claims challenge must never be written to the token cache")
+}
+
+// TestProcessRequest_ActorDelegation_MetricAndFields pins the actor-flow
+// observability: a client_credentials acquisition records the actor metric
+// once (ok), and the exchange's log/audit meta carries the delegation fields
+// (source + actor azp + delegation_observed) — never the actor's subject.
+func TestProcessRequest_ActorDelegation_MetricAndFields(t *testing.T) {
+	sr := installRecorder(t)
+	idp := okIdP(t, 0, "downstream-app")
+	t.Cleanup(idp.Close)
+
+	actorIdP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"access_token": "actor-tok", "expires_in": 3600})
+	}))
+	t.Cleanup(actorIdP.Close)
+
+	base := newFakeBase()
+	m := newMiddleware(base, nil)
+	p := provider("corpIdP", idp.URL, false)
+	p.ActorToken = &oas.OAuth2ActorToken{
+		Source:            oas.OAuth2ActorSourceClientCredentials,
+		ClientCredentials: &oas.OAuth2ActorClientCredentials{TokenEndpoint: actorIdP.URL, ClientID: "tyk-gateway-actor"},
+	}
+	processInTrace(t, m, exchangeState(p), sr)
+
+	require.Len(t, base.actorMetrics, 1, "the CC actor acquisition must record one actor metric")
+	assert.Equal(t, "ok", base.actorMetrics[0].outcome)
+	assert.Equal(t, "corpIdP", base.actorMetrics[0].provider)
+
+	require.Len(t, base.events, 1)
+	meta := base.events[0].meta
+	assert.Equal(t, "client_credentials", meta["oauth2_actor_source"])
+	assert.Equal(t, "tyk-gateway-actor", meta["oauth2_actor_azp"])
+	assert.Equal(t, false, meta["oauth2_delegation_observed"], "the okIdP token carries no act claim")
+	assert.NotContains(t, meta, "oauth2_act_sub")
 }

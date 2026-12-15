@@ -194,6 +194,7 @@ func (r *RPCStorageHandler) buildNodeInfo() []byte {
 			PoliciesCount:  meta.PoliciesCount,
 			LoadedAPIs:     r.Gw.GetLoadedAPIIDs(),
 			LoadedPolicies: r.Gw.GetLoadedPolicyIDs(),
+			Certificates:   r.Gw.certificateReport(),
 		},
 		HostDetails: meta.HostDetails,
 	}
@@ -1244,7 +1245,7 @@ func (r *RPCStorageHandler) ProcessKeySpaceChanges(keys []string, orgId string) 
 			token = strings.Split(token, "#")[0]
 			r.Gw.handleDeleteHashedKey(token, orgId, apiId, false)
 		}
-		r.Gw.SessionCache.Delete(token)
+		r.Gw.evictCachedSession(token)
 		r.Gw.RPCGlobalCache.Delete(r.KeyPrefix + token)
 	}
 
@@ -1357,7 +1358,7 @@ func (r *RPCStorageHandler) ProcessKeySpaceChanges(keys []string, orgId string) 
 				continue
 			}
 			r.Gw.getSessionAndCreate(key, r, isHashed, orgId)
-			r.Gw.SessionCache.Delete(key)
+			r.Gw.evictCachedSession(key)
 			r.Gw.RPCGlobalCache.Delete(r.KeyPrefix + key)
 		}
 	}

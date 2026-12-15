@@ -6,11 +6,17 @@ import (
 	"github.com/TykTechnologies/tyk/apidef/oas"
 )
 
-// Target is the (audience, scopes) pair sent to the IdP.
+// Target is the audience, scopes and explicit resources sent to the IdP.
 // Nil means no exchange target could be resolved.
 type Target struct {
 	Audience string
 	Scopes   []string
+	// Resources are the RFC 8707 resource values sent to the IdP, resolved once
+	// here so the request form, logs and cache key agree: the configured
+	// resources when set, otherwise the audience when it is an absolute http(s)
+	// URL (oas.IsResourceIndicator). Nil when none applies or the provider is
+	// jwt-bearer.
+	Resources []string
 }
 
 // SelectExchangeProvider returns the provider whose Issuers matches iss, or
@@ -50,24 +56,35 @@ func SelectExchangeProvider(providers []oas.OAuth2TokenExchangeProvider, iss str
 }
 
 // MergeTargetForProvider merges the per-op exchange override with the provider
-// defaultTarget (most-specific wins). Returns nil when no audience resolves,
+// defaultTarget (most-specific wins) and resolves the resources to send. Returns nil when no audience resolves,
 // except under jwt-bearer — RFC 7523 has no audience wire parameter.
 func MergeTargetForProvider(ex *oas.OAuth2Exchange, provider *oas.OAuth2TokenExchangeProvider, inferredScopes []string) *Target {
 	t := &Target{}
 	if ex != nil {
 		t.Audience = ex.Audience
 		t.Scopes = append([]string(nil), ex.Scopes...)
+		t.Resources = append([]string(nil), ex.Resources...)
 		if len(t.Scopes) == 0 && ex.InfersScopesFromSecurity() && len(inferredScopes) > 0 {
 			t.Scopes = append([]string(nil), inferredScopes...)
 		}
 	}
-	if (t.Audience == "" || len(t.Scopes) == 0) && provider != nil && provider.DefaultTarget != nil {
+	if provider != nil && provider.DefaultTarget != nil {
 		if t.Audience == "" {
 			t.Audience = provider.DefaultTarget.Audience
 		}
 		if len(t.Scopes) == 0 {
 			t.Scopes = append([]string(nil), provider.DefaultTarget.Scopes...)
 		}
+		if len(t.Resources) == 0 {
+			t.Resources = append([]string(nil), provider.DefaultTarget.Resources...)
+		}
+	}
+	if len(t.Resources) == 0 && oas.IsResourceIndicator(t.Audience) {
+		t.Resources = []string{t.Audience}
+	}
+	// RFC 7523 has no resource parameter; nil also normalises an empty list.
+	if provider.IsJWTBearer() || len(t.Resources) == 0 {
+		t.Resources = nil
 	}
 	if t.Audience == "" && !provider.IsJWTBearer() {
 		return nil

@@ -191,7 +191,7 @@ func (gw *Gateway) handleKeySpaceEventCacheFlush(payload string) {
 		}
 
 		gw.RPCGlobalCache.Delete("apikey-" + key)
-		gw.SessionCache.Delete(key)
+		gw.evictCachedSession(key)
 	}
 }
 

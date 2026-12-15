@@ -51,6 +51,26 @@ func DecodeClaimsChallenge(body []byte) (claims, authorizationURI string) {
 	return p.Claims, p.AuthorizationURI
 }
 
+// ActorNotAuthorizedError is raised when actorToken.requireMayAct is set and
+// the inbound subject token's may_act claim (RFC 8693 §4.4) does not authorize
+// the configured actor. Rendered as HTTP 403 with no IdP call.
+type ActorNotAuthorizedError struct {
+	Reason string
+}
+
+func (e *ActorNotAuthorizedError) Error() string { return e.Reason }
+
+// MissingActorTokenError is raised when actorToken.source=header is required
+// but the configured header is absent. Rendered as HTTP 401 with an RFC 6750
+// invalid_token Bearer challenge; no fallback to impersonation.
+type MissingActorTokenError struct {
+	Header string
+}
+
+func (e *MissingActorTokenError) Error() string {
+	return fmt.Sprintf("missing actor token header %s", e.Header)
+}
+
 // ExchangeFailedError represents a non-2xx IdP token-endpoint response.
 type ExchangeFailedError struct {
 	Status      int
@@ -63,6 +83,26 @@ func (e *ExchangeFailedError) Error() string {
 		return fmt.Sprintf("exchange_failed: idp_error=%s: %s", e.IdpError, e.Description)
 	}
 	return fmt.Sprintf("exchange_failed: idp_error=%s (status %d)", e.IdpError, e.Status)
+}
+
+// UnexpectedTokenTypeError is raised when the IdP answers a token exchange
+// successfully but the token is not the requested access token: its
+// issued_token_type is another type, or its token_type is N_A. The IdP did not
+// fail, so it is not an idp_error: the gateway refused the token, which is
+// never forwarded upstream or cached.
+type UnexpectedTokenTypeError struct {
+	Requested string
+	// Issued is the response's issued_token_type ("" when absent).
+	Issued string
+	// TokenType is the response's token_type (e.g. Bearer, N_A).
+	TokenType string
+}
+
+func (e *UnexpectedTokenTypeError) Error() string {
+	if e.Issued == "" || e.Issued == e.Requested {
+		return fmt.Sprintf("exchange response token_type %q is not usable as requested_token_type %q", e.TokenType, e.Requested)
+	}
+	return fmt.Sprintf("exchange response issued_token_type %q does not match requested_token_type %q", e.Issued, e.Requested)
 }
 
 // MaxIdPErrorBodyBytes caps the raw snippet captured from a non-JSON IdP error body.

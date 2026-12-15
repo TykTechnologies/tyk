@@ -1681,8 +1681,8 @@ func TestReplaceSecrets(t *testing.T) {
 	})
 	defer ts.Close()
 
-	t.Setenv("Furkan", "Şenharputlu")
-	t.Setenv("Leonid", "Bugaev")
+	t.Setenv("TYK_SECRET_FURKAN", "Şenharputlu")
+	t.Setenv("TYK_SECRET_LEONID", "Bugaev")
 
 	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
 		spec.APIID = "1"
@@ -1736,10 +1736,14 @@ func TestReplaceSecrets_NewSyntax(t *testing.T) {
 		require.JSONEq(t, `{"target_url":"https://resolved-db-url/v1"}`, string(out))
 	})
 
-	t.Run("env semantics differ: env:// is raw, $kv{env:} is TYK_SECRET_ prefixed", func(t *testing.T) {
-		legacy := l.replaceSecrets([]byte(`{"a":"env://RAW_TOKEN"}`))
-		require.JSONEq(t, `{"a":"tok-raw"}`, string(legacy),
-			"legacy env:// reads the variable name directly")
+	t.Run("env:// and $kv{env:} both read TYK_SECRET_ prefixed variables", func(t *testing.T) {
+		legacy := l.replaceSecrets([]byte(`{"a":"env://token"}`))
+		require.JSONEq(t, `{"a":"tok-new"}`, string(legacy),
+			"legacy env:// reads TYK_SECRET_TOKEN through the env store")
+
+		raw := l.replaceSecrets([]byte(`{"a":"env://RAW_TOKEN"}`))
+		require.JSONEq(t, `{"a":"env://RAW_TOKEN"}`, string(raw),
+			"legacy env:// no longer reads an unprefixed variable")
 
 		newSyntax := l.replaceSecrets([]byte(`{"a":"$kv{env:token}"}`))
 		require.JSONEq(t, `{"a":"tok-new"}`, string(newSyntax),
@@ -1786,7 +1790,7 @@ func TestMakeSpec_ValidListenPath_KVReference(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()
 
-	t.Setenv("TestMakeSpec_ValidListenPath_KVReference_var", "kv-no-slash")
+	t.Setenv("TYK_SECRET_TESTMAKESPEC_VALIDLISTENPATH_KVREFERENCE_VAR", "kv-no-slash")
 
 	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
 		spec.APIID = "kv-listen-path"
@@ -2846,7 +2850,7 @@ func TestReplaceVaultSecrets(t *testing.T) {
 
 func TestReplaceEnvSecretsMultilineJSON(t *testing.T) {
 	multiline := "-----BEGIN CERTIFICATE-----\nMIIDazCCAlOgAwIBAgIU\n-----END CERTIFICATE-----\n"
-	t.Setenv("CERT_VALUE", multiline)
+	t.Setenv("TYK_SECRET_CERT_VALUE", multiline)
 
 	ts := StartTest(nil)
 	defer ts.Close()
