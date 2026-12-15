@@ -12,6 +12,7 @@ import (
 
 	"github.com/TykTechnologies/drl"
 
+	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/memorycache"
@@ -104,7 +105,33 @@ func (l *SessionLimiter) Context() context.Context {
 	return l.ctx
 }
 
+// sentinelDecision is what limitSentinel decided on a hit before the sliding log runs.
+type sentinelDecision int
+
+const (
+	// sentinelUndecided leaves the decision to the sliding log.
+	sentinelUndecided sentinelDecision = iota
+	// sentinelLetThrough means the sentinel key was not set: the hit reached the upstream.
+	sentinelLetThrough
+	// sentinelBlocked means the sentinel key was set: the hit was blocked.
+	sentinelBlocked
+)
+
 func (l *SessionLimiter) limitRedis(r *http.Request, session *user.SessionState, rateLimiterKey string, apiLimit *user.APILimit, dryRun bool) (rate.Stats, bool) {
+	return l.slidingLog(r, session, rateLimiterKey, apiLimit, dryRun, sentinelUndecided)
+}
+
+// slidingLog runs the Redis sliding log for a hit and sets the sentinel key when
+// later hits must be blocked. With spike arrest on, decision is ignored: every
+// hit is recorded and the sliding log decides, as it always has.
+func (l *SessionLimiter) slidingLog(
+	r *http.Request,
+	session *user.SessionState,
+	rateLimiterKey string,
+	apiLimit *user.APILimit,
+	dryRun bool,
+	decision sentinelDecision,
+) (rate.Stats, bool) {
 	ctx := l.Context()
 	rateLimiterSentinelKey := rateLimiterKey + SentinelRateLimitKeyPostfix
 
@@ -116,46 +143,45 @@ func (l *SessionLimiter) limitRedis(r *http.Request, session *user.SessionState,
 	}
 
 	smoothingFn := func(_ context.Context, key string, currentRate, maxAllowedRate int64) bool {
-		// Subtract by 1 because of the delayed add in the window
-		var subtractor int64 = 1
-		if l.config.EnableSentinelRateLimiter || l.config.DRLEnableSentinelRateLimiter {
-			// and another subtraction because of the preemptive limit
-			subtractor = 2
-		}
-
 		allowedRate := maxAllowedRate
 
 		// Smoothing of the defined rate limits
-		if l.config.EnableRateLimitSmoothing {
-			smoothingConf := session.Smoothing
-			if apiLimit != nil && apiLimit.Smoothing.Valid() {
-				smoothingConf = apiLimit.Smoothing
+		if smoothingConf := l.smoothingConf(session, apiLimit); smoothingConf != nil {
+			// Do rate limit smoothing
+			allowance, err := l.smoothing.Do(r, smoothingConf, key, currentRate, maxAllowedRate)
+
+			// If smoothing change returned any error, log it.
+			if err != nil {
+				log.Warn(err)
 			}
 
-			if smoothingConf.Valid() {
-				// Do rate limit smoothing
-				allowance, err := l.smoothing.Do(r, smoothingConf, key, currentRate, maxAllowedRate)
-
-				// If smoothing change returned any error, log it.
-				if err != nil {
-					log.Warn(err)
-				}
-
-				// Use provided allowance
-				if allowance != nil {
-					allowedRate = allowance.Get()
-				}
+			// Use provided allowance
+			if allowance != nil {
+				allowedRate = allowance.Get()
 			}
 		}
 
-		return currentRate > allowedRate-subtractor
+		return currentRate > allowedRate-l.rateLimitSubtractor()
 	}
 
 	ratelimit := rate.NewSlidingLogRedis(l.limiterStorage, smoothingFn, rate.WithLogger(log))
-	stats, shouldBlock, err := ratelimit.Do(ctx, rateLimiterKey, int64(cost), int64(per))
 
-	if shouldBlock && !dryRun && (l.config.EnableSentinelRateLimiter || l.config.DRLEnableSentinelRateLimiter) {
-		l.limiterStorage.SetNX(ctx, rateLimiterSentinelKey, "1", time.Second*time.Duration(per))
+	var (
+		stats       rate.Stats
+		shouldBlock bool
+		setSentinel bool
+		err         error
+	)
+
+	if l.config.DisableRateLimitSpikeArrest {
+		stats, shouldBlock, setSentinel, err = l.limitRedisWithoutSpikeArrest(r, session, ratelimit, rateLimiterKey, apiLimit, int64(cost), int64(per), decision)
+	} else {
+		stats, shouldBlock, err = ratelimit.Do(ctx, rateLimiterKey, int64(cost), int64(per))
+		setSentinel = shouldBlock
+	}
+
+	if setSentinel && !dryRun && l.sentinelEnabled() {
+		l.limiterStorage.SetNX(ctx, rateLimiterSentinelKey, "1", l.sentinelTTL(stats, per))
 	}
 
 	if err != nil {
@@ -165,19 +191,161 @@ func (l *SessionLimiter) limitRedis(r *http.Request, session *user.SessionState,
 	return stats, shouldBlock
 }
 
+// limitRedisWithoutSpikeArrest runs the sliding log with spike arrest off (see
+// config.RateLimit.DisableRateLimitSpikeArrest): only hits that are let through
+// are recorded. It returns whether the hit is blocked, and whether the sentinel
+// key must be set because later hits must be blocked.
+//
+// Who decides on the hit depends on decision:
+//   - sentinelUndecided: the sliding log script, against the same limit the
+//     smoothing function in limitRedis applies. Used by the Redis Rate Limiter
+//     and the DRL fallbacks, which call limitRedis on the request path.
+//   - sentinelLetThrough, sentinelBlocked: the Sentinel Rate Limiter, which has
+//     already answered the request. The sliding log must follow: a hit let
+//     through is recorded whatever the window count, as it reached the upstream,
+//     and the sentinel key is set once the window holds the allowed rate, which
+//     is when the smoothing function would block the next hit. A blocked hit is
+//     never recorded and never sets the sentinel key.
+func (l *SessionLimiter) limitRedisWithoutSpikeArrest(
+	r *http.Request,
+	session *user.SessionState,
+	ratelimit *rate.SlidingLog,
+	rateLimiterKey string,
+	apiLimit *user.APILimit,
+	maxAllowed, per int64,
+	decision sentinelDecision,
+) (stats rate.Stats, shouldBlock, setSentinel bool, err error) {
+	ctx := l.Context()
+	smoothingConf := l.smoothingConf(session, apiLimit)
+
+	switch decision {
+	case sentinelBlocked:
+		// A window count of 0 blocks: the script records nothing and only reads the window,
+		// which smoothing still needs.
+		stats, shouldBlock, err = ratelimit.DoWithoutSpikeArrest(ctx, rateLimiterKey, maxAllowed, per, 0)
+
+	case sentinelLetThrough:
+		limit := min(l.allowedRate(ctx, smoothingConf, rateLimiterKey, maxAllowed), maxAllowed)
+		stats, setSentinel, err = ratelimit.DoLetThrough(ctx, rateLimiterKey, maxAllowed, per, limit)
+
+	default:
+		// The smoothing function blocks when count > allowedRate - subtractor,
+		// so hits are blocked from this window count on.
+		blockAt := l.allowedRate(ctx, smoothingConf, rateLimiterKey, maxAllowed) - l.rateLimitSubtractor() + 1
+		stats, shouldBlock, err = ratelimit.DoWithoutSpikeArrest(ctx, rateLimiterKey, maxAllowed, per, blockAt)
+		setSentinel = shouldBlock
+	}
+
+	// Keep the allowance moving with the window count, as the smoothing function does.
+	if err == nil && smoothingConf != nil {
+		if _, err := l.smoothing.Do(r, smoothingConf, rateLimiterKey, int64(stats.Count), maxAllowed); err != nil {
+			log.Warn(err)
+		}
+	}
+
+	return stats, shouldBlock, setSentinel, err
+}
+
+// allowedRate returns the rate in effect for the sliding log: the smoothing
+// allowance if smoothing is on, maxAllowed otherwise. The script needs it
+// before it runs, so it is read without changing it.
+func (l *SessionLimiter) allowedRate(ctx context.Context, smoothingConf *apidef.RateLimitSmoothing, rateLimiterKey string, maxAllowed int64) int64 {
+	if smoothingConf == nil {
+		return maxAllowed
+	}
+
+	allowance, err := l.smoothing.Current(ctx, smoothingConf, rateLimiterKey)
+	if err != nil {
+		log.Warn(err)
+	}
+
+	if allowance == nil {
+		return maxAllowed
+	}
+
+	return allowance.Get()
+}
+
+// smoothingConf returns the rate limit smoothing settings in effect, or nil if
+// smoothing is off. Settings on the API limit win over the session's.
+func (l *SessionLimiter) smoothingConf(session *user.SessionState, apiLimit *user.APILimit) *apidef.RateLimitSmoothing {
+	if !l.config.EnableRateLimitSmoothing {
+		return nil
+	}
+
+	smoothingConf := session.Smoothing
+	if apiLimit != nil && apiLimit.Smoothing.Valid() {
+		smoothingConf = apiLimit.Smoothing
+	}
+
+	if !smoothingConf.Valid() {
+		return nil
+	}
+
+	return smoothingConf
+}
+
+// rateLimitSubtractor is how far below the allowed rate the sliding log
+// window count starts to block.
+func (l *SessionLimiter) rateLimitSubtractor() int64 {
+	// Subtract by 1 because of the delayed add in the window
+	var subtractor int64 = 1
+	if l.sentinelEnabled() {
+		// and another subtraction because of the preemptive limit
+		subtractor = 2
+	}
+
+	return subtractor
+}
+
+// sentinelEnabled returns true if a blocked sliding log hit sets the sentinel key.
+func (l *SessionLimiter) sentinelEnabled() bool {
+	return l.config.EnableSentinelRateLimiter || l.config.DRLEnableSentinelRateLimiter
+}
+
+// sentinelTTL returns how long the sentinel key blocks requests after a blocked hit.
+// With spike arrest on that's a whole period. With it off, the block lasts until
+// the sliding log lets hits through again; a whole period if that is unknown.
+func (l *SessionLimiter) sentinelTTL(stats rate.Stats, per float64) time.Duration {
+	period := time.Second * time.Duration(per)
+
+	if !l.config.DisableRateLimitSpikeArrest || stats.Reset <= 0 {
+		return period
+	}
+
+	// Redis expiry has millisecond resolution: round up, so a block never becomes 0 ms.
+	return min((stats.Reset + time.Millisecond - 1).Truncate(time.Millisecond), period)
+}
+
 func (l *SessionLimiter) limitSentinel(
 	r *http.Request,
 	session *user.SessionState,
 	rateLimiterKey string,
 	apiLimit *user.APILimit,
 	dryRun bool,
-) (time.Duration, bool) {
+) (expires time.Duration, blocked bool) {
 
 	defer func() {
-		go l.limitRedis(r, session, rateLimiterKey, apiLimit, dryRun)
+		// The sliding log runs after the request is answered. Tell it the answer:
+		// with spike arrest off it records only the hits let through here.
+		decision := sentinelLetThrough
+		if blocked {
+			decision = sentinelBlocked
+		}
+
+		go l.slidingLog(r, session, rateLimiterKey, apiLimit, dryRun, decision)
 	}()
 
-	expires, err := l.limiterStorage.TTL(l.Context(), rateLimiterKey+SentinelRateLimitKeyPostfix).Result()
+	// TTL rounds to the nearest second, so a sentinel with less than half a second
+	// left reads as expired and lets every hit through. With spike arrest off the
+	// sentinel lasts until the window slides, often under a second, so read it in
+	// milliseconds. With spike arrest on, TTL is kept as it was.
+	ttl := l.limiterStorage.TTL
+	if l.config.DisableRateLimitSpikeArrest {
+		ttl = l.limiterStorage.PTTL
+	}
+
+	expires, err := ttl(l.Context(), rateLimiterKey+SentinelRateLimitKeyPostfix).Result()
 
 	if err != nil {
 		return 0, false

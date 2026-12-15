@@ -837,6 +837,9 @@
     "enable_sentinel_rate_limiter": {
       "type": "boolean"
     },
+    "disable_rate_limit_spike_arrest": {
+      "type": "boolean"
+    },
     "enable_separate_cache_store": {
       "type": "boolean"
     },
