@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	restmcpadapter "github.com/TykTechnologies/tyk/internal/mcp/adapter"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
@@ -469,14 +471,38 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 		CallerProxyAPIID: callerProxyID,
 	})
 
-	handler, _, ok := gw.findInternalHttpHandlerByNameOrID(sourceRESTAPIID)
+	handler, sourceSpec, ok := gw.findInternalHttpHandlerByNameOrID(sourceRESTAPIID)
 	if !ok {
 		return nil, fmt.Errorf("source REST API %q handler not found", sourceRESTAPIID)
 	}
+	prefixSourceListenPath(upstreamReq, sourceSpec)
 
 	rec := restmcpadapter.NewRecorder()
 	handler.ServeHTTP(rec, upstreamReq)
 	return rec, nil
+}
+
+// prefixSourceListenPath puts the source API's listen path in front of a tool
+// call's operation path, so the source API handles the call as it handles a
+// direct call to that operation: it strips its listen path, or keeps it, by
+// its own setting, and looks up the operation in what remains. Without it, an
+// operation path that starts with the listen path loses that part, and an API
+// that keeps its listen path never sends it upstream.
+//
+// A templated listen path (/{tenant}/) has no value to put in front, so the
+// request is left as it is.
+func prefixSourceListenPath(r *http.Request, sourceSpec *APISpec) {
+	if r == nil || sourceSpec == nil || sourceSpec.Proxy.ListenPath == "" {
+		return
+	}
+	listenPath := strings.TrimSuffix(sourceSpec.Proxy.ListenPath, "/")
+	if listenPath == "" || httputil.IsMuxTemplate(listenPath) {
+		return
+	}
+	r.URL.Path = listenPath + r.URL.Path
+	if r.URL.RawPath != "" {
+		r.URL.RawPath = listenPath + r.URL.RawPath
+	}
 }
 
 func logMCPToolHiddenFromCaller(adapterSpec *APISpec, callerProxyID, toolName string) {
