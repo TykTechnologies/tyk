@@ -66,7 +66,6 @@ const (
 	// enough that an operator-supplied org ID cannot accidentally generate a
 	// collision when prepended to a cert ID inside Add().
 	embeddedPEMCacheKeyPrefix = "embedded-pem-"
-	index                     = "-index"
 )
 
 var (
