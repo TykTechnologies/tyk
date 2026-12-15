@@ -64,14 +64,15 @@ jobs:
         env:
           KEYS: ${{ steps.key.outputs.keys }}
           JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
-          JIRA_USER_EMAIL: ${{ secrets.JIRA_USER_EMAIL }}
-          JIRA_TOKEN: ${{ secrets.JIRA_TOKEN }}
+          # Base64 of "email:scoped-token", the same secret Tyk's Jira PR validator uses with
+          # JIRA_BASE_URL (the api.atlassian.com/ex/jira/<cloudId> gateway).
+          JIRA_READ_AUTH: ${{ secrets.JIRA_READ_AUTH }}
         run: |
           qa="$RUNNER_TEMP/qa"
           mkdir -p "$qa/out"
           # Credentials go to curl on stdin (printf is a shell builtin), never on its
           # command line, where other processes could read them.
-          auth() { printf 'user = "%s:%s"\n' "$JIRA_USER_EMAIL" "$JIRA_TOKEN"; }
+          auth() { printf 'header = "Authorization: Basic %s"\n' "$JIRA_READ_AUTH"; }
           jira() {
             auth | curl -K - -sSfL --retry 3 \
               -H 'Accept: application/json' "${JIRA_BASE_URL%/}/rest/api/2/issue/$JIRA_KEY$1"
@@ -257,14 +258,16 @@ jobs:
           KEY_VALUE: ${{ secrets.CI_CODE_REVIEW_KEY_VALUE }}
           GH_TOKEN_VALUE: ${{ github.token }}
           ORG_TOKEN: ${{ secrets.ORG_GH_TOKEN }}
-          JIRA_TOKEN: ${{ secrets.JIRA_TOKEN }}
+          JIRA_READ_AUTH: ${{ secrets.JIRA_READ_AUTH }}
         run: |
           out="$RUNNER_TEMP/qa/out"
           # The review comment and the run summary are public: refuse to pass on either
           # file if it holds a credential.
           for f in "$out/checklist.md" "$out/review.md"; do
             [ -f "$f" ] || continue
-            for s in "$KEY_ID" "$KEY_VALUE" "$GH_TOKEN_VALUE" "$ORG_TOKEN" "$JIRA_TOKEN"; do
+            # JIRA_READ_AUTH is base64 of "email:token"; check the token itself too.
+            jira_token=$(printf '%s' "$JIRA_READ_AUTH" | base64 -d 2>/dev/null | cut -d: -f2- || true)
+            for s in "$KEY_ID" "$KEY_VALUE" "$GH_TOKEN_VALUE" "$ORG_TOKEN" "$JIRA_READ_AUTH" "$jira_token"; do
               [ -n "$s" ] || continue
               # The value itself, or its base64 form.
               if grep -qF -- "$s" "$f" || grep -qF -- "$(printf '%s' "$s" | base64 -w0)" "$f"; then
