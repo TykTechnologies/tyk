@@ -20,6 +20,7 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) &&
        github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') ||
       (github.event_name == 'issues' &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) ||
@@ -27,27 +28,50 @@ jobs:
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
     runs-on: ubuntu-latest
     env:
-      VISOR_PROVIDER: ${{ vars.VISOR_PROVIDER || 'bedrock' }}
+      VISOR_PROVIDER: ${{ vars.VISOR_PROVIDER || 'tyk-bedrock' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Verify the PR behind a review comment
+        id: comment_pr
+        if: github.event_name == 'issue_comment' && github.event.issue.pull_request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          allowed=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '
+            .head.repo.full_name == .base.repo.full_name and
+            .user.login != "dependabot[bot]" and
+            (.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")')
+          echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
       - name: Check Visor provider settings
+        if: steps.comment_pr.outcome == 'skipped' || steps.comment_pr.outputs.allowed == 'true'
         id: visor_key
         shell: bash
         env:
           HAS_KEY: >-
-            ${{ (env.VISOR_PROVIDER == 'bedrock' && secrets.VISOR_BEDROCK_API_KEY != '') ||
+            ${{ (env.VISOR_PROVIDER == 'tyk-bedrock' && secrets.VISOR_TYK_APP_KEY != '') ||
+                (env.VISOR_PROVIDER == 'bedrock' && secrets.VISOR_BEDROCK_API_KEY != '') ||
                 (env.VISOR_PROVIDER == 'fireworks' && secrets.FIREWORKS_API_KEY != '') ||
                 (env.VISOR_PROVIDER == 'google' && secrets.GOOGLE_API_KEY != '') ||
                 (env.VISOR_PROVIDER == 'openai' && secrets.VISOR_OPENAI_API_KEY != '') }}
           MODEL: >-
-            ${{ (env.VISOR_PROVIDER == 'bedrock' && (vars.VISOR_BEDROCK_MODEL || 'us.amazon.ergo-1.0')) ||
+            ${{ (env.VISOR_PROVIDER == 'tyk-bedrock' && 'us.amazon.ergo-1.0') ||
+                (env.VISOR_PROVIDER == 'bedrock' && (vars.VISOR_BEDROCK_MODEL || 'us.amazon.ergo-1.0')) ||
                 (env.VISOR_PROVIDER == 'fireworks' && vars.VISOR_FIREWORKS_MODEL) ||
                 (env.VISOR_PROVIDER == 'google' && vars.VISOR_GOOGLE_MODEL) ||
                 (env.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_MODEL) || '' }}
         run: |
           set -euo pipefail
           case "$VISOR_PROVIDER" in
+            tyk-bedrock)
+              if [[ "$HAS_KEY" != true ]]; then
+                echo "::error::Set VISOR_TYK_APP_KEY for Tyk AI Studio"
+                exit 1
+              fi
+              provider=bedrock ;;
             fireworks) provider=openai ;;
             bedrock|google|openai) provider=$VISOR_PROVIDER ;;
             *) echo "::error::Unsupported VISOR_PROVIDER"; exit 1 ;;
@@ -71,7 +95,7 @@ jobs:
           esac
           dir=$(mktemp -d "$RUNNER_TEMP/visor-probe.XXXXXXXX")
           asset="probe-v0.6.0-rc348-${arch}-unknown-linux-musl"
-          curl -fsSL --retry 3 --max-time 60 "https://github.com/probelabs/probe/releases/download/v0.6.0-rc348/$asset.tar.gz" -o "$dir/probe.tar.gz"
+          curl -fsSL --retry 3 --retry-max-time 100 --max-time 60 "https://github.com/probelabs/probe/releases/download/v0.6.0-rc348/$asset.tar.gz" -o "$dir/probe.tar.gz"
           echo "$sha  $dir/probe.tar.gz" | sha256sum --check
           tar -xzf "$dir/probe.tar.gz" -C "$dir" --strip-components=1 "$asset/probe"
           "$dir/probe" --version
@@ -87,7 +111,10 @@ jobs:
           private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
           installation-id: ${{ secrets.PROBE_APP_INSTALLATION_ID }}
         env:
-          AWS_BEDROCK_API_KEY: ${{ env.VISOR_PROVIDER == 'bedrock' && secrets.VISOR_BEDROCK_API_KEY || '' }}
+          AWS_BEDROCK_BASE_URL: ${{ env.VISOR_PROVIDER == 'tyk-bedrock' && 'https://ai-gateway.tyk.technology/llm/stream/amazon-bedrock-ergo' || '' }}
+          AWS_BEDROCK_API_KEY: >-
+            ${{ (env.VISOR_PROVIDER == 'tyk-bedrock' && secrets.VISOR_TYK_APP_KEY) ||
+                (env.VISOR_PROVIDER == 'bedrock' && secrets.VISOR_BEDROCK_API_KEY) || '' }}
           GOOGLE_API_KEY: ${{ env.VISOR_PROVIDER == 'google' && secrets.GOOGLE_API_KEY || '' }}
           GOOGLE_API_URL: ${{ env.VISOR_PROVIDER == 'google' && (vars.VISOR_GOOGLE_API_URL || secrets.GOOGLE_API_URL) || '' }}
           OPENAI_API_KEY: >-
@@ -104,4 +131,4 @@ jobs:
           DISABLE_FALLBACK: '1'
           MAX_TOOL_ITERATIONS: '8'
           PROBE_MAX_OUTPUT_TOKENS: ${{ vars.VISOR_TOOL_OUTPUT_TOKENS || '4096' }}
-          MAX_RESPONSE_TOKENS: ${{ vars.VISOR_MAX_RESPONSE_TOKENS || (env.VISOR_PROVIDER == 'bedrock' && '16384') || '' }}
+          MAX_RESPONSE_TOKENS: ${{ vars.VISOR_MAX_RESPONSE_TOKENS || (steps.visor_key.outputs.provider == 'bedrock' && '16384') || '' }}
