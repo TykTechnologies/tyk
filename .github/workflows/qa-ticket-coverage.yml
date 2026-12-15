@@ -1,0 +1,343 @@
+# QA ticket coverage review, run by CI when a pull request that names a Jira ticket is
+# opened, reopened or marked ready for review. Pushes do not start a review; to review again
+# after new pushes, close the PR and reopen it.
+#
+# Copy this file to .github/workflows/qa-ticket-coverage.yml in the repository whose PRs
+# should get a QA review. Setup, secrets and limits: docs/ci/qa-ticket-coverage.md in
+# TykTechnologies/tyk-agentic-development.
+#
+# Two jobs keep the model away from any write access:
+#   review: fetches the Jira ticket and the PRs (metadata and diffs) before the model starts,
+#           then runs the qa-ticket-coverage skill with file tools only (no shell, no web, no
+#           GitHub or Jira credentials) and writes the review to files.
+#   post:   no model. Posts the review as one plain comment review (never approve or
+#           request changes), and skips posting when it repeats the last QA review.
+name: QA ticket coverage
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: qa-ticket-coverage-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # Skip drafts (they are reviewed when marked ready), and PRs from forks: secrets are
+    # not available to them. PRs without a Jira key end in the first step.
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_review: ${{ steps.result.outputs.has_review }}
+      jira_key: ${{ steps.ticket.outputs.key }}
+    env:
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Find Jira key candidates (title, then branch, then body)
+        id: key
+        run: |
+          # Words such as UTF-8 or SHA-256 look like keys too, so keep every candidate in
+          # order; the next step uses the first one Jira knows.
+          keys=$(for text in "$PR_TITLE" "$PR_BRANCH" "$PR_BODY"; do
+                   # Not \b: "_" counts as a word character, so TT-1234_fix would be missed.
+                   printf '%s\n' "$text" | grep -oE '(^|[^A-Za-z0-9])[A-Z][A-Z0-9]+-[0-9]+' | sed -E 's/^[^A-Z]//' || true
+                 done | grep -E '^[A-Z][A-Z0-9]+-[0-9]+$' | awk '!seen[$0]++' | head -n 10 | paste -sd' ' - || true)
+          [ -n "$keys" ] || echo "No Jira key in the PR title, branch or body; nothing to review."
+          echo "keys=$keys" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the Jira ticket
+        id: ticket
+        if: steps.key.outputs.keys != ''
+        env:
+          KEYS: ${{ steps.key.outputs.keys }}
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_USER_EMAIL: ${{ secrets.JIRA_USER_EMAIL }}
+          JIRA_TOKEN: ${{ secrets.JIRA_TOKEN }}
+        run: |
+          qa="$RUNNER_TEMP/qa"
+          mkdir -p "$qa/out"
+          # Credentials go to curl on stdin (printf is a shell builtin), never on its
+          # command line, where other processes could read them.
+          auth() { printf 'user = "%s:%s"\n' "$JIRA_USER_EMAIL" "$JIRA_TOKEN"; }
+          jira() {
+            auth | curl -K - -sSfL --retry 3 \
+              -H 'Accept: application/json' "${JIRA_BASE_URL%/}/rest/api/2/issue/$JIRA_KEY$1"
+          }
+          JIRA_KEY=""
+          for k in $KEYS; do
+            # A light probe first; the full ticket is fetched once for the key that exists.
+            code=$(auth | curl -K - -sSL --retry 3 -o /dev/null -w '%{http_code}' \
+              -H 'Accept: application/json' \
+              "${JIRA_BASE_URL%/}/rest/api/2/issue/$k?fields=summary")
+            case "$code" in
+              200) JIRA_KEY="$k"; break ;;
+              400|403|404) echo "$k cannot be fetched (HTTP $code); trying the next candidate." ;;
+              *) echo "::error::Jira returned HTTP $code for $k."; exit 1 ;;
+            esac
+          done
+          if [ -z "$JIRA_KEY" ]; then
+            echo "::notice::None of the candidate keys ($KEYS) is a Jira issue; nothing to review."
+            echo "key=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jira '?expand=names&fields=*all' > "$qa/issue.json"
+          # The issue's own comment field can be cut short; fetch every comment, and the
+          # remote links, which can point to PRs in other repositories.
+          : > "$qa/comments.jsonl"
+          start=0
+          # At most 50 pages (5000 comments), whatever the paging data says.
+          for _ in $(seq 1 50); do
+            jira "/comment?startAt=$start&maxResults=100" > "$qa/page.json"
+            jq -c '(.comments // [])[]' "$qa/page.json" >> "$qa/comments.jsonl"
+            read -r n total < <(jq -r '"\((.comments // []) | length) \(.total // 0)"' "$qa/page.json")
+            start=$(( start + n ))
+            [ "$n" -gt 0 ] && [ "$start" -lt "$total" ] || break
+          done
+          # Remote links are only one source of PR links; carry on without them if refused.
+          jira '/remotelink' > "$qa/remotelinks.json" || echo '[]' > "$qa/remotelinks.json"
+          jq --slurpfile comments "$qa/comments.jsonl" --slurpfile links "$qa/remotelinks.json" \
+            '(.fields | del(.comment) | with_entries(select(.value != null and .value != [] and .value != ""))) as $f
+             | {key,
+              fields: $f,
+              # Field names only for the fields that are set, and comments without account
+              # metadata, to keep the file the model reads small.
+              names: ((.names // {}) | with_entries(select(.key as $k | $f | has($k)))),
+              comments: ($comments | map({author: .author?.displayName, created, updated, body})),
+              remote_links: (($links[0] // []) | if type == "array" then . else [] end | map({relationship, url: .object?.url, title: .object?.title}))}' \
+            "$qa/issue.json" > "$qa/ticket.json"
+          rm -f "$qa/issue.json" "$qa/page.json" "$qa/comments.jsonl" "$qa/remotelinks.json"
+          echo "key=$JIRA_KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the PRs (metadata and diffs) for the model
+        if: steps.ticket.outputs.key != ''
+        env:
+          JIRA_KEY: ${{ steps.ticket.outputs.key }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The model gets no shell, so every PR it may need is fetched here: this PR, PRs
+          # that carry the key in TykTechnologies, and PR links in the ticket's remote links.
+          # This uses the workflow's own read-only token on purpose: search and reads reach
+          # this repository and public ones only. PRs in private repositories are listed as
+          # no-access, so their code never reaches a review posted on a public PR.
+          qa="$RUNNER_TEMP/qa"
+          mkdir -p "$qa/prs"
+          re='^https://github\.com/TykTechnologies/[A-Za-z0-9._-]+/pull/[0-9]+$'
+          { printf '%s\n' "$PR_URL"
+            gh search prs "$JIRA_KEY org:TykTechnologies" --json url --jq '.[].url' || true
+            jq -r '.remote_links[]?.url // empty' "$qa/ticket.json"
+          } | grep -E "$re" | awk '!seen[$0]++' | head -n 20 > "$qa/pr-urls.txt"
+          : > "$qa/prs/index.tsv"
+          while read -r url; do
+            name=$(printf '%s' "$url" | sed -E 's#^https://github\.com/TykTechnologies/##; s#/pull/#-#')
+            if gh pr view "$url" --json url,title,body,state,isDraft,author,headRefName,headRefOid,files,reviews,comments \
+                 > "$qa/prs/$name.json" 2>/dev/null; then
+              # Drafts and PRs closed without merging are not reviewed, so skip their diffs.
+              entry="$name"
+              if [ "$(jq -r 'if .isDraft or .state == "CLOSED" then "skip" else "get" end' "$qa/prs/$name.json")" = get ] \
+                 && ! gh pr diff "$url" > "$qa/prs/$name.diff" 2>/dev/null; then
+                # Too large for the API, for example; the skill reports it as not checked.
+                rm -f "$qa/prs/$name.diff"
+                entry="$name no-diff"
+              fi
+              printf '%s\t%s\n' "$url" "$entry" >> "$qa/prs/index.tsv"
+            else
+              rm -f "$qa/prs/$name.json" "$qa/prs/$name.diff"
+              printf '%s\tno-access\n' "$url" >> "$qa/prs/index.tsv"
+            fi
+          done < "$qa/pr-urls.txt"
+          rm -f "$qa/pr-urls.txt"
+
+      - name: Check out the PR's code (read only, for the model)
+        if: steps.ticket.outputs.key != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr-code
+          persist-credentials: false
+
+      # The rendered skill from the dist branch, which CI publishes from every verified
+      # commit on main (adapter frontmatter applied), not the raw source on main.
+      - name: Get the qa-ticket-coverage skill
+        if: steps.ticket.outputs.key != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TykTechnologies/tyk-agentic-development
+          ref: dist
+          token: ${{ secrets.ORG_GH_TOKEN }}
+          path: skill-src
+          sparse-checkout: plugins/claude/tyk-engineering/skills/qa-ticket-coverage
+          persist-credentials: false
+
+      - name: Remove symbolic links from the PR's code
+        if: steps.ticket.outputs.key != ''
+        run: |
+          # A link in the PR could point the model's file tools at runner files such as
+          # /proc/self/environ; the model only needs regular files.
+          find "$GITHUB_WORKSPACE/pr-code" -type l -print -delete
+          # The git history is not needed to read the code, and only slows the file tools.
+          rm -rf "$GITHUB_WORKSPACE/pr-code/.git"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: steps.ticket.outputs.key != ''
+        with:
+          node-version: "22"
+
+      # Installed in its own step, so its install script (which sets up the native binary) never sees the model's keys.
+      - name: Install Claude Code
+        if: steps.ticket.outputs.key != ''
+        run: npm install -g @anthropic-ai/claude-code@2.1.247
+
+      - name: Run the review
+        if: steps.ticket.outputs.key != ''
+        env:
+          JIRA_KEY: ${{ steps.ticket.outputs.key }}
+          QA_CI_MODE: "1"
+          # Model access through Amazon Bedrock with the CI code-review key pair.
+          CLAUDE_CODE_USE_BEDROCK: "1"
+          AWS_ACCESS_KEY_ID: ${{ secrets.CI_CODE_REVIEW_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CI_CODE_REVIEW_KEY_VALUE }}
+          AWS_REGION: ${{ vars.CI_CODE_REVIEW_AWS_REGION || 'us-east-1' }}
+          ANTHROPIC_MODEL: ${{ vars.CI_CODE_REVIEW_MODEL }}
+        run: |
+          [ -n "$ANTHROPIC_MODEL" ] || unset ANTHROPIC_MODEL
+          work="$RUNNER_TEMP/qa/work"
+          mkdir -p "$work/.claude/skills"
+          cp -R skill-src/plugins/claude/tyk-engineering/skills/qa-ticket-coverage "$work/.claude/skills/"
+          cd "$work"
+          prompt="/qa-ticket-coverage ci
+          PR: $PR_URL
+          Jira key: $JIRA_KEY
+          Head commit: $HEAD_SHA
+          Ticket file: $RUNNER_TEMP/qa/ticket.json
+          PR folder: $RUNNER_TEMP/qa/prs
+          Repository checkout: $GITHUB_WORKSPACE/pr-code
+          Output folder: $RUNNER_TEMP/qa/out"
+          # The checkout is added as a readable folder, not used as the working folder, so
+          # settings or hooks in the PR's own .claude folder are never loaded.
+          # File tools are limited to these folders, so the model cannot read runner files
+          # such as /proc/self/environ; writes go only to the output folder. No shell, no web.
+          # Claude Code permission-rule syntax: a rule path starting with "//" is an absolute
+          # path ("/$qa_dir" is "//home/runner/..."), and an Edit(path) rule covers every
+          # file-editing tool, including Write creating a new file; a Write(path) rule is not
+          # matched. Checked with a headless run: reads outside these folders were refused
+          # and a new file was created only in the output folder.
+          qa_dir="$RUNNER_TEMP/qa"
+          code_dir="$GITHUB_WORKSPACE/pr-code"
+          claude -p "$prompt" \
+            --permission-mode default \
+            --add-dir "$qa_dir" \
+            --add-dir "$code_dir" \
+            --max-turns 80 \
+            --allowed-tools \
+              "Read(/$work/**)" "Read(/$qa_dir/**)" "Read(/$code_dir/**)" \
+              "Grep(/$qa_dir/**)" "Grep(/$code_dir/**)" \
+              "Glob(/$qa_dir/**)" "Glob(/$code_dir/**)" \
+              "Edit(/$qa_dir/out/**)" \
+            --disallowed-tools "Bash" "WebFetch" "WebSearch" \
+              "Read(//proc/**)" "Read(//sys/**)"
+
+      - name: Check the result
+        id: result
+        if: steps.ticket.outputs.key != ''
+        env:
+          KEY_ID: ${{ secrets.CI_CODE_REVIEW_KEY_ID }}
+          KEY_VALUE: ${{ secrets.CI_CODE_REVIEW_KEY_VALUE }}
+          GH_TOKEN_VALUE: ${{ github.token }}
+          ORG_TOKEN: ${{ secrets.ORG_GH_TOKEN }}
+          JIRA_TOKEN: ${{ secrets.JIRA_TOKEN }}
+        run: |
+          out="$RUNNER_TEMP/qa/out"
+          # The review comment and the run summary are public: refuse to pass on either
+          # file if it holds a credential.
+          for f in "$out/checklist.md" "$out/review.md"; do
+            [ -f "$f" ] || continue
+            for s in "$KEY_ID" "$KEY_VALUE" "$GH_TOKEN_VALUE" "$ORG_TOKEN" "$JIRA_TOKEN"; do
+              [ -n "$s" ] || continue
+              # The value itself, or its base64 form.
+              if grep -qF -- "$s" "$f" || grep -qF -- "$(printf '%s' "$s" | base64 -w0)" "$f"; then
+                echo "::error::$(basename "$f") contains a credential; not publishing it."
+                exit 1
+              fi
+            done
+            if grep -qiE 'secret[_ ]?access[_ ]?key["'"'"' :=]+[A-Za-z0-9/+]{40}' "$f" \
+               || grep -qE 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|(AKIA|ASIA)[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY' "$f"; then
+              echo "::error::$(basename "$f") looks like it contains a token or key; not publishing it."
+              exit 1
+            fi
+          done
+          if [ -f "$out/checklist.md" ] && [ "$(wc -c < "$out/checklist.md")" -gt 60000 ]; then
+            echo "::warning::The checklist is too long for the job summary; not showing it."
+          elif [ -f "$out/checklist.md" ]; then
+            { echo "## QA checklist (not posted)"; cat "$out/checklist.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ ! -s "$out/review.md" ]; then
+            echo "has_review=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$(wc -c < "$out/review.md")" -gt 20000 ]; then
+            echo "::error::The review is too long to post."
+            exit 1
+          fi
+          { echo "## QA review (to be posted)"; cat "$out/review.md"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "has_review=true" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the review for the post job
+        if: steps.result.outputs.has_review == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-review
+          path: ${{ runner.temp }}/qa/out/review.md
+          retention-days: 7
+
+  post:
+    needs: review
+    if: needs.review.outputs.has_review == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Get the review
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: qa-review
+          path: ${{ runner.temp }}/qa
+
+      - name: Post the review as a comment
+        env:
+          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          body="$RUNNER_TEMP/qa/review.md"
+          # The review covers one commit. If the PR moved on while it ran, post nothing;
+          # close and reopen the PR to review the new head.
+          pr=$(gh pr view "$PR_URL" --json headRefOid,reviews)
+          head=$(jq -r .headRefOid <<< "$pr")
+          if [ "$head" != "$REVIEWED_SHA" ]; then
+            echo "::notice::The PR head moved from $REVIEWED_SHA to $head during the review; not posting. Close and reopen the PR to review again."
+            exit 0
+          fi
+          last=$(jq -r '[(.reviews // [])[] | select((.author.login == "github-actions" or .author.login == "github-actions[bot]") and ((.body // "") | startswith("**QA review for")))] | last | .body // ""' <<< "$pr")
+          # GitHub may return the body with CRLF line endings; compare without them.
+          if [ "$(printf '%s' "$last" | tr -d '\r')" = "$(tr -d '\r' < "$body")" ]; then
+            echo "Same as the last QA review; not posting again."
+            exit 0
+          fi
+          gh pr review "$PR_URL" --comment --body-file "$body"
