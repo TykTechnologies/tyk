@@ -169,6 +169,20 @@ jobs:
           path: pr-code
           persist-credentials: false
 
+      # A short-lived token that can only read tyk-agentic-development (private), from the
+      # GitHub App Tyk workflows already use for private repositories. It is used by the
+      # next step only, and not kept in the checkout.
+      - name: Get a token to read the skill repository
+        id: skill-token
+        if: steps.ticket.outputs.key != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PROBE_APP_ID }}
+          private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
+          owner: TykTechnologies
+          repositories: tyk-agentic-development
+          permission-contents: read
+
       # The rendered skill from the dist branch, which CI publishes from every verified
       # commit on main (adapter frontmatter applied), not the raw source on main.
       - name: Get the qa-ticket-coverage skill
@@ -177,7 +191,7 @@ jobs:
         with:
           repository: TykTechnologies/tyk-agentic-development
           ref: dist
-          token: ${{ secrets.ORG_GH_TOKEN }}
+          token: ${{ steps.skill-token.outputs.token }}
           path: skill-src
           sparse-checkout: plugins/claude/tyk-engineering/skills/qa-ticket-coverage
           persist-credentials: false
@@ -257,7 +271,7 @@ jobs:
           KEY_ID: ${{ secrets.CI_CODE_REVIEW_KEY_ID }}
           KEY_VALUE: ${{ secrets.CI_CODE_REVIEW_KEY_VALUE }}
           GH_TOKEN_VALUE: ${{ github.token }}
-          ORG_TOKEN: ${{ secrets.ORG_GH_TOKEN }}
+          SKILL_TOKEN: ${{ steps.skill-token.outputs.token }}
           JIRA_READ_AUTH: ${{ secrets.JIRA_READ_AUTH }}
         run: |
           out="$RUNNER_TEMP/qa/out"
@@ -267,7 +281,7 @@ jobs:
             [ -f "$f" ] || continue
             # JIRA_READ_AUTH is base64 of "email:token"; check the token itself too.
             jira_token=$(printf '%s' "$JIRA_READ_AUTH" | base64 -d 2>/dev/null | cut -d: -f2- || true)
-            for s in "$KEY_ID" "$KEY_VALUE" "$GH_TOKEN_VALUE" "$ORG_TOKEN" "$JIRA_READ_AUTH" "$jira_token"; do
+            for s in "$KEY_ID" "$KEY_VALUE" "$GH_TOKEN_VALUE" "$SKILL_TOKEN" "$JIRA_READ_AUTH" "$jira_token"; do
               [ -n "$s" ] || continue
               # The value itself, or its base64 form.
               if grep -qF -- "$s" "$f" || grep -qF -- "$(printf '%s' "$s" | base64 -w0)" "$f"; then
