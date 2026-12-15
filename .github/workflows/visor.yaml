@@ -23,10 +23,11 @@ jobs:
         with:
           provider: ${{ vars.VISOR_PROVIDER || 'tyk-bedrock' }}
           bedrock-proxy: tyk-bedrock
-          proxy-secret: VISOR_TYK_APP_KEY
       - name: Checkout code
         if: steps.review.outputs.allowed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: probelabs/visor@dd42da89ad68ba1a4201728440fcf4588fbafba2 # action-v0.1.202.1
         if: steps.review.outputs.allowed == 'true'
         timeout-minutes: 15
@@ -36,11 +37,16 @@ jobs:
           private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
           installation-id: ${{ secrets.PROBE_APP_INSTALLATION_ID }}
         env:
-          VISOR_API_KEY: ${{ secrets[steps.review.outputs.key] }}
+          VISOR_API_KEY: >-
+            ${{ ((vars.VISOR_PROVIDER || 'tyk-bedrock') == 'tyk-bedrock' && secrets.VISOR_TYK_APP_KEY) ||
+                (vars.VISOR_PROVIDER == 'bedrock' && secrets.VISOR_BEDROCK_API_KEY) ||
+                (vars.VISOR_PROVIDER == 'google' && secrets.GOOGLE_API_KEY) ||
+                (vars.VISOR_PROVIDER == 'fireworks' && secrets.FIREWORKS_API_KEY) ||
+                (vars.VISOR_PROVIDER == 'openai' && secrets.VISOR_OPENAI_API_KEY) || '' }}
           VISOR_MODEL: ${{ steps.review.outputs.profile == 'bedrock-proxy' && 'us.amazon.ergo-1.0' || vars[steps.review.outputs.model_var] || (steps.review.outputs.profile == 'bedrock' && 'us.amazon.ergo-1.0') || '' }}
           VISOR_BEDROCK_PROXY_URL: https://ai-gateway.tyk.technology/llm/stream/amazon-bedrock-ergo
-          VISOR_GOOGLE_API_URL: ${{ steps.review.outputs.profile == 'google' && (vars.VISOR_GOOGLE_API_URL || secrets.GOOGLE_API_URL) || '' }}
-          VISOR_OPENAI_API_URL: ${{ vars.VISOR_OPENAI_API_URL }}
+          VISOR_GOOGLE_API_URL: ${{ vars.VISOR_PROVIDER == 'google' && (vars.VISOR_GOOGLE_API_URL || secrets.GOOGLE_API_URL) || '' }}
+          VISOR_OPENAI_API_URL: ${{ vars.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_API_URL || '' }}
           AWS_REGION: ${{ vars.VISOR_AWS_REGION || 'us-west-2' }}
           PROBE_MAX_OUTPUT_TOKENS: ${{ vars.VISOR_TOOL_OUTPUT_TOKENS }}
           MAX_RESPONSE_TOKENS: ${{ vars.VISOR_MAX_RESPONSE_TOKENS }}
