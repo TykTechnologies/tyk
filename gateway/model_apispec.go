@@ -473,14 +473,18 @@ func (a *APISpec) matcher() endpointMatcher {
 	return a.endpointMatcher
 }
 
-// newEndpointMatcher picks the matcher for the API. Tyk OAS APIs match the
-// path proxied upstream unless allow_unsafe_listen_path_matching is set;
-// Tyk Classic APIs keep legacyEndpointMatcher.
+// newEndpointMatcher picks the matcher for the API. Tyk OAS and Tyk Classic
+// APIs match the path proxied upstream; allow_unsafe_listen_path_matching
+// restores legacyEndpointMatcher for both.
 func newEndpointMatcher(spec *APISpec) endpointMatcher {
-	if spec.IsOAS && !spec.GlobalConfig.AllowUnsafeListenPathMatching {
+	switch {
+	case spec.GlobalConfig.AllowUnsafeListenPathMatching:
+		return legacyEndpointMatcher{}
+	case spec.IsOAS:
 		return oasEndpointMatcher{}
+	default:
+		return classicEndpointMatcher{}
 	}
-	return legacyEndpointMatcher{}
 }
 
 // legacyEndpointMatcher is the matching every API used before TT-18034: the
@@ -552,6 +556,49 @@ func (oasEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpe
 
 func (oasEndpointMatcher) grants(r *http.Request, spec *URLSpec, api *APISpec) bool {
 	return api.oasOperationMatches(r, spec)
+}
+
+// classicEndpointMatcher matches Tyk Classic endpoints against the path proxied
+// upstream: the listen path is stripped once, in matchesPath. The full URL is
+// tried only where it cannot widen what reaches the upstream: block list and
+// internal entries, VEM paths, and APIs that do not strip the listen path, for
+// which the full URL is the path proxied upstream. Unlike oasEndpointMatcher,
+// allow entries keep the regex verdict, as Classic has no declared operations.
+type classicEndpointMatcher struct{}
+
+func (classicEndpointMatcher) matchPath(_ *http.Request, path string, _ *APISpec) string {
+	return path
+}
+
+func (classicEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
+	clean := api.StripListenPath(reqPath)
+	noVersion := api.StripVersionPath(clean)
+	// match /users
+	if noVersion != clean && spec.spec.MatchString(noVersion) {
+		return true
+	}
+	// match /v3/users
+	if spec.spec.MatchString(clean) {
+		return true
+	}
+	// match /listenpath/v3/users only where it cannot approve one endpoint
+	// and proxy another.
+	if fullPathIsProxied(api) || spec.Status == BlackList || spec.Status == Internal || agentprotocol.IsProtocolVEMPath(reqPath) {
+		return spec.spec.MatchString(reqPath)
+	}
+	return false
+}
+
+func (classicEndpointMatcher) grants(*http.Request, *URLSpec, *APISpec) bool {
+	return true
+}
+
+// fullPathIsProxied reports whether the full request path, including the listen
+// path, is the path proxied upstream, so matching against it cannot approve one
+// endpoint and proxy another. Tyk OAS endpoint paths are relative to the listen
+// path by definition, so this only applies to Tyk Classic APIs.
+func fullPathIsProxied(api *APISpec) bool {
+	return !api.IsOAS && !api.Proxy.StripListenPath
 }
 
 // oasOperationMatches reports whether the request targets exactly the OAS
