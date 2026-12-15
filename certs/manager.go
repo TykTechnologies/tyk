@@ -66,6 +66,7 @@ const (
 	// enough that an operator-supplied org ID cannot accidentally generate a
 	// collision when prepended to a cert ID inside Add().
 	embeddedPEMCacheKeyPrefix = "embedded-pem-"
+	index                     = "-index"
 )
 
 var (
@@ -899,7 +900,7 @@ func (c *certificateManager) ListRawPublicKey(keyID string) (out interface{}) {
 }
 
 func (c *certificateManager) ListAllIds(prefix string) (out []string) {
-	indexKey := prefix + "-index"
+	indexKey := prefix + index
 	exists, _ := c.storage.Exists(indexKey)
 	if !c.migrateCertList || (exists && prefix != "") {
 		keys, _ := c.storage.GetListRange(indexKey, 0, -1)
@@ -960,7 +961,7 @@ func (c *certificateManager) Add(certData []byte, orgID string) (string, error) 
 	}
 
 	if orgID != "" {
-		c.storage.AppendToSet(orgID+"-index", "raw-"+certID)
+		c.storage.AppendToSet(orgID+index, "raw-"+certID)
 	}
 
 	return certID, nil
@@ -969,7 +970,7 @@ func (c *certificateManager) Add(certData []byte, orgID string) (string, error) 
 func (c *certificateManager) Delete(certID string, orgID string) {
 
 	if orgID != "" {
-		c.storage.RemoveFromList(orgID+"-index", "raw-"+certID)
+		c.storage.RemoveFromList(orgID+index, "raw-"+certID)
 	}
 
 	c.storage.DeleteKey("raw-" + certID)

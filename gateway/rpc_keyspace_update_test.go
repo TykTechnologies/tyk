@@ -104,11 +104,11 @@ func newKeyspaceTest(t *testing.T, hashKeys bool) *keyspaceTest {
 
 	master := &keyspaceMaster{keys: map[string]string{}}
 	dispatcher := gorpc.NewDispatcher()
-	dispatcher.AddFunc("Login", func(clientAddr, userKey string) bool {
+	dispatcher.AddFunc("Login", func(_, userKey string) bool {
 		return true
 	})
 	dispatcher.AddFunc("GetKey", master.getKey)
-	dispatcher.AddFunc("GetKeySpaceUpdate", func(clientAddr, orgID string) ([]string, error) {
+	dispatcher.AddFunc("GetKeySpaceUpdate", func(_, orgID string) ([]string, error) {
 		return nil, nil
 	})
 
