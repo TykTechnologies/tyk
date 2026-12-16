@@ -490,6 +490,40 @@ func TestToolCallsIntoATemplatedListenPath(t *testing.T) {
 		assert.Equal(t, []string{"POST /v1/orders/records"}, directBackend)
 	})
 
+	for _, stripVersion := range []bool{false, true} {
+		name := "strip on, URL-versioned, version kept"
+		if stripVersion {
+			name = "strip on, URL-versioned, version stripped"
+		}
+
+		t.Run(name+": validateRequest treats an invalid tool call as it does a direct call", func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			source := ordersSourceAPI(backend.URL, sourceAPIOptions{
+				listenPath: "/{tenant}/", strip: true, withQuantity: true,
+				middleware: map[string]*oas.Operation{"send_order": {ValidateRequest: &oas.ValidateRequest{Enabled: true}}},
+			})
+			source.VersionDefinition = apidef.VersionDefinition{
+				Enabled: true, Name: "v1", Default: apidef.Self, Location: apidef.URLLocation, Key: "x-api-version",
+				StripVersioningData: stripVersion,
+			}
+			ts, key := startOrdersTools(t, source, nil)
+
+			direct := callOrdersDirectly(t, ts, key, "/acme/v1/orders/records", `{"qty":0}`)
+			directBackend := backend.take()
+			if stripVersion {
+				require.Equal(t, http.StatusUnprocessableEntity, direct.Status)
+			}
+
+			result := callOrdersTool(t, ts, key, "send_order", `{"qty":0}`)
+			assert.Equal(t, direct.Status, result.UpstreamStatus)
+			assert.Equal(t, directBackend, backend.take())
+			if stripVersion {
+				assert.True(t, result.IsError)
+				assert.Empty(t, directBackend)
+			}
+		})
+	}
+
 	t.Run("strip on: a self loop matches its operation as it does for a direct call", func(t *testing.T) {
 		// The loop's path carries a tenant, so the source API strips it to
 		// match stock_items whether a direct call or a tool call entered the loop.
@@ -640,6 +674,75 @@ func TestToolCallsIntoAVersionedSourceAPI(t *testing.T) {
 	}
 }
 
+// A tool argument can set the version key when the source API declares it as
+// an operation parameter. The tool call's loop trust only reaches the default
+// version, so another version keeps its own authentication and access rights.
+func TestToolCallsCannotPickANonDefaultVersion(t *testing.T) {
+	for _, location := range []string{apidef.HeaderLocation, apidef.URLParamLocation} {
+		t.Run(location, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			base, v2 := versionedOrdersAPIs(backend.URL, true, apidef.VersionDefinition{
+				Location: location, Key: "x-api-version", Default: "v2", FallbackToDefault: true,
+			})
+			v3 := ordersSourceAPI(backend.URL, sourceAPIOptions{
+				apiID: "orders-rest-v3", listenPath: "/orders-v3/", strip: true,
+				middleware: map[string]*oas.Operation{"send_order": mockedOperation(http.StatusCreated, "v3 send_order mock")},
+			})
+			v3.Internal = true
+			v3.VersionDefinition.BaseID = base.APIID
+			base.VersionDefinition.Versions["v3"] = v3.APIID
+
+			in := "header"
+			if location == apidef.URLParamLocation {
+				in = "query"
+			}
+			sendOrder := base.OAS.Paths.Value("/orders/records").Post
+			sendOrder.Parameters = append(sendOrder.Parameters, &openapi3.ParameterRef{Value: &openapi3.Parameter{
+				Name: "x-api-version", In: in, Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			}})
+
+			ts, _ := startOrdersTools(t, base, nil, v2, v3)
+			// The key may use the base, v2 and the proxy, but not v3.
+			_, key := ts.CreateSession(func(s *user.SessionState) {
+				s.OrgID = mcpAggregatorRuntimeOrg
+				s.AccessRights = map[string]user.AccessDefinition{
+					base.APIID:   {APIID: base.APIID, APIName: base.APIID},
+					v2.APIID:     {APIID: v2.APIID, APIName: v2.APIID},
+					"orders-mcp": {APIID: "orders-mcp", APIName: "orders-mcp"},
+				}
+			})
+
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/orders/orders/records", nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", key)
+			if in == "header" {
+				req.Header.Set("x-api-version", "v3")
+			} else {
+				req.URL.RawQuery = "x-api-version=v3"
+			}
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+			result := callOrdersTool(t, ts, key, "send_order", `{"x-api-version":"v3"}`)
+			assert.Equal(t, http.StatusForbidden, result.UpstreamStatus)
+			assert.True(t, result.IsError)
+			assert.NotContains(t, result.Text, "v3 send_order mock")
+
+			result = callOrdersTool(t, ts, key, "send_order", `{}`)
+			assert.Equal(t, http.StatusCreated, result.UpstreamStatus)
+			assert.Contains(t, result.Text, "v2 send_order mock")
+
+			// An unknown version falls back to the default version.
+			result = callOrdersTool(t, ts, key, "send_order", `{"x-api-version":"v9"}`)
+			assert.Equal(t, http.StatusCreated, result.UpstreamStatus)
+			assert.Contains(t, result.Text, "v2 send_order mock")
+			assert.Empty(t, backend.take())
+		})
+	}
+}
+
 // A version map that names another organisation's API does not carry the
 // tool call's loop trust to that API. The loader binds every API a version map
 // names as a child version, so the organisation is what tells them apart.
@@ -691,6 +794,10 @@ func TestToolCallKeepsOnlyTheSourceAPIListenPath(t *testing.T) {
 
 func TestMCPAdapterLoopTrustHandOverOnlyAppliesToTheSourceItWasIssuedFor(t *testing.T) {
 	base := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest", OrgID: "acme"}}
+	base.VersionDefinition = apidef.VersionDefinition{
+		Default:  "v2",
+		Versions: map[string]string{"v2": "orders-rest-v2", "v3": "orders-rest-v3"},
+	}
 	child := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest-v2", OrgID: "acme"}}
 	child.VersionDefinition.BaseID = "orders-rest"
 	other := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "stock-rest", OrgID: "acme"}}
@@ -707,7 +814,13 @@ func TestMCPAdapterLoopTrustHandOverOnlyAppliesToTheSourceItWasIssuedFor(t *test
 	trust, _ = ctxGetMCPAdapterLoopTrust(req)
 	assert.Empty(t, trust.VersionAPIID, "an API that is not a child version of the source does not take the trust")
 
-	foreignChild := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest-v3", OrgID: "other-org"}}
+	nonDefaultChild := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest-v3", OrgID: "acme"}}
+	nonDefaultChild.VersionDefinition.BaseID = "orders-rest"
+	handOverMCPAdapterLoopTrust(req, base, nonDefaultChild)
+	trust, _ = ctxGetMCPAdapterLoopTrust(req)
+	assert.Empty(t, trust.VersionAPIID, "a child version other than the default does not take the trust")
+
+	foreignChild := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest-v4", OrgID: "other-org"}}
 	foreignChild.VersionDefinition.BaseID = "orders-rest"
 	handOverMCPAdapterLoopTrust(req, base, foreignChild)
 	trust, _ = ctxGetMCPAdapterLoopTrust(req)
