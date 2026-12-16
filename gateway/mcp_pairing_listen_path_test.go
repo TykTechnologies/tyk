@@ -1,0 +1,532 @@
+package gateway
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/mcp"
+	"github.com/TykTechnologies/tyk/user"
+)
+
+// recordingBackend answers 200 to any request and records the method and
+// escaped path of each.
+type recordingBackend struct {
+	*httptest.Server
+	mu       sync.Mutex
+	requests []string
+}
+
+func newRecordingBackend(t *testing.T) *recordingBackend {
+	t.Helper()
+	b := &recordingBackend{}
+	b.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		b.requests = append(b.requests, r.Method+" "+r.URL.EscapedPath())
+		b.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"from":"backend"}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(b.Close)
+	return b
+}
+
+// take returns the requests received since the last call.
+func (b *recordingBackend) take() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	requests := b.requests
+	b.requests = nil
+	return requests
+}
+
+type sourceAPIOptions struct {
+	apiID      string
+	listenPath string
+	strip      bool
+	middleware map[string]*oas.Operation
+	// withRecords adds POST /records (post_records), the path a tool call
+	// for send_order used to be matched as.
+	withRecords bool
+	// withQuantity gives send_order an optional body whose qty must be at least 1.
+	withQuantity bool
+}
+
+// ordersSourceAPI is a source REST API with POST /orders/records (send_order)
+// and POST /orders/{id}/cancel (cancel_order).
+func ordersSourceAPI(upstream string, opts sourceAPIOptions) *APISpec {
+	if opts.apiID == "" {
+		opts.apiID = "orders-rest"
+	}
+	doc := mcpRuntimeDoc(opts.apiID, upstream)
+	doc.GetTykExtension().Server.ListenPath = oas.ListenPath{Value: opts.listenPath, Strip: opts.strip}
+
+	sendOrder := &openapi3.Operation{OperationID: "send_order", Summary: "Send an order", Responses: openapi3.NewResponses()}
+	if opts.withQuantity {
+		qty := openapi3.NewIntegerSchema()
+		minimum := 1.0
+		qty.Min = &minimum
+		sendOrder.RequestBody = &openapi3.RequestBodyRef{Value: openapi3.NewRequestBody().
+			WithJSONSchema(openapi3.NewObjectSchema().WithProperty("qty", qty))}
+	}
+	doc.Paths.Set("/orders/records", &openapi3.PathItem{Post: sendOrder})
+	doc.Paths.Set("/orders/{id}/cancel", &openapi3.PathItem{Post: &openapi3.Operation{
+		OperationID: "cancel_order",
+		Summary:     "Cancel an order",
+		Parameters: openapi3.Parameters{{Value: &openapi3.Parameter{
+			Name: "id", In: "path", Required: true,
+			Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+		}}},
+		Responses: openapi3.NewResponses(),
+	}})
+	if opts.withRecords {
+		doc.Paths.Set("/records", &openapi3.PathItem{Post: &openapi3.Operation{
+			OperationID: "post_records", Summary: "Post records", Responses: openapi3.NewResponses(),
+		}})
+	}
+	if len(opts.middleware) > 0 {
+		doc.GetTykExtension().Middleware = &oas.Middleware{Operations: opts.middleware}
+	}
+	return requireToken(mcpRuntimeOASSpec(doc, false))
+}
+
+func mockedOperation(code int, from string) *oas.Operation {
+	return &oas.Operation{MockResponse: &oas.MockResponse{Enabled: true, Code: code, Body: `{"from":"` + from + `"}`}}
+}
+
+type toolResult struct {
+	UpstreamStatus int
+	IsError        bool
+	Text           string
+}
+
+// startOrdersTools loads the source API, any extra APIs (child versions) and
+// an API-to-MCP proxy allowing send_order and cancel_order, and returns a key
+// for the source API and the proxy.
+func startOrdersTools(t *testing.T, source *APISpec, configure func(*config.Config), extra ...*APISpec) (*Test, string) {
+	t.Helper()
+	ts := StartTest(configure)
+	t.Cleanup(ts.Close)
+	specs := append([]*APISpec{source}, extra...)
+	specs = append(specs, runtimeMCPProxySpec("orders-mcp", source.APIID, "send_order", "cancel_order"))
+	ts.Gw.LoadAPI(specs...)
+	_, key := ts.CreateSession(func(s *user.SessionState) {
+		s.OrgID = mcpAggregatorRuntimeOrg
+		s.AccessRights = map[string]user.AccessDefinition{
+			source.APIID: {APIID: source.APIID, APIName: source.APIID},
+			"orders-mcp": {APIID: "orders-mcp", APIName: "orders-mcp"},
+		}
+		for _, spec := range extra {
+			s.AccessRights[spec.APIID] = user.AccessDefinition{APIID: spec.APIID, APIName: spec.APIID}
+		}
+	})
+	return ts, key
+}
+
+func callOrdersTool(t *testing.T, ts *Test, key, tool, arguments string) toolResult {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + arguments +
+		`,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/orders-mcp/", strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", key)
+	req.Header.Set(mcp.HeaderProtocolVersion, mcp.ModernProtocolVersion)
+	req.Header.Set(mcp.HeaderMethod, mcp.MethodToolsCall)
+	req.Header.Set(mcp.HeaderName, tool)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+
+	var envelope struct {
+		Result struct {
+			Meta struct {
+				UpstreamHTTPStatus int `json:"upstreamHttpStatus"`
+			} `json:"_meta"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &envelope), string(raw))
+	result := toolResult{UpstreamStatus: envelope.Result.Meta.UpstreamHTTPStatus, IsError: envelope.Result.IsError}
+	if len(envelope.Result.Content) > 0 {
+		result.Text = envelope.Result.Content[0].Text
+	}
+	return result
+}
+
+type directResult struct {
+	Status int
+	Body   string
+}
+
+func callOrdersDirectly(t *testing.T, ts *Test, key, path, body string) directResult {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", key)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return directResult{Status: resp.StatusCode, Body: string(raw)}
+}
+
+// assertToolCallMatchesDirectCall makes a direct call to path, then the
+// send_order tool call, and checks both get the same status, the same body
+// and the same request at the backend.
+func assertToolCallMatchesDirectCall(t *testing.T, ts *Test, key string, backend *recordingBackend, path string) (directResult, []string) {
+	t.Helper()
+	direct := callOrdersDirectly(t, ts, key, path, "")
+	directBackend := backend.take()
+
+	result := callOrdersTool(t, ts, key, "send_order", `{}`)
+	assert.Equal(t, direct.Status, result.UpstreamStatus)
+	assert.JSONEq(t, direct.Body, result.Text)
+	assert.Equal(t, directBackend, backend.take())
+	return direct, directBackend
+}
+
+func TestToolCallsReachTheSourceAPIAsDirectCallsDo(t *testing.T) {
+	setups := []struct {
+		name       string
+		listenPath string
+		strip      bool
+		backend    string // the path the backend receives for send_order
+	}{
+		{"same prefix, strip on", "/orders/", true, "POST /orders/records"},
+		{"same prefix, strip off", "/orders/", false, "POST /orders/orders/records"},
+		{"different prefix, strip on", "/stock/", true, "POST /orders/records"},
+		{"different prefix, strip off", "/stock/", false, "POST /stock/orders/records"},
+	}
+
+	for _, setup := range setups {
+		t.Run("direct calls are unchanged: "+setup.name, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: setup.listenPath, strip: setup.strip}), nil)
+
+			assert.Equal(t, http.StatusOK, callOrdersDirectly(t, ts, key, setup.listenPath+"orders/records", "").Status)
+			assert.Equal(t, []string{setup.backend}, backend.take())
+		})
+
+		t.Run("the backend receives the path a direct call sends: "+setup.name, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: setup.listenPath, strip: setup.strip}), nil)
+
+			result := callOrdersTool(t, ts, key, "send_order", `{}`)
+			assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+			assert.Equal(t, []string{setup.backend}, backend.take())
+		})
+
+		t.Run("the tool call is matched to its own operation: "+setup.name, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+				listenPath: setup.listenPath, strip: setup.strip,
+				middleware: map[string]*oas.Operation{"send_order": mockedOperation(http.StatusCreated, "send_order mock")},
+			}), nil)
+
+			result := callOrdersTool(t, ts, key, "send_order", `{}`)
+			assert.Equal(t, http.StatusCreated, result.UpstreamStatus)
+			assert.Contains(t, result.Text, "send_order mock")
+			assert.Empty(t, backend.take())
+		})
+	}
+
+	t.Run("no other operation's middleware runs for the tool call", func(t *testing.T) {
+		// With prefix and suffix matching, /records does not match inside
+		// /orders/records, so only a wrongly stripped path reaches post_records.
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/orders/", strip: true, withRecords: true,
+			middleware: map[string]*oas.Operation{"post_records": mockedOperation(http.StatusAccepted, "post_records mock")},
+		}), func(c *config.Config) {
+			c.HttpServerOptions.EnablePathPrefixMatching = true
+			c.HttpServerOptions.EnablePathSuffixMatching = true
+		})
+
+		require.Equal(t, http.StatusOK, callOrdersDirectly(t, ts, key, "/orders/orders/records", "").Status)
+		require.Equal(t, []string{"POST /orders/records"}, backend.take())
+
+		result := callOrdersTool(t, ts, key, "send_order", `{}`)
+		assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+		assert.NotContains(t, result.Text, "post_records mock")
+		assert.Equal(t, []string{"POST /orders/records"}, backend.take())
+	})
+
+	t.Run("a tool call gets the middleware a direct call gets with default path matching", func(t *testing.T) {
+		// Default path matching is not anchored, so /records matches inside
+		// /orders/records for a direct call too. A tool call gets the same.
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/orders/", strip: true, withRecords: true,
+			middleware: map[string]*oas.Operation{"post_records": mockedOperation(http.StatusAccepted, "post_records mock")},
+		}), nil)
+
+		assertToolCallMatchesDirectCall(t, ts, key, backend, "/orders/orders/records")
+	})
+
+	t.Run("validateRequest refuses an invalid tool call before the backend", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/orders/", strip: true, withQuantity: true,
+			middleware: map[string]*oas.Operation{"send_order": {ValidateRequest: &oas.ValidateRequest{Enabled: true}}},
+		}), nil)
+
+		require.Equal(t, http.StatusUnprocessableEntity, callOrdersDirectly(t, ts, key, "/orders/orders/records", `{"qty":0}`).Status)
+		require.Empty(t, backend.take())
+
+		result := callOrdersTool(t, ts, key, "send_order", `{"qty":0}`)
+		assert.Equal(t, http.StatusUnprocessableEntity, result.UpstreamStatus)
+		assert.True(t, result.IsError)
+		assert.Contains(t, result.Text, "must be at least 1")
+		assert.Empty(t, backend.take())
+
+		result = callOrdersTool(t, ts, key, "send_order", `{"qty":1}`)
+		assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+		assert.Equal(t, []string{"POST /orders/records"}, backend.take())
+	})
+
+	rateLimited := func(backendURL string) *APISpec {
+		return ordersSourceAPI(backendURL, sourceAPIOptions{
+			listenPath: "/orders/", strip: true,
+			middleware: map[string]*oas.Operation{"send_order": {RateLimit: &oas.RateLimitEndpoint{
+				Enabled: true, Rate: 1, Per: oas.ReadableDuration(time.Minute),
+			}}},
+		})
+	}
+
+	t.Run("the operation's rate limit counts tool calls", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, rateLimited(backend.URL), nil)
+
+		assert.Equal(t, http.StatusOK, callOrdersTool(t, ts, key, "send_order", `{}`).UpstreamStatus)
+		assert.Equal(t, http.StatusTooManyRequests, callOrdersTool(t, ts, key, "send_order", `{}`).UpstreamStatus)
+		assert.Equal(t, []string{"POST /orders/records"}, backend.take())
+	})
+
+	t.Run("a tool call and a direct call share the operation's rate limit", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, rateLimited(backend.URL), nil)
+
+		assert.Equal(t, http.StatusOK, callOrdersTool(t, ts, key, "send_order", `{}`).UpstreamStatus)
+		assert.Equal(t, http.StatusTooManyRequests, callOrdersDirectly(t, ts, key, "/orders/orders/records", "").Status)
+		assert.Equal(t, []string{"POST /orders/records"}, backend.take())
+	})
+
+	t.Run("an operation with path parameters gets the path a direct call sends", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: "/orders/", strip: true}), nil)
+
+		require.Equal(t, http.StatusOK, callOrdersDirectly(t, ts, key, "/orders/orders/42/cancel", "").Status)
+		direct := backend.take()
+
+		result := callOrdersTool(t, ts, key, "cancel_order", `{"id":"42"}`)
+		assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+		assert.Equal(t, direct, backend.take())
+		assert.Equal(t, []string{"POST /orders/42/cancel"}, direct)
+	})
+
+	t.Run("an escaped path parameter keeps its encoding", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: "/orders/", strip: true}), nil)
+
+		require.Equal(t, http.StatusOK, callOrdersDirectly(t, ts, key, "/orders/orders/a%2Fb/cancel", "").Status)
+		direct := backend.take()
+
+		result := callOrdersTool(t, ts, key, "cancel_order", `{"id":"a/b"}`)
+		assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+		assert.Equal(t, direct, backend.take())
+		assert.Equal(t, []string{"POST /orders/a%2Fb/cancel"}, direct)
+	})
+
+	t.Run("the operation's allow list entry admits the tool call", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/orders/", strip: true, withRecords: true,
+			middleware: map[string]*oas.Operation{
+				"send_order":   {Allow: &oas.Allowance{Enabled: true}},
+				"cancel_order": {Allow: &oas.Allowance{Enabled: true}},
+			},
+		}), nil)
+
+		// /orders/records is not on the allow list once the listen path is stripped.
+		require.Equal(t, http.StatusForbidden, callOrdersDirectly(t, ts, key, "/orders/records", "").Status)
+		require.Empty(t, backend.take())
+
+		_, directBackend := assertToolCallMatchesDirectCall(t, ts, key, backend, "/orders/orders/records")
+		assert.Equal(t, []string{"POST /orders/records"}, directBackend)
+	})
+}
+
+// A templated listen path has no value a tool call could put in front, so a
+// tool call into such a source API keeps its path whole instead.
+func TestToolCallsIntoATemplatedListenPath(t *testing.T) {
+	t.Run("strip on: the backend receives the path a direct call sends", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: "/{tenant}/", strip: true}), nil)
+
+		_, directBackend := assertToolCallMatchesDirectCall(t, ts, key, backend, "/acme/orders/records")
+		assert.Equal(t, []string{"POST /orders/records"}, directBackend)
+	})
+
+	t.Run("strip on: the tool call is matched to its own operation", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/{tenant}/", strip: true,
+			middleware: map[string]*oas.Operation{"send_order": mockedOperation(http.StatusCreated, "send_order mock")},
+		}), nil)
+
+		result := callOrdersTool(t, ts, key, "send_order", `{}`)
+		assert.Equal(t, http.StatusCreated, result.UpstreamStatus)
+		assert.Contains(t, result.Text, "send_order mock")
+		assert.Empty(t, backend.take())
+	})
+
+	t.Run("strip on: validateRequest refuses an invalid tool call before the backend", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/{tenant}/", strip: true, withQuantity: true,
+			middleware: map[string]*oas.Operation{"send_order": {ValidateRequest: &oas.ValidateRequest{Enabled: true}}},
+		}), nil)
+
+		result := callOrdersTool(t, ts, key, "send_order", `{"qty":0}`)
+		assert.Equal(t, http.StatusUnprocessableEntity, result.UpstreamStatus)
+		assert.True(t, result.IsError)
+		assert.Empty(t, backend.take())
+
+		result = callOrdersTool(t, ts, key, "send_order", `{"qty":1}`)
+		assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+		assert.Equal(t, []string{"POST /orders/records"}, backend.take())
+	})
+
+	t.Run("strip on: an operation with path parameters gets the path a direct call sends", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: "/{tenant}/", strip: true}), nil)
+
+		require.Equal(t, http.StatusOK, callOrdersDirectly(t, ts, key, "/acme/orders/42/cancel", "").Status)
+		direct := backend.take()
+
+		result := callOrdersTool(t, ts, key, "cancel_order", `{"id":"42"}`)
+		assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+		assert.Equal(t, direct, backend.take())
+		assert.Equal(t, []string{"POST /orders/42/cancel"}, direct)
+	})
+
+	t.Run("strip off: the tool call is matched to its own operation", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/{tenant}/", strip: false,
+			middleware: map[string]*oas.Operation{"send_order": mockedOperation(http.StatusCreated, "send_order mock")},
+		}), nil)
+
+		result := callOrdersTool(t, ts, key, "send_order", `{}`)
+		assert.Equal(t, http.StatusCreated, result.UpstreamStatus)
+		assert.Contains(t, result.Text, "send_order mock")
+		assert.Empty(t, backend.take())
+	})
+
+	t.Run("strip off: the backend does not receive the tenant", func(t *testing.T) {
+		// A direct call sends the tenant it was called with. A tool call has
+		// no tenant to send, so the backend receives the operation path only.
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: "/{tenant}/", strip: false}), nil)
+
+		require.Equal(t, http.StatusOK, callOrdersDirectly(t, ts, key, "/acme/orders/records", "").Status)
+		require.Equal(t, []string{"POST /acme/orders/records"}, backend.take())
+
+		result := callOrdersTool(t, ts, key, "send_order", `{}`)
+		assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+		assert.Equal(t, []string{"POST /orders/records"}, backend.take())
+	})
+
+	t.Run("direct calls still strip the templated listen path", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/{tenant}/", strip: true,
+			middleware: map[string]*oas.Operation{"send_order": mockedOperation(http.StatusCreated, "send_order mock")},
+		}), nil)
+
+		direct := callOrdersDirectly(t, ts, key, "/acme/orders/records", "")
+		assert.Equal(t, http.StatusCreated, direct.Status)
+		assert.Contains(t, direct.Body, "send_order mock")
+		assert.Empty(t, backend.take())
+	})
+}
+
+// versionedOrdersAPIs is a versioned orders source API, listening on /orders/,
+// with a child version v2 on /orders-v2/. The child mocks send_order, so a
+// response from the mock proves the child matched the call to send_order.
+func versionedOrdersAPIs(backendURL string, strip bool, versioning apidef.VersionDefinition) (base, child *APISpec) {
+	child = ordersSourceAPI(backendURL, sourceAPIOptions{
+		apiID: "orders-rest-v2", listenPath: "/orders-v2/", strip: strip,
+		middleware: map[string]*oas.Operation{"send_order": mockedOperation(http.StatusCreated, "v2 send_order mock")},
+	})
+	child.Internal = true
+	child.VersionDefinition.BaseID = "orders-rest"
+
+	base = ordersSourceAPI(backendURL, sourceAPIOptions{listenPath: "/orders/", strip: strip})
+	versioning.Enabled = true
+	versioning.Name = "v1"
+	versioning.Versions = map[string]string{"v2": child.APIID}
+	base.VersionDefinition = versioning
+	return base, child
+}
+
+// The ticket lists versioned source APIs and allow-list mode as not yet
+// checked. A tool call names no version, so it is compared with a direct call
+// to the default version.
+func TestToolCallsIntoAVersionedSourceAPI(t *testing.T) {
+	for _, strip := range []bool{true, false} {
+		name := "base strip on"
+		if !strip {
+			name = "base strip off"
+		}
+
+		t.Run("a child default version serves the tool call as a direct call: "+name, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			base, child := versionedOrdersAPIs(backend.URL, strip, apidef.VersionDefinition{
+				Location: apidef.HeaderLocation, Key: "x-api-version", Default: "v2",
+			})
+			ts, key := startOrdersTools(t, base, nil, child)
+
+			direct, _ := assertToolCallMatchesDirectCall(t, ts, key, backend, "/orders/orders/records")
+			assert.Equal(t, http.StatusCreated, direct.Status)
+			assert.Contains(t, direct.Body, "v2 send_order mock")
+		})
+
+		t.Run("a URL-versioned source API serves the tool call as a direct call to its default version: "+name, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			base, child := versionedOrdersAPIs(backend.URL, strip, apidef.VersionDefinition{
+				Location: apidef.URLLocation, Key: "x-api-version", Default: apidef.Self, FallbackToDefault: true,
+			})
+			ts, key := startOrdersTools(t, base, nil, child)
+
+			direct, directBackend := assertToolCallMatchesDirectCall(t, ts, key, backend, "/orders/v1/orders/records")
+			assert.Equal(t, http.StatusOK, direct.Status)
+			assert.NotEmpty(t, directBackend)
+		})
+	}
+}
