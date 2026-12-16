@@ -36,6 +36,11 @@ var (
 	bundleMaxBackoffRetries uint64  = 4
 )
 
+const (
+	bundleTmpDirPrefix = ".tmp-"
+	bundleStaleTmpAge  = time.Hour
+)
+
 type bundleChecksumVerifyFunction func(bundle *Bundle, bundleFs afero.Fs) (sha256Hash hash.Hash, err error)
 
 func defaultBundleVerifyFunction(b *Bundle, bundleFs afero.Fs) (sha256Hash hash.Hash, err error) {
@@ -558,12 +563,18 @@ func (gw *Gateway) loadBundleWithFs(spec *APISpec, bundleFs afero.Fs) error {
 // loadSingleBundle is the original single-bundle path, factored out so the
 // new multi-bundle entry point can fall back to it without behavioural
 // drift. Existing single-bundle deployments take this path unchanged.
-func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) error {
+func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error) {
 	if gw.GetConfig().BundleBaseURL == "" {
 		return bundleError(spec, nil, "No bundle base URL set, skipping bundle")
 	}
 
 	destPath := gw.getBundleDestPath(spec)
+	var existingErr error
+	defer func() {
+		if err != nil && existingErr != nil {
+			err = errors.Join(existingErr, err)
+		}
+	}()
 
 	if _, err := bundleFs.Stat(destPath); err == nil {
 		log.WithFields(logrus.Fields{
@@ -577,21 +588,22 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) error {
 			Gw:   gw,
 		}
 
-		err = loadBundleManifest(bundleFs, &bundle, spec, true, gw.GetConfig().SkipVerifyExistingPluginBundle)
-		if err != nil {
+		err = gw.verifyPublishedBundle(bundleFs, &bundle, spec.CustomMiddlewareBundle)
+		if err == nil {
 			log.WithFields(logrus.Fields{
 				"prefix": "main",
-			}).Info("----> Couldn't load bundle: ", spec.CustomMiddlewareBundle, " ", err)
-			return err
+			}).Info("----> Using bundle: ", spec.CustomMiddlewareBundle)
+
+			bundle.AddToSpec()
+
+			return nil
 		}
 
 		log.WithFields(logrus.Fields{
 			"prefix": "main",
-		}).Info("----> Using bundle: ", spec.CustomMiddlewareBundle)
-
-		bundle.AddToSpec()
-
-		return nil
+		}).Info("----> Couldn't load bundle: ", spec.CustomMiddlewareBundle, " ", err)
+		warnUnusableBundle(spec.CustomMiddlewareBundle, err)
+		existingErr = err
 	}
 
 	log.WithFields(logrus.Fields{
@@ -603,11 +615,13 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) error {
 		return bundleError(spec, err, "Couldn't fetch bundle")
 	}
 
-	if err := bundleFs.MkdirAll(destPath, 0700); err != nil {
+	tmpPath, err := stageBundleDir(spec, bundleFs, destPath)
+	if err != nil {
 		return bundleError(spec, err, "Couldn't create bundle directory")
 	}
+	defer removeBundleDir(spec, bundleFs, tmpPath)
 
-	if err := saveBundle(bundleFs, &bundle, destPath, spec); err != nil {
+	if err := saveBundle(bundleFs, &bundle, tmpPath, spec); err != nil {
 		return bundleError(spec, err, "Couldn't save bundle")
 	}
 
@@ -615,15 +629,28 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) error {
 		"prefix": "main",
 	}).Debug("----> Saving Bundle: ", spec.CustomMiddlewareBundle)
 
-	bundle.Path = destPath
+	bundle.Path = tmpPath
 
 	if err := loadBundleManifest(bundleFs, &bundle, spec, false, false); err != nil {
 		bundleError(spec, err, "Couldn't load bundle")
-
-		if removeErr := bundleFs.RemoveAll(bundle.Path); removeErr != nil {
-			bundleError(spec, removeErr, "Couldn't remove bundle")
-		}
 		return err
+	}
+
+	replace := existingErr != nil && !gw.bundleDirUsable(bundleFs, spec, destPath, spec.CustomMiddlewareBundle)
+	published, err := publishBundleDir(spec, bundleFs, tmpPath, destPath, replace)
+	if err != nil {
+		return bundleError(spec, err, "Couldn't publish bundle")
+	}
+
+	bundle.Path = destPath
+
+	if !published {
+		logBundlePublishedElsewhere(spec.CustomMiddlewareBundle)
+
+		bundle.Manifest = apidef.BundleManifest{}
+		if err := gw.verifyPublishedBundle(bundleFs, &bundle, spec.CustomMiddlewareBundle); err != nil {
+			return bundleError(spec, err, "Couldn't load bundle")
+		}
 	}
 
 	log.WithFields(logrus.Fields{
@@ -639,8 +666,11 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) error {
 // subdirectory under rootPath, then merges its manifest into spec.CustomMiddleware
 // with file paths rewritten so api_loader's prefix-join still resolves
 // correctly.
-func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootPath, bundleName string) error {
+func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootPath, bundleName string) (err error) {
 	subdir := bundleSubdirName(bundleName)
+	if subdir == "." || !filepath.IsLocal(subdir) {
+		return bundleError(spec, errors.New("bundle name resolves outside the API bundle directory"), fmt.Sprintf("Couldn't create bundle directory for %q", bundleName))
+	}
 	destPath := filepath.Join(rootPath, subdir)
 
 	bundle := Bundle{
@@ -650,15 +680,28 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 		Gw:   gw,
 	}
 
+	loaded := false
+	var existingErr error
+	defer func() {
+		if err != nil && existingErr != nil {
+			err = errors.Join(existingErr, err)
+		}
+	}()
+
 	if _, err := bundleFs.Stat(destPath); err == nil {
 		log.WithFields(logrus.Fields{
 			"prefix": "main",
 		}).Info("Loading existing bundle: ", bundleName)
 
-		if err := loadBundleManifestNamed(bundleFs, &bundle, bundleName, true, gw.GetConfig().SkipVerifyExistingPluginBundle); err != nil {
-			return bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName))
+		if err := gw.verifyPublishedBundle(bundleFs, &bundle, bundleName); err != nil {
+			warnUnusableBundle(bundleName, err)
+			existingErr = fmt.Errorf("%s: %w", fmt.Sprintf("Couldn't load bundle %q", bundleName), err)
+		} else {
+			loaded = true
 		}
-	} else {
+	}
+
+	if !loaded {
 		log.WithFields(logrus.Fields{
 			"prefix": "main",
 		}).Info("----> Fetching Bundle: ", bundleName)
@@ -668,23 +711,37 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 			return bundleError(spec, err, fmt.Sprintf("Couldn't fetch bundle %q", bundleName))
 		}
 
-		if err := bundleFs.MkdirAll(destPath, 0700); err != nil {
+		tmpPath, err := stageBundleDir(spec, bundleFs, destPath)
+		if err != nil {
 			return bundleError(spec, err, fmt.Sprintf("Couldn't create bundle directory for %q", bundleName))
 		}
+		defer removeBundleDir(spec, bundleFs, tmpPath)
 
-		fetched.Path = destPath
-		if err := saveBundle(bundleFs, &fetched, destPath, spec); err != nil {
+		fetched.Path = tmpPath
+		if err := saveBundle(bundleFs, &fetched, tmpPath, spec); err != nil {
 			return bundleError(spec, err, fmt.Sprintf("Couldn't save bundle %q", bundleName))
+		}
+
+		if err := loadBundleManifestNamed(bundleFs, &fetched, bundleName, false, false); err != nil {
+			return bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName))
+		}
+
+		replace := existingErr != nil && !gw.bundleDirUsable(bundleFs, spec, destPath, bundleName)
+		published, err := publishBundleDir(spec, bundleFs, tmpPath, destPath, replace)
+		if err != nil {
+			return bundleError(spec, err, fmt.Sprintf("Couldn't publish bundle %q", bundleName))
 		}
 
 		bundle = fetched
 		bundle.Path = destPath
 
-		if err := loadBundleManifestNamed(bundleFs, &bundle, bundleName, false, false); err != nil {
-			if removeErr := bundleFs.RemoveAll(bundle.Path); removeErr != nil {
-				bundleError(spec, removeErr, "Couldn't remove bundle")
+		if !published {
+			logBundlePublishedElsewhere(bundleName)
+
+			bundle.Manifest = apidef.BundleManifest{}
+			if err := gw.verifyPublishedBundle(bundleFs, &bundle, bundleName); err != nil {
+				return bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName))
 			}
-			return bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName))
 		}
 	}
 
@@ -734,6 +791,94 @@ func loadBundleManifestNamed(bundleFs afero.Fs, bundle *Bundle, bundleName strin
 	}
 
 	return nil
+}
+
+// verifyPublishedBundle loads the manifest of a published bundle directory and checks that its files exist,
+// because PartialVerify skips the checksum of unsigned bundles.
+func (gw *Gateway) verifyPublishedBundle(bundleFs afero.Fs, bundle *Bundle, bundleName string) error {
+	skip := gw.GetConfig().SkipVerifyExistingPluginBundle
+	if err := loadBundleManifestNamed(bundleFs, bundle, bundleName, true, skip); err != nil {
+		return err
+	}
+	if skip {
+		return nil
+	}
+	for _, f := range bundle.Manifest.FileList {
+		if _, err := bundleFs.Stat(filepath.Join(bundle.Path, f)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bundleDirUsable re-checks dest before it is replaced, so a bundle another gateway published there meanwhile is kept.
+func (gw *Gateway) bundleDirUsable(bundleFs afero.Fs, spec *APISpec, dest, bundleName string) bool {
+	b := Bundle{Name: bundleName, Path: dest, Spec: spec, Gw: gw}
+	return gw.verifyPublishedBundle(bundleFs, &b, bundleName) == nil
+}
+
+func warnUnusableBundle(bundleName string, err error) {
+	log.WithFields(logrus.Fields{
+		"prefix": "main",
+	}).WithError(err).Warning("Published bundle is unusable, fetching it again: ", bundleName)
+}
+
+func logBundlePublishedElsewhere(bundleName string) {
+	log.WithFields(logrus.Fields{
+		"prefix": "main",
+	}).Info("----> Bundle was published by another gateway, using it: ", bundleName)
+}
+
+// stageBundleDir creates an empty temporary directory next to dest. Other gateways sharing the
+// directory never see a half-written bundle, because it reaches dest only through publishBundleDir.
+func stageBundleDir(spec *APISpec, bundleFs afero.Fs, dest string) (string, error) {
+	parent := filepath.Dir(dest)
+	if err := bundleFs.MkdirAll(parent, 0700); err != nil {
+		return "", err
+	}
+	removeStaleBundleDirs(spec, bundleFs, parent)
+	return afero.TempDir(bundleFs, parent, bundleTmpDirPrefix+filepath.Base(dest)+"-")
+}
+
+// publishBundleDir renames tmp to dest and returns false if another gateway published dest first.
+// With replace, a broken dest is moved aside first and removed afterwards.
+func publishBundleDir(spec *APISpec, bundleFs afero.Fs, tmp, dest string, replace bool) (bool, error) {
+	if replace {
+		old := tmp + "-old"
+		if err := bundleFs.Rename(dest, old); err != nil {
+			logBundleError(spec, err, "Couldn't move aside unusable bundle")
+		} else {
+			defer removeBundleDir(spec, bundleFs, old)
+		}
+	}
+
+	if err := bundleFs.Rename(tmp, dest); err != nil {
+		if _, statErr := bundleFs.Stat(dest); statErr == nil {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// removeStaleBundleDirs removes temporary directories left behind by a gateway that crashed while saving a bundle.
+func removeStaleBundleDirs(spec *APISpec, bundleFs afero.Fs, parent string) {
+	entries, err := afero.ReadDir(bundleFs, parent)
+	if err != nil {
+		logBundleError(spec, err, "Couldn't list bundle directory")
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), bundleTmpDirPrefix) && time.Since(e.ModTime()) > bundleStaleTmpAge {
+			removeBundleDir(spec, bundleFs, filepath.Join(parent, e.Name()))
+		}
+	}
+}
+
+func removeBundleDir(spec *APISpec, bundleFs afero.Fs, dir string) {
+	if err := bundleFs.RemoveAll(dir); err != nil {
+		logBundleError(spec, err, "Couldn't remove bundle")
+	}
 }
 
 // mergeBundleManifest merges a bundle's manifest into the spec's
@@ -810,6 +955,11 @@ func bundleSubdirName(bundleName string) string {
 
 // bundleError is a log helper.
 func bundleError(spec *APISpec, err error, message string) error {
+	return errors.New(logBundleError(spec, err, message))
+}
+
+// logBundleError logs like bundleError where the failure is not returned, and gives back the logged message.
+func logBundleError(spec *APISpec, err error, message string) string {
 	if err != nil {
 		message = fmt.Sprintf("%s: %s", message, err.Error())
 	}
@@ -822,5 +972,5 @@ func bundleError(spec *APISpec, err error, message string) error {
 		"api_id":      spec.APIID,
 		"path":        "-",
 	}).Error(message)
-	return errors.New(message)
+	return message
 }
