@@ -18,7 +18,7 @@ jobs:
   visor:
     runs-on: ubuntu-latest
     steps:
-      - uses: probelabs/visor/prepare@dd42da89ad68ba1a4201728440fcf4588fbafba2 # action-v0.1.202.1
+      - uses: probelabs/visor/prepare@059445037af5beef850472b1d47d976a9496e039 # action-v0.1.202.2
         id: review
         with:
           provider: ${{ vars.VISOR_PROVIDER || 'tyk-bedrock' }}
@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: probelabs/visor@dd42da89ad68ba1a4201728440fcf4588fbafba2 # action-v0.1.202.1
+      - uses: probelabs/visor@059445037af5beef850472b1d47d976a9496e039 # action-v0.1.202.2
         if: steps.review.outputs.allowed == 'true'
         timeout-minutes: 15
         with:
