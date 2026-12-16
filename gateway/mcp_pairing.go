@@ -13,6 +13,7 @@ import (
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/ctx"
 	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	restmcpadapter "github.com/TykTechnologies/tyk/internal/mcp/adapter"
@@ -479,10 +480,11 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	addDefaultURLVersion(upstreamReq, sourceSpec)
 	addSourceListenPath(upstreamReq, sourceSpec)
 	// The tool call carries the context of the request that looped into the
-	// adapter. Point the routing state at the tool call, as a tyk:// loop does
-	// for its target.
-	target := *upstreamReq.URL
-	ctxSetInternalRedirectTarget(upstreamReq, &target)
+	// adapter, including the internal redirect target of that loop. Clear it,
+	// so the source API routes the tool call's own, current URL: versioning
+	// may still change it. An untyped nil, as a typed nil *url.URL would be
+	// returned as the target.
+	setCtxValue(upstreamReq, ctx.InternalRedirectTarget, nil)
 	ctxSetVersionInfo(upstreamReq, nil)
 
 	rec := restmcpadapter.NewRecorder()

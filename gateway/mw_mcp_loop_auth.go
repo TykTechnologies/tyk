@@ -121,8 +121,8 @@ func mcpLoopAuthEnabledForSpec(spec *APISpec) bool {
 
 // handOverMCPAdapterLoopTrust lets the child version that serves a tool call
 // to a versioned source REST API accept the loop trust issued for its base.
-// Only an API bound as a child version of that base, in its organisation,
-// takes the trust. The loader binds the APIs a version map names by API ID as
+// Only the base's default version, bound as a child version of that base in
+// its organisation, takes the trust. The loader binds the APIs a version map names by API ID as
 // child versions of the base, so the organisation check is what keeps a
 // version map from carrying the trust to another organisation's API. A version
 // reached another way, such as by name, is not bound and is refused.
@@ -132,6 +132,13 @@ func handOverMCPAdapterLoopTrust(r *http.Request, base, child *APISpec) {
 		return
 	}
 	if child.VersionDefinition.BaseID != base.APIID || child.OrgID != base.OrgID {
+		return
+	}
+	// A tool argument can pick the version when the source API declares the
+	// version key as a parameter. Only the default version, which a tool call
+	// reaches without one, takes the trust: another version keeps its own
+	// authentication and access rights.
+	if base.VersionDefinition.Versions[base.VersionDefinition.Default] != child.APIID {
 		return
 	}
 	trust.VersionAPIID = child.APIID
