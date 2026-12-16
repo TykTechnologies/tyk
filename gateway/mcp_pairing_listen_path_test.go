@@ -145,10 +145,19 @@ func startOrdersTools(t *testing.T, source *APISpec, configure func(*config.Conf
 
 func callOrdersTool(t *testing.T, ts *Test, key, tool, arguments string) toolResult {
 	t.Helper()
+	return callOrdersToolWith(t, ts, key, tool, arguments, nil)
+}
+
+// callOrdersToolWith calls a tool of the orders-mcp proxy with extra headers.
+func callOrdersToolWith(t *testing.T, ts *Test, key, tool, arguments string, headers map[string]string) toolResult {
+	t.Helper()
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tool + `","arguments":` + arguments +
 		`,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/orders-mcp/", strings.NewReader(body))
 	require.NoError(t, err)
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Authorization", key)
@@ -188,8 +197,17 @@ type directResult struct {
 
 func callOrdersDirectly(t *testing.T, ts *Test, key, path, body string) directResult {
 	t.Helper()
+	return callOrdersDirectlyWith(t, ts, key, path, body, nil)
+}
+
+// callOrdersDirectlyWith calls the source API directly with extra headers.
+func callOrdersDirectlyWith(t *testing.T, ts *Test, key, path, body string, headers map[string]string) directResult {
+	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
 	require.NoError(t, err)
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("Authorization", key)
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -207,7 +225,14 @@ func callOrdersDirectly(t *testing.T, ts *Test, key, path, body string) directRe
 // and the same request at the backend.
 func assertToolCallMatchesDirectCall(t *testing.T, ts *Test, key string, backend *recordingBackend, path string) (directResult, []string) {
 	t.Helper()
-	direct := callOrdersDirectly(t, ts, key, path, "")
+	return assertToolCallMatchesDirectCallWith(t, ts, key, backend, path, nil)
+}
+
+// assertToolCallMatchesDirectCallWith is assertToolCallMatchesDirectCall with
+// extra headers on the direct call.
+func assertToolCallMatchesDirectCallWith(t *testing.T, ts *Test, key string, backend *recordingBackend, path string, headers map[string]string) (directResult, []string) {
+	t.Helper()
+	direct := callOrdersDirectlyWith(t, ts, key, path, "", headers)
 	directBackend := backend.take()
 
 	result := callOrdersTool(t, ts, key, "send_order", `{}`)
@@ -603,21 +628,17 @@ func TestToolCallsIntoATemplatedListenPath(t *testing.T) {
 			assert.Equal(t, []string{"POST /orders/records"}, backend.take())
 		})
 
-		t.Run(name+": a child default version serves the tool call with its own operation", func(t *testing.T) {
+		t.Run(name+": the paired base version serves the tool call, not the default child", func(t *testing.T) {
 			backend := newRecordingBackend(t)
 			base, child := versionedOrdersAPIsOn(backend.URL, "/{tenant}/", strip, apidef.VersionDefinition{
 				Location: apidef.HeaderLocation, Key: "x-api-version", Default: "v2",
 			})
 			ts, key := startOrdersTools(t, base, nil, child)
 
-			direct := callOrdersDirectly(t, ts, key, "/acme/orders/records", "")
-			assert.Equal(t, http.StatusCreated, direct.Status)
-			assert.Contains(t, direct.Body, "v2 send_order mock")
-
 			result := callOrdersTool(t, ts, key, "send_order", `{}`)
-			assert.Equal(t, http.StatusCreated, result.UpstreamStatus)
-			assert.Contains(t, result.Text, "v2 send_order mock")
-			assert.Empty(t, backend.take())
+			assert.Equal(t, http.StatusOK, result.UpstreamStatus)
+			assert.NotContains(t, result.Text, "v2 send_order mock")
+			assert.Equal(t, []string{"POST /orders/records"}, backend.take())
 		})
 	}
 
@@ -660,56 +681,55 @@ func versionedOrdersAPIsOn(backendURL, listenPath string, strip bool, versioning
 }
 
 // The ticket lists versioned source APIs and allow-list mode as not yet
-// checked. A tool call names no version, so it is compared with a direct call
-// to the default version.
+// checked. A tool call targets the source API its proxy is paired with, so it
+// is compared with a direct call naming that API's own version.
 func TestToolCallsIntoAVersionedSourceAPI(t *testing.T) {
+	v1 := map[string]string{"x-api-version": "v1"}
 	for _, strip := range []bool{true, false} {
 		name := "base strip on"
 		if !strip {
 			name = "base strip off"
 		}
 
-		t.Run("a child default version serves the tool call as a direct call: "+name, func(t *testing.T) {
+		t.Run("the paired base serves the tool call, not the default child: "+name, func(t *testing.T) {
 			backend := newRecordingBackend(t)
 			base, child := versionedOrdersAPIs(backend.URL, strip, apidef.VersionDefinition{
 				Location: apidef.HeaderLocation, Key: "x-api-version", Default: "v2",
 			})
 			ts, key := startOrdersTools(t, base, nil, child)
 
-			direct, _ := assertToolCallMatchesDirectCall(t, ts, key, backend, "/orders/orders/records")
-			assert.Equal(t, http.StatusCreated, direct.Status)
-			assert.Contains(t, direct.Body, "v2 send_order mock")
+			direct, _ := assertToolCallMatchesDirectCallWith(t, ts, key, backend, "/orders/orders/records", v1)
+			assert.Equal(t, http.StatusOK, direct.Status)
+			assert.Contains(t, direct.Body, "backend")
 		})
 
 		urlVersioned := []struct {
 			name       string
 			versioning apidef.VersionDefinition
-			direct     string // the direct call to the default version
-			body       string // what the default version answers
 		}{
-			{"base default", apidef.VersionDefinition{Default: apidef.Self}, "/orders/v1/orders/records", "backend"},
-			{"child default", apidef.VersionDefinition{Default: "v2"}, "/orders/v2/orders/records", "v2 send_order mock"},
-			{"version stripped", apidef.VersionDefinition{Default: apidef.Self, StripVersioningData: true}, "/orders/v1/orders/records", "backend"},
+			{"base default", apidef.VersionDefinition{Default: apidef.Self}},
+			{"child default", apidef.VersionDefinition{Default: "v2"}},
+			{"version stripped", apidef.VersionDefinition{Default: apidef.Self, StripVersioningData: true}},
 		}
 		for _, tc := range urlVersioned {
-			t.Run("a URL-versioned source API serves the tool call as a direct call to its default version: "+tc.name+", "+name, func(t *testing.T) {
+			t.Run("a URL-versioned source API serves the tool call as a direct call to its own version: "+tc.name+", "+name, func(t *testing.T) {
 				backend := newRecordingBackend(t)
 				tc.versioning.Location = apidef.URLLocation
 				tc.versioning.Key = "x-api-version"
 				base, child := versionedOrdersAPIs(backend.URL, strip, tc.versioning)
 				ts, key := startOrdersTools(t, base, nil, child)
 
-				direct, _ := assertToolCallMatchesDirectCall(t, ts, key, backend, tc.direct)
-				assert.Contains(t, direct.Body, tc.body)
+				direct, _ := assertToolCallMatchesDirectCall(t, ts, key, backend, "/orders/v1/orders/records")
+				assert.Contains(t, direct.Body, "backend")
 			})
 		}
 	}
 }
 
-// A tool call names no version, so it goes to the default version, even when
-// the source API declares the version key as an operation parameter that a
-// tool argument could set. Another version keeps its own access rights.
-func TestToolCallsGoToTheDefaultVersion(t *testing.T) {
+// A tool call goes to the source API its proxy is paired with, even when the
+// source API declares the version key as an operation parameter that a tool
+// argument could set. Another version keeps its own access rights.
+func TestToolCallsGoToTheirPairedSourceVersion(t *testing.T) {
 	for _, location := range []string{apidef.HeaderLocation, apidef.URLParamLocation} {
 		t.Run(location, func(t *testing.T) {
 			backend := newRecordingBackend(t)
@@ -757,20 +777,60 @@ func TestToolCallsGoToTheDefaultVersion(t *testing.T) {
 			require.NoError(t, resp.Body.Close())
 			require.Equal(t, http.StatusForbidden, resp.StatusCode)
 
-			for _, arguments := range []string{`{"x-api-version":"v3"}`, `{}`, `{"x-api-version":"v9"}`} {
+			for _, arguments := range []string{`{"x-api-version":"v3"}`, `{"x-api-version":"v2"}`, `{}`, `{"x-api-version":"v9"}`} {
 				result := callOrdersTool(t, ts, key, "send_order", arguments)
-				assert.Equal(t, http.StatusCreated, result.UpstreamStatus, arguments)
-				assert.Contains(t, result.Text, "v2 send_order mock", arguments)
+				assert.Equal(t, http.StatusOK, result.UpstreamStatus, arguments)
+				assert.NotContains(t, result.Text, "send_order mock", arguments)
+				assert.Equal(t, []string{"POST /orders/records"}, backend.take(), arguments)
 			}
-			assert.Empty(t, backend.take())
 		})
 	}
 }
 
+// A versioned API-to-MCP proxy pairs each version with a version of the source
+// API. Each version's tool call reaches the source version it is paired with.
+func TestVersionedMCPProxyToolCallsReachTheirPairedSourceVersions(t *testing.T) {
+	backend := newRecordingBackend(t)
+	source, sourceV2 := versionedOrdersAPIs(backend.URL, true, apidef.VersionDefinition{
+		Location: apidef.HeaderLocation, Key: "x-api-version", Default: "v2",
+	})
+
+	proxy := runtimeMCPProxySpec("orders-mcp", source.APIID, "send_order", "cancel_order")
+	proxy.VersionDefinition = apidef.VersionDefinition{
+		Enabled: true, Name: "v1", Default: "v2", Location: apidef.HeaderLocation, Key: "x-api-version",
+		Versions: map[string]string{"v2": "orders-mcp-v2"},
+	}
+	proxyV2 := runtimeMCPProxySpec("orders-mcp-v2", sourceV2.APIID, "send_order", "cancel_order")
+	proxyV2.VersionDefinition.BaseID = proxy.APIID
+
+	ts := StartTest(nil)
+	t.Cleanup(ts.Close)
+	ts.Gw.LoadAPI(source, sourceV2, proxy, proxyV2)
+	_, key := ts.CreateSession(func(s *user.SessionState) {
+		s.OrgID = mcpAggregatorRuntimeOrg
+		s.AccessRights = map[string]user.AccessDefinition{}
+		for _, id := range []string{source.APIID, sourceV2.APIID, proxy.APIID, proxyV2.APIID} {
+			s.AccessRights[id] = user.AccessDefinition{APIID: id, APIName: id}
+		}
+	})
+
+	v1 := callOrdersToolWith(t, ts, key, "send_order", `{}`, map[string]string{"x-api-version": "v1"})
+	assert.Equal(t, http.StatusOK, v1.UpstreamStatus)
+	assert.NotContains(t, v1.Text, "v2 send_order mock")
+	assert.Equal(t, []string{"POST /orders/records"}, backend.take())
+
+	for name, headers := range map[string]map[string]string{"v2": {"x-api-version": "v2"}, "default": nil} {
+		result := callOrdersToolWith(t, ts, key, "send_order", `{}`, headers)
+		assert.Equal(t, http.StatusCreated, result.UpstreamStatus, name)
+		assert.Contains(t, result.Text, "v2 send_order mock", name)
+		assert.Empty(t, backend.take(), name)
+	}
+}
+
 // A source API can require its version key as an operation parameter, so the
-// tool call must still send it: it sends the default version's name, whatever
-// the argument says.
-func TestToolCallsSendTheDefaultVersionForARequiredVersionParameter(t *testing.T) {
+// tool call must still send it: it sends the paired source version's name,
+// whatever the argument says.
+func TestToolCallsSendTheirSourceVersionForARequiredVersionParameter(t *testing.T) {
 	for _, location := range []string{apidef.HeaderLocation, apidef.URLParamLocation} {
 		t.Run(location, func(t *testing.T) {
 			backend := newRecordingBackend(t)
@@ -804,7 +864,7 @@ func TestToolCallsSendTheDefaultVersionForARequiredVersionParameter(t *testing.T
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			direct := backend.take()
 
-			// v2 is a child version: the tool call still reaches the default.
+			// v2 is a child version: the tool call still reaches the paired base.
 			for _, arguments := range []string{`{"x-api-version":"v1"}`, `{"x-api-version":"v2"}`} {
 				result := callOrdersTool(t, ts, key, "send_order", arguments)
 				assert.Equal(t, http.StatusOK, result.UpstreamStatus, arguments)
@@ -908,12 +968,12 @@ func TestMCPAdapterLoopTrustHandOverOnlyAppliesToTheSourceItWasIssuedFor(t *test
 	assert.False(t, ok, "a request without loop trust gets none")
 }
 
-// The listen path and default version put in front of an escaped path stay
+// The listen path and version put in front of an escaped path stay
 // escaped, so RawPath remains a valid encoding of Path.
 func TestToolCallPathPrefixesKeepTheEscapedPathValid(t *testing.T) {
 	source := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest"}}
 	source.Proxy.ListenPath = "/my orders/"
-	source.VersionDefinition = apidef.VersionDefinition{Enabled: true, Location: apidef.URLLocation, Default: "v 1"}
+	source.VersionDefinition = apidef.VersionDefinition{Enabled: true, Location: apidef.URLLocation, Name: "v 1", Default: "v 1"}
 
 	req := httptest.NewRequest(http.MethodPost, "/orders/a%2Fb/cancel", nil)
 	addDefaultURLVersion(req, source)
