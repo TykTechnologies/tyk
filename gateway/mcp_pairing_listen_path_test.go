@@ -767,6 +767,54 @@ func TestToolCallsGoToTheDefaultVersion(t *testing.T) {
 	}
 }
 
+// A source API can require its version key as an operation parameter, so the
+// tool call must still send it: it sends the default version's name, whatever
+// the argument says.
+func TestToolCallsSendTheDefaultVersionForARequiredVersionParameter(t *testing.T) {
+	for _, location := range []string{apidef.HeaderLocation, apidef.URLParamLocation} {
+		t.Run(location, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			base, child := versionedOrdersAPIs(backend.URL, true, apidef.VersionDefinition{
+				Location: location, Key: "x-api-version", Default: apidef.Self,
+			})
+			in := "header"
+			if location == apidef.URLParamLocation {
+				in = "query"
+			}
+			sendOrder := base.OAS.Paths.Value("/orders/records").Post
+			sendOrder.Parameters = append(sendOrder.Parameters, &openapi3.ParameterRef{Value: &openapi3.Parameter{
+				Name: "x-api-version", In: in, Required: true, Schema: &openapi3.SchemaRef{Value: openapi3.NewStringSchema()},
+			}})
+			base.OAS.GetTykExtension().Middleware = &oas.Middleware{Operations: oas.Operations{
+				"send_order": {ValidateRequest: &oas.ValidateRequest{Enabled: true}},
+			}}
+			ts, key := startOrdersTools(t, base, nil, child)
+
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/orders/orders/records", nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", key)
+			if in == "header" {
+				req.Header.Set("x-api-version", "v1")
+			} else {
+				req.URL.RawQuery = "x-api-version=v1"
+			}
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			direct := backend.take()
+
+			// v2 is a child version: the tool call still reaches the default.
+			for _, arguments := range []string{`{"x-api-version":"v1"}`, `{"x-api-version":"v2"}`} {
+				result := callOrdersTool(t, ts, key, "send_order", arguments)
+				assert.Equal(t, http.StatusOK, result.UpstreamStatus, arguments)
+				assert.NotContains(t, result.Text, "v2 send_order mock", arguments)
+				assert.Equal(t, direct, backend.take(), arguments)
+			}
+		})
+	}
+}
+
 // A version map that names another organisation's API does not carry the
 // tool call's loop trust to that API. The loader binds every API a version map
 // names as a child version, so the organisation is what tells them apart.
