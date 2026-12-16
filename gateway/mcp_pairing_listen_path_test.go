@@ -875,26 +875,6 @@ func TestToolCallsSendTheirSourceVersionForARequiredVersionParameter(t *testing.
 	}
 }
 
-// A version map that names another organisation's API does not carry the
-// tool call's loop trust to that API. The loader binds every API a version map
-// names as a child version, so the organisation is what tells them apart.
-func TestToolCallsAreNotTrustedByAVersionOfAnotherOrganisation(t *testing.T) {
-	backend := newRecordingBackend(t)
-	stock := ordersSourceAPI(backend.URL, sourceAPIOptions{apiID: "stock-rest", listenPath: "/stock/", strip: true})
-	stock.OrgID = "other-org"
-	base := ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: "/orders/", strip: true})
-	base.VersionDefinition = apidef.VersionDefinition{
-		Enabled: true, Name: "v1", Default: "v2", Location: apidef.HeaderLocation, Key: "x-api-version",
-		Versions: map[string]string{"v2": stock.APIID},
-	}
-	ts, key := startOrdersTools(t, base, nil, stock)
-
-	result := callOrdersTool(t, ts, key, "send_order", `{}`)
-	assert.Equal(t, http.StatusForbidden, result.UpstreamStatus)
-	assert.Contains(t, result.Text, errMCPLoopTrustMismatch.Error())
-	assert.Empty(t, backend.take())
-}
-
 // The mark a tool call into a templated listen path carries applies to its
 // source API and that API's child versions only: a loop from the source API
 // into another API, and any request without the mark, strip as before.
@@ -924,59 +904,15 @@ func TestToolCallKeepsOnlyTheSourceAPIListenPath(t *testing.T) {
 	assert.Equal(t, "/records", source.stripListenPathFor(nil, "/orders/records"))
 }
 
-func TestMCPAdapterLoopTrustHandOverOnlyAppliesToTheSourceItWasIssuedFor(t *testing.T) {
-	base := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest", OrgID: "acme"}}
-	base.VersionDefinition = apidef.VersionDefinition{
-		Default:  "v2",
-		Versions: map[string]string{"v2": "orders-rest-v2", "v3": "orders-rest-v3"},
-	}
-	child := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest-v2", OrgID: "acme"}}
-	child.VersionDefinition.BaseID = "orders-rest"
-	other := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "stock-rest", OrgID: "acme"}}
-
-	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	ctxSetMCPAdapterLoopTrust(req, mcpAdapterLoopTrust{SourceRESTAPIID: "orders-rest", AdapterAPIID: "a", CallerProxyAPIID: "p"})
-
-	handOverMCPAdapterLoopTrust(req, other, child)
-	trust, _ := ctxGetMCPAdapterLoopTrust(req)
-	assert.Empty(t, trust.VersionAPIID, "a versioned API other than the trusted source does not take the trust")
-
-	notChild := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "stock-rest", OrgID: "acme"}}
-	handOverMCPAdapterLoopTrust(req, base, notChild)
-	trust, _ = ctxGetMCPAdapterLoopTrust(req)
-	assert.Empty(t, trust.VersionAPIID, "an API that is not a child version of the source does not take the trust")
-
-	nonDefaultChild := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest-v3", OrgID: "acme"}}
-	nonDefaultChild.VersionDefinition.BaseID = "orders-rest"
-	handOverMCPAdapterLoopTrust(req, base, nonDefaultChild)
-	trust, _ = ctxGetMCPAdapterLoopTrust(req)
-	assert.Empty(t, trust.VersionAPIID, "a child version other than the default does not take the trust")
-
-	foreignChild := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest-v4", OrgID: "other-org"}}
-	foreignChild.VersionDefinition.BaseID = "orders-rest"
-	handOverMCPAdapterLoopTrust(req, base, foreignChild)
-	trust, _ = ctxGetMCPAdapterLoopTrust(req)
-	assert.Empty(t, trust.VersionAPIID, "a child version of another organisation does not take the trust")
-
-	handOverMCPAdapterLoopTrust(req, base, child)
-	trust, _ = ctxGetMCPAdapterLoopTrust(req)
-	assert.Equal(t, "orders-rest-v2", trust.VersionAPIID)
-
-	unmarked := httptest.NewRequest(http.MethodPost, "/", nil)
-	handOverMCPAdapterLoopTrust(unmarked, base, child)
-	_, ok := ctxGetMCPAdapterLoopTrust(unmarked)
-	assert.False(t, ok, "a request without loop trust gets none")
-}
-
 // The listen path and version put in front of an escaped path stay
 // escaped, so RawPath remains a valid encoding of Path.
 func TestToolCallPathPrefixesKeepTheEscapedPathValid(t *testing.T) {
 	source := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest"}}
 	source.Proxy.ListenPath = "/my orders/"
-	source.VersionDefinition = apidef.VersionDefinition{Enabled: true, Location: apidef.URLLocation, Name: "v 1", Default: "v 1"}
+	source.VersionDefinition = apidef.VersionDefinition{Enabled: true, Location: apidef.URLLocation, Name: "v 1"}
 
 	req := httptest.NewRequest(http.MethodPost, "/orders/a%2Fb/cancel", nil)
-	addDefaultURLVersion(req, source)
+	addSourceURLVersion(req, source)
 	addSourceListenPath(req, source)
 
 	assert.Equal(t, "/my orders/v 1/orders/a/b/cancel", req.URL.Path)

@@ -477,8 +477,8 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	if !ok {
 		return nil, fmt.Errorf("source REST API %q handler not found", sourceRESTAPIID)
 	}
-	pinDefaultVersionArgument(upstreamReq, sourceSpec)
-	addDefaultURLVersion(upstreamReq, sourceSpec)
+	pinSourceVersionArgument(upstreamReq, sourceSpec)
+	addSourceURLVersion(upstreamReq, sourceSpec)
 	addSourceListenPath(upstreamReq, sourceSpec)
 	// The tool call carries the context of the request that looped into the
 	// adapter, including the internal redirect target of that loop. Clear it,
@@ -486,6 +486,9 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	// may still change it. An untyped nil, as a typed nil *url.URL would be
 	// returned as the target.
 	setCtxValue(upstreamReq, ctx.InternalRedirectTarget, nil)
+	// The version resolved for the proxy must not pick the source API's
+	// version: the version key or path segment pinned above does, and
+	// getVersionFromRequest then strips it, or keeps it, as for a direct call.
 	ctxSetVersionInfo(upstreamReq, nil)
 	ctxSetVersionName(upstreamReq, nil)
 
@@ -494,57 +497,49 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	return rec, nil
 }
 
-// pinDefaultVersionArgument sets the version key of a tool call to a source
-// API versioned by header or query parameter to the default version. A tool
-// call names no version, so it goes to the default version, as
-// addDefaultURLVersion does for versioning by URL, even when the source API
-// declares the version key as a parameter that a tool argument sets. The key
-// is set, not removed, as the operation may require it.
-func pinDefaultVersionArgument(r *http.Request, sourceSpec *APISpec) {
-	if sourceSpec == nil || sourceSpec.APIDefinition == nil {
-		return
-	}
-	versioning := sourceSpec.VersionDefinition
-	if !versioning.Enabled || versioning.Key == "" {
-		return
-	}
-	version := defaultVersionName(versioning)
+// pinSourceVersionArgument sets the version key of a tool call to a source
+// API versioned by header or query parameter to the source API's own version.
+// The tool call's tools come from that API's own OAS document, so the call goes
+// to it, as addSourceURLVersion does for versioning by URL, and not to the
+// default version or one a tool argument names. The key is set, not removed,
+// as the operation may require it.
+func pinSourceVersionArgument(r *http.Request, sourceSpec *APISpec) {
+	version := sourceVersionName(sourceSpec)
 	if version == "" {
 		return
 	}
-	switch versioning.Location {
+	key := sourceSpec.VersionDefinition.Key
+	if key == "" {
+		return
+	}
+	switch sourceSpec.VersionDefinition.Location {
 	case apidef.HeaderLocation:
-		r.Header.Set(versioning.Key, version)
+		r.Header.Set(key, version)
 	case apidef.URLParamLocation:
-		if query := r.URL.Query(); query.Get(versioning.Key) != version || len(query[versioning.Key]) != 1 {
-			query.Set(versioning.Key, version)
+		if query := r.URL.Query(); query.Get(key) != version || len(query[key]) != 1 {
+			query.Set(key, version)
 			r.URL.RawQuery = query.Encode()
 		}
 	}
 }
 
-// defaultVersionName is the name a direct call uses for the default version.
-func defaultVersionName(versioning apidef.VersionDefinition) string {
-	if versioning.Default == apidef.Self {
-		return versioning.Name
+// sourceVersionName is the source API's own version name, or "" when the
+// source API is not versioned. A child version, paired with an adapter of its
+// own, has no versioning of its own and gets nothing pinned.
+func sourceVersionName(sourceSpec *APISpec) string {
+	if sourceSpec == nil || sourceSpec.APIDefinition == nil || !sourceSpec.VersionDefinition.Enabled {
+		return ""
 	}
-	return versioning.Default
+	return sourceSpec.VersionDefinition.Name
 }
 
-// addDefaultURLVersion puts the default version in front of a tool call to a
-// source API versioned by URL. A tool call names no version, so it reaches the
-// default version as a direct call to that version does, instead of taking the
-// operation path's first segment for the version.
-func addDefaultURLVersion(r *http.Request, sourceSpec *APISpec) {
-	if sourceSpec == nil || sourceSpec.APIDefinition == nil {
-		return
-	}
-	versioning := sourceSpec.VersionDefinition
-	if !versioning.Enabled || versioning.Location != apidef.URLLocation {
-		return
-	}
-	version := defaultVersionName(versioning)
-	if version == "" {
+// addSourceURLVersion puts the source API's own version in front of a tool
+// call to a source API versioned by URL, so it reaches that version as a direct
+// call naming it does, instead of taking the operation path's first segment
+// for the version.
+func addSourceURLVersion(r *http.Request, sourceSpec *APISpec) {
+	version := sourceVersionName(sourceSpec)
+	if version == "" || sourceSpec.VersionDefinition.Location != apidef.URLLocation {
 		return
 	}
 	r.URL.Path = "/" + version + r.URL.Path
