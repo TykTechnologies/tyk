@@ -477,7 +477,7 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	if !ok {
 		return nil, fmt.Errorf("source REST API %q handler not found", sourceRESTAPIID)
 	}
-	dropVersionArgument(upstreamReq, sourceSpec)
+	pinDefaultVersionArgument(upstreamReq, sourceSpec)
 	addDefaultURLVersion(upstreamReq, sourceSpec)
 	addSourceListenPath(upstreamReq, sourceSpec)
 	// The tool call carries the context of the request that looped into the
@@ -487,17 +487,20 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	// returned as the target.
 	setCtxValue(upstreamReq, ctx.InternalRedirectTarget, nil)
 	ctxSetVersionInfo(upstreamReq, nil)
+	ctxSetVersionName(upstreamReq, nil)
 
 	rec := restmcpadapter.NewRecorder()
 	handler.ServeHTTP(rec, upstreamReq)
 	return rec, nil
 }
 
-// dropVersionArgument removes the version key a tool argument set, when the
-// source API declares it as a header or query parameter. A tool call names no
-// version, so it goes to the default version, as addDefaultURLVersion does for
-// versioning by URL.
-func dropVersionArgument(r *http.Request, sourceSpec *APISpec) {
+// pinDefaultVersionArgument sets the version key of a tool call to a source
+// API versioned by header or query parameter to the default version. A tool
+// call names no version, so it goes to the default version, as
+// addDefaultURLVersion does for versioning by URL, even when the source API
+// declares the version key as a parameter that a tool argument sets. The key
+// is set, not removed, as the operation may require it.
+func pinDefaultVersionArgument(r *http.Request, sourceSpec *APISpec) {
 	if sourceSpec == nil || sourceSpec.APIDefinition == nil {
 		return
 	}
@@ -505,15 +508,27 @@ func dropVersionArgument(r *http.Request, sourceSpec *APISpec) {
 	if !versioning.Enabled || versioning.Key == "" {
 		return
 	}
+	version := defaultVersionName(versioning)
+	if version == "" {
+		return
+	}
 	switch versioning.Location {
 	case apidef.HeaderLocation:
-		r.Header.Del(versioning.Key)
+		r.Header.Set(versioning.Key, version)
 	case apidef.URLParamLocation:
-		if query := r.URL.Query(); query.Has(versioning.Key) {
-			query.Del(versioning.Key)
+		if query := r.URL.Query(); query.Get(versioning.Key) != version || len(query[versioning.Key]) != 1 {
+			query.Set(versioning.Key, version)
 			r.URL.RawQuery = query.Encode()
 		}
 	}
+}
+
+// defaultVersionName is the name a direct call uses for the default version.
+func defaultVersionName(versioning apidef.VersionDefinition) string {
+	if versioning.Default == apidef.Self {
+		return versioning.Name
+	}
+	return versioning.Default
 }
 
 // addDefaultURLVersion puts the default version in front of a tool call to a
@@ -528,10 +543,7 @@ func addDefaultURLVersion(r *http.Request, sourceSpec *APISpec) {
 	if !versioning.Enabled || versioning.Location != apidef.URLLocation {
 		return
 	}
-	version := versioning.Default
-	if version == apidef.Self {
-		version = versioning.Name
-	}
+	version := defaultVersionName(versioning)
 	if version == "" {
 		return
 	}
