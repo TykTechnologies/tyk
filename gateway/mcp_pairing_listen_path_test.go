@@ -524,6 +524,38 @@ func TestToolCallsIntoATemplatedListenPath(t *testing.T) {
 		})
 	}
 
+	t.Run("strip on: validateRequest in a self loop refuses an invalid tool call as it does a direct call", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		source := ordersSourceAPI(backend.URL, sourceAPIOptions{
+			listenPath: "/a2/{tenant}/", strip: true, withQuantity: true,
+			middleware: map[string]*oas.Operation{
+				"send_order": {URLRewrite: &oas.URLRewrite{
+					Enabled: true, Pattern: ".*", RewriteTo: "tyk://self/a2/acme/stock/items",
+				}},
+				"stock_items": {ValidateRequest: &oas.ValidateRequest{Enabled: true}},
+			},
+		})
+		qty := openapi3.NewIntegerSchema()
+		minimum := 1.0
+		qty.Min = &minimum
+		source.OAS.Paths.Set("/stock/items", &openapi3.PathItem{Post: &openapi3.Operation{
+			OperationID: "stock_items", Summary: "Stock items", Responses: openapi3.NewResponses(),
+			RequestBody: &openapi3.RequestBodyRef{Value: openapi3.NewRequestBody().
+				WithJSONSchema(openapi3.NewObjectSchema().WithProperty("qty", qty))},
+		}})
+		ts, key := startOrdersTools(t, source, func(c *config.Config) {
+			c.HttpServerOptions.EnablePathPrefixMatching = true
+		})
+
+		require.Equal(t, http.StatusUnprocessableEntity, callOrdersDirectly(t, ts, key, "/a2/acme/orders/records", `{"qty":0}`).Status)
+		require.Empty(t, backend.take())
+
+		result := callOrdersTool(t, ts, key, "send_order", `{"qty":0}`)
+		assert.Equal(t, http.StatusUnprocessableEntity, result.UpstreamStatus)
+		assert.True(t, result.IsError)
+		assert.Empty(t, backend.take())
+	})
+
 	t.Run("strip on: a self loop matches its operation as it does for a direct call", func(t *testing.T) {
 		// The loop's path carries a tenant, so the source API strips it to
 		// match stock_items whether a direct call or a tool call entered the loop.
@@ -674,10 +706,10 @@ func TestToolCallsIntoAVersionedSourceAPI(t *testing.T) {
 	}
 }
 
-// A tool argument can set the version key when the source API declares it as
-// an operation parameter. The tool call's loop trust only reaches the default
-// version, so another version keeps its own authentication and access rights.
-func TestToolCallsCannotPickANonDefaultVersion(t *testing.T) {
+// A tool call names no version, so it goes to the default version, even when
+// the source API declares the version key as an operation parameter that a
+// tool argument could set. Another version keeps its own access rights.
+func TestToolCallsGoToTheDefaultVersion(t *testing.T) {
 	for _, location := range []string{apidef.HeaderLocation, apidef.URLParamLocation} {
 		t.Run(location, func(t *testing.T) {
 			backend := newRecordingBackend(t)
@@ -725,19 +757,11 @@ func TestToolCallsCannotPickANonDefaultVersion(t *testing.T) {
 			require.NoError(t, resp.Body.Close())
 			require.Equal(t, http.StatusForbidden, resp.StatusCode)
 
-			result := callOrdersTool(t, ts, key, "send_order", `{"x-api-version":"v3"}`)
-			assert.Equal(t, http.StatusForbidden, result.UpstreamStatus)
-			assert.True(t, result.IsError)
-			assert.NotContains(t, result.Text, "v3 send_order mock")
-
-			result = callOrdersTool(t, ts, key, "send_order", `{}`)
-			assert.Equal(t, http.StatusCreated, result.UpstreamStatus)
-			assert.Contains(t, result.Text, "v2 send_order mock")
-
-			// An unknown version falls back to the default version.
-			result = callOrdersTool(t, ts, key, "send_order", `{"x-api-version":"v9"}`)
-			assert.Equal(t, http.StatusCreated, result.UpstreamStatus)
-			assert.Contains(t, result.Text, "v2 send_order mock")
+			for _, arguments := range []string{`{"x-api-version":"v3"}`, `{}`, `{"x-api-version":"v9"}`} {
+				result := callOrdersTool(t, ts, key, "send_order", arguments)
+				assert.Equal(t, http.StatusCreated, result.UpstreamStatus, arguments)
+				assert.Contains(t, result.Text, "v2 send_order mock", arguments)
+			}
 			assert.Empty(t, backend.take())
 		})
 	}
