@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -594,7 +595,7 @@ func TestIdPRegistry_Rebuild_AllowMissingIssuer(t *testing.T) {
 
 func TestKeyForBinding_AllowMissingIssuer(t *testing.T) {
 	k := newTestJWTMiddleware("api-a")
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	ctx := context.Background()
 
 	withIssuer := Binding{OrgID: "org-1", IdPID: "idp-1", Issuer: "https://real", JWKSURI: "https://i1/jwks",
 		jwks: seededJWKSEntry("https://i1/jwks", "kid")}
@@ -618,13 +619,15 @@ func TestKeyForBinding_AllowMissingIssuer(t *testing.T) {
 		{"other Organisation, matching issuer", otherOrg, "https://real", false},
 		{"binding without Organisation", noOrg, "", false},
 	}
-	for _, tc := range cases {
-		got := k.keyForBinding(req, tc.binding, tc.iss, "kid", true)
-		assert.Equal(t, tc.matches, got != nil, tc.name)
+	for _, cachedOnly := range []bool{false, true} {
+		for _, tc := range cases {
+			got := k.keyForBinding(ctx, tc.binding, tc.iss, "kid", true, cachedOnly)
+			assert.Equal(t, tc.matches, got != nil, "%s (cachedOnly=%v)", tc.name, cachedOnly)
+		}
 	}
 
 	k.Spec.OrgID = ""
-	assert.Nil(t, k.keyForBinding(req, noOrg, "", "kid", true), "empty Organisation on both sides must not match")
+	assert.Nil(t, k.keyForBinding(ctx, noOrg, "", "kid", true, false), "empty Organisation on both sides must not match")
 }
 
 // With allow_unsafe_idp_missing_issuer an IdP without an issuer is bound, and

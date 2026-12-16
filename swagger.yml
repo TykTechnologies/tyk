@@ -1967,8 +1967,12 @@ paths:
   /tyk/clientidps/{orgID}/{idpID}/jwks-cache:
     delete:
       description: >
-        Invalidate this node's cached JWKS for one client IdP registry record. The next request
-        that needs a key from the record fetches its JWKS again. The per-API JWK cache is not affected.
+        Invalidate the JWKS this Gateway node has cached for one client IdP registry record, identified by
+        the organisation that owns it and its client_idp_id. All APIs mapped to the record share that cached
+        key set, so the next request to any of them that needs a key from the record fetches its JWKS again,
+        even if an earlier fetch failed and the Gateway was waiting to retry. The call succeeds whether or
+        not the record is known to this node. Only this node is affected, and the per-API JWK cache
+        (`/tyk/cache/jwks`) is not.
       operationId: invalidateClientIdPJWKCache
       parameters:
         - description: The organisation that owns the client IdP record.
@@ -2010,8 +2014,8 @@ paths:
   /tyk/clientidps/jwks-cache:
     delete:
       description: >
-        Invalidate this node's cached JWKS for every client IdP registry record. The per-API JWK
-        cache is not affected.
+        Invalidate the JWKS this Gateway node has cached for every client IdP registry record. Only this
+        node is affected, and the per-API JWK cache (`/tyk/cache/jwks`) is not.
       operationId: invalidateClientIdPJWKCacheForAll
       responses:
         "200":

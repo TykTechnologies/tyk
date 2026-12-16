@@ -1159,8 +1159,8 @@ func (r *RPCStorageHandler) ProcessKeySpaceChanges(keys []string, orgId string) 
 				apiIDsToInvalidateJWKSCache = append(apiIDsToInvalidateJWKSCache, splitKeys[0])
 				notRegularKeys[key] = true
 			case NoticeInvalidateJWKSCacheForClientIdP.String():
-				// client_idp_id is caller-supplied and may itself contain ':'.
-				idpID := strings.Join(splitKeys[:len(splitKeys)-1], ":")
+				// A client_idp_id may contain ':': everything before the last one is the id.
+				idpID := key[:strings.LastIndex(key, ":")]
 				idpIDsToInvalidateJWKSCache = append(idpIDsToInvalidateJWKSCache, idpID)
 				notRegularKeys[key] = true
 			case NoticeUserKeyReset.String():
@@ -1342,8 +1342,16 @@ func (r *RPCStorageHandler) ProcessKeySpaceChanges(keys []string, orgId string) 
 		r.Gw.invalidateJWKSCacheByAPIID(apiID)
 	}
 
+	// The event names no Organisation: MDCB queues it for the groups of the
+	// record's Organisation, which is the one this gateway polls for. Only the
+	// gateway that polled receives it, and the batch notification below cannot
+	// carry it (peers only evict sessions on it, and it is split on ','), so the
+	// flush is passed on to the cluster as its own notification.
 	for _, idpID := range idpIDsToInvalidateJWKSCache {
 		r.Gw.flushClientIdPJWKS(orgId, idpID)
+		if err := r.Gw.notifyClientIdPJWKSFlush(orgId, idpID); err != nil {
+			log.WithError(err).Warn("Could not pass the client IdP JWKS cache invalidation on to the cluster")
+		}
 	}
 
 	// Notify rest of gateways in cluster to flush cache

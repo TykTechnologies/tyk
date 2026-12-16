@@ -747,10 +747,9 @@ func (t *BaseMiddleware) checkSessionAndIdentityForValidKey(originalKey string, 
 		return session, true
 	}
 
-	// The API's auth store usually reads the same keys as the global session
-	// store, so asking it again would repeat the same miss. LDAP- and RPC-backed
-	// stores differ.
-	if sameKeyStore(t.Spec.AuthManager.Store(), t.Gw.GlobalSessionManager.Store()) {
+	// The API's auth manager usually reads the same Redis keys as the global
+	// session manager, so asking it would repeat the miss above.
+	if sameSessionLookup(t.Spec.AuthManager, t.Gw.GlobalSessionManager) {
 		session.KeyID = key
 		return session, false
 	}
@@ -808,6 +807,21 @@ func (t *BaseMiddleware) checkSessionAndIdentityForValidKey(originalKey string, 
 	return session, false
 }
 
+// sameSessionLookup reports whether SessionDetail on both managers reads the
+// same keys from the same Redis, so that a miss on one is a miss on the other.
+// It holds only for two DefaultSessionManagers of one gateway, which derive the
+// candidate keys (key hashing, hash function fallbacks) from the same config,
+// on Redis stores with the same connection, prefix and hashing. Any other
+// manager or store (RPC, LDAP, a custom one) is looked up as before.
+func sameSessionLookup(a, b SessionHandler) bool {
+	ma, okA := a.(*DefaultSessionManager)
+	mb, okB := b.(*DefaultSessionManager)
+	if !okA || !okB || ma.Gw != mb.Gw {
+		return false
+	}
+	return sameKeyStore(ma.store, mb.store)
+}
+
 // sameKeyStore reports whether two handlers read the same keys from the same
 // Redis. A reload builds a new store for the global session manager while
 // unchanged APIs keep the one they were loaded with, so pointer identity alone
@@ -818,8 +832,9 @@ func sameKeyStore(a, b storage.Handler) bool {
 	}
 	ra, okA := a.(*storage.RedisCluster)
 	rb, okB := b.(*storage.RedisCluster)
-	return okA && okB &&
+	return okA && okB && ra != nil && rb != nil &&
 		ra.ConnectionHandler == rb.ConnectionHandler &&
+		ra.RedisController == rb.RedisController &&
 		ra.KeyPrefix == rb.KeyPrefix &&
 		ra.HashKeys == rb.HashKeys &&
 		ra.IsCache == rb.IsCache &&

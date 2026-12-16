@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"crypto/tls"
@@ -204,7 +205,7 @@ func legacyKeyFromJWK(val JWK) (any, error) {
 	// Use the first cert only
 	decodedCert, err := base64.StdEncoding.DecodeString(val.X5c[0])
 	if !bytes.Contains(decodedCert, []byte("-----")) {
-		return nil, errors.New("No legacy public keys found")
+		return nil, errors.New("No legacy public keys found") //nolint:staticcheck // message predates this helper
 	}
 	if err != nil {
 		return nil, err
@@ -353,6 +354,12 @@ func (k *JWTMiddleware) getSecretToVerifySignature(r *http.Request, token *jwt.T
 
 	// If we are here, there's no central JWT source
 
+	// A key the registry already holds needs no session lookup. Nothing is
+	// fetched here: a cold cache falls through to the order below.
+	if key := k.secretFromIdPRegistry(r, token, true); key != nil {
+		return key, nil
+	}
+
 	// Get the ID from the token (in KID header or configured claim or SUB claim)
 	tykId, err := k.getIdentityFromToken(token)
 	if err != nil {
@@ -367,7 +374,7 @@ func (k *JWTMiddleware) getSecretToVerifySignature(r *http.Request, token *jwt.T
 		// Last fallback: the client-IdP registry. Branches 1 (OAS JWTJwksURIs)
 		// and 2 (JWTSource) return earlier when manual config is set, so manual
 		// APIs never reach this path — manual config always wins.
-		if key := k.secretFromIdPRegistry(r, token); key != nil {
+		if key := k.secretFromIdPRegistry(r, token, false); key != nil {
 			return key, nil
 		}
 		return nil, errors.New("token invalid, key not found")
@@ -385,8 +392,16 @@ func (k *JWTMiddleware) getSecretToVerifySignature(r *http.Request, token *jwt.T
 //
 // With allow_unsafe_idp_missing_issuer a token without a usable iss is matched
 // by kid alone, among this API's bindings only.
-func (k *JWTMiddleware) secretFromIdPRegistry(r *http.Request, token *jwt.Token) interface{} {
+//
+// cachedOnly is the probe that runs before the per-client Tyk key lookup: the
+// same checks, against key sets already cached, without fetching. It leaves
+// tokens without an issuer to the normal order, so a match by kid alone never
+// takes precedence over a Tyk key.
+func (k *JWTMiddleware) secretFromIdPRegistry(r *http.Request, token *jwt.Token, cachedOnly bool) interface{} {
 	if k.Gw == nil || k.Gw.idpRegistry == nil {
+		return nil
+	}
+	if cachedOnly && !k.Gw.idpRegistry.bound.Load() {
 		return nil
 	}
 	bindings := k.Gw.idpRegistry.BindingsForAPI(k.Spec.APIID)
@@ -400,14 +415,14 @@ func (k *JWTMiddleware) secretFromIdPRegistry(r *http.Request, token *jwt.Token)
 	}
 	iss := unverifiedIssuerHint(token)
 	allowMissingIssuer := k.Gw.idpRegistry.allowMissingIssuer()
-	if iss == "" && !allowMissingIssuer {
+	if iss == "" && (!allowMissingIssuer || cachedOnly) {
 		k.Logger().Debug("Client-IdP registry: token has no usable iss claim")
 		return nil
 	}
 
 	for i := range bindings {
 		b := bindings[i]
-		if key := k.keyForBinding(r, b, iss, kid, allowMissingIssuer); key != nil {
+		if key := k.keyForBinding(r.Context(), b, iss, kid, allowMissingIssuer, cachedOnly); key != nil {
 			b.matchedWithoutIssuer = iss == ""
 			ctxSetMatchedBinding(r, &b) // request context — never k
 			return key
@@ -436,7 +451,11 @@ func unverifiedIssuerHint(token *jwt.Token) string {
 // kid, or no usable jwks_uri. An empty Organisation never matches. A token without an issuer matches
 // only when allowMissingIssuer is set, and then any of the API's bindings; a
 // token with one always needs the exact match.
-func (k *JWTMiddleware) keyForBinding(r *http.Request, b Binding, iss, kid string, allowMissingIssuer bool) interface{} {
+//
+// The key comes from the cached set of the record the binding was built from;
+// the checks above run on every call, whether or not the set is cached. With
+// cachedOnly nothing is fetched.
+func (k *JWTMiddleware) keyForBinding(reqCtx context.Context, b Binding, iss, kid string, allowMissingIssuer, cachedOnly bool) interface{} {
 	// rebuild already enforces ownership; this holds if the API is reloaded
 	// under another Organisation before the registry is rebuilt.
 	if b.OrgID == "" || b.OrgID != k.Spec.OrgID {
@@ -451,7 +470,10 @@ func (k *JWTMiddleware) keyForBinding(r *http.Request, b Binding, iss, kid strin
 	if b.jwks == nil {
 		return nil
 	}
-	return b.jwks.key(r.Context(), k.Gw.idpRegistry.fetcher, kid)
+	if cachedOnly {
+		return b.jwks.cachedKey(kid)
+	}
+	return b.jwks.key(reqCtx, kid)
 }
 
 var GetJWK = getJWK
