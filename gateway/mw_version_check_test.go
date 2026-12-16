@@ -700,7 +700,7 @@ func TestVersionCheck_checkVEMWhiteListEntry(t *testing.T) {
 			versionPaths := loader.compileExtendedPathSpec(false, tt.whitelistPaths, WhiteList, conf)
 
 			v := &VersionCheck{BaseMiddleware: &BaseMiddleware{Spec: spec}}
-			err := v.checkVEMWhiteListEntry(tt.path, versionPaths, tt.errorMessage)
+			err := v.checkVEMWhiteListEntry(nil, tt.path, versionPaths, tt.errorMessage)
 
 			if tt.expectError {
 				assert.Error(t, err)
