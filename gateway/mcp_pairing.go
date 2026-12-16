@@ -477,6 +477,7 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	if !ok {
 		return nil, fmt.Errorf("source REST API %q handler not found", sourceRESTAPIID)
 	}
+	dropVersionArgument(upstreamReq, sourceSpec)
 	addDefaultURLVersion(upstreamReq, sourceSpec)
 	addSourceListenPath(upstreamReq, sourceSpec)
 	// The tool call carries the context of the request that looped into the
@@ -490,6 +491,29 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	rec := restmcpadapter.NewRecorder()
 	handler.ServeHTTP(rec, upstreamReq)
 	return rec, nil
+}
+
+// dropVersionArgument removes the version key a tool argument set, when the
+// source API declares it as a header or query parameter. A tool call names no
+// version, so it goes to the default version, as addDefaultURLVersion does for
+// versioning by URL.
+func dropVersionArgument(r *http.Request, sourceSpec *APISpec) {
+	if sourceSpec == nil || sourceSpec.APIDefinition == nil {
+		return
+	}
+	versioning := sourceSpec.VersionDefinition
+	if !versioning.Enabled || versioning.Key == "" {
+		return
+	}
+	switch versioning.Location {
+	case apidef.HeaderLocation:
+		r.Header.Del(versioning.Key)
+	case apidef.URLParamLocation:
+		if query := r.URL.Query(); query.Has(versioning.Key) {
+			query.Del(versioning.Key)
+			r.URL.RawQuery = query.Encode()
+		}
+	}
 }
 
 // addDefaultURLVersion puts the default version in front of a tool call to a
