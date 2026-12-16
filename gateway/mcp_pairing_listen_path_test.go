@@ -36,7 +36,8 @@ func newRecordingBackend(t *testing.T) *recordingBackend {
 		b.requests = append(b.requests, r.Method+" "+r.URL.EscapedPath())
 		b.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"from":"backend"}`))
+		_, err := w.Write([]byte(`{"from":"backend"}`))
+		assert.NoError(t, err)
 	}))
 	t.Cleanup(b.Close)
 	return b
@@ -176,8 +177,9 @@ func callOrdersDirectly(t *testing.T, ts *Test, key, path, body string) int {
 	}
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
 	return resp.StatusCode
 }
 
