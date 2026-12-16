@@ -462,6 +462,18 @@ func TestToolCallsIntoATemplatedListenPath(t *testing.T) {
 		assert.Equal(t, []string{"POST /orders/records"}, backend.take())
 	})
 
+	t.Run("strip on: a URL-versioned source API serves the tool call as a direct call to its default version", func(t *testing.T) {
+		backend := newRecordingBackend(t)
+		source := ordersSourceAPI(backend.URL, sourceAPIOptions{listenPath: "/{tenant}/", strip: true})
+		source.VersionDefinition = apidef.VersionDefinition{
+			Enabled: true, Name: "v1", Default: apidef.Self, Location: apidef.URLLocation, Key: "x-api-version",
+		}
+		ts, key := startOrdersTools(t, source, nil)
+
+		_, directBackend := assertToolCallMatchesDirectCall(t, ts, key, backend, "/acme/v1/orders/records")
+		assert.Equal(t, []string{"POST /v1/orders/records"}, directBackend)
+	})
+
 	t.Run("direct calls still strip the templated listen path", func(t *testing.T) {
 		backend := newRecordingBackend(t)
 		ts, key := startOrdersTools(t, ordersSourceAPI(backend.URL, sourceAPIOptions{
@@ -517,17 +529,28 @@ func TestToolCallsIntoAVersionedSourceAPI(t *testing.T) {
 			assert.Contains(t, direct.Body, "v2 send_order mock")
 		})
 
-		t.Run("a URL-versioned source API serves the tool call as a direct call to its default version: "+name, func(t *testing.T) {
-			backend := newRecordingBackend(t)
-			base, child := versionedOrdersAPIs(backend.URL, strip, apidef.VersionDefinition{
-				Location: apidef.URLLocation, Key: "x-api-version", Default: apidef.Self, FallbackToDefault: true,
-			})
-			ts, key := startOrdersTools(t, base, nil, child)
+		urlVersioned := []struct {
+			name       string
+			versioning apidef.VersionDefinition
+			direct     string // the direct call to the default version
+			body       string // what the default version answers
+		}{
+			{"base default", apidef.VersionDefinition{Default: apidef.Self}, "/orders/v1/orders/records", "backend"},
+			{"child default", apidef.VersionDefinition{Default: "v2"}, "/orders/v2/orders/records", "v2 send_order mock"},
+			{"version stripped", apidef.VersionDefinition{Default: apidef.Self, StripVersioningData: true}, "/orders/v1/orders/records", "backend"},
+		}
+		for _, tc := range urlVersioned {
+			t.Run("a URL-versioned source API serves the tool call as a direct call to its default version: "+tc.name+", "+name, func(t *testing.T) {
+				backend := newRecordingBackend(t)
+				tc.versioning.Location = apidef.URLLocation
+				tc.versioning.Key = "x-api-version"
+				base, child := versionedOrdersAPIs(backend.URL, strip, tc.versioning)
+				ts, key := startOrdersTools(t, base, nil, child)
 
-			direct, directBackend := assertToolCallMatchesDirectCall(t, ts, key, backend, "/orders/v1/orders/records")
-			assert.Equal(t, http.StatusOK, direct.Status)
-			assert.NotEmpty(t, directBackend)
-		})
+				direct, _ := assertToolCallMatchesDirectCall(t, ts, key, backend, tc.direct)
+				assert.Contains(t, direct.Body, tc.body)
+			})
+		}
 	}
 }
 
@@ -558,4 +581,26 @@ func TestToolCallKeepsOnlyTheSourceAPIListenPath(t *testing.T) {
 	assert.Equal(t, "/records", source.stripListenPathFor(unmarked, unmarked.URL.Path))
 	assert.Equal(t, "/records", child.stripBaseListenPath(unmarked, unmarked.URL.Path))
 	assert.Equal(t, "/records", source.stripListenPathFor(nil, "/orders/records"))
+}
+
+func TestMCPAdapterLoopTrustHandOverOnlyAppliesToTheSourceItWasIssuedFor(t *testing.T) {
+	base := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest"}}
+	child := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "orders-rest-v2"}}
+	other := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: "stock-rest"}}
+
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	ctxSetMCPAdapterLoopTrust(req, mcpAdapterLoopTrust{SourceRESTAPIID: "orders-rest", AdapterAPIID: "a", CallerProxyAPIID: "p"})
+
+	handOverMCPAdapterLoopTrust(req, other, child)
+	trust, _ := ctxGetMCPAdapterLoopTrust(req)
+	assert.Empty(t, trust.VersionAPIID, "a versioned API other than the trusted source does not take the trust")
+
+	handOverMCPAdapterLoopTrust(req, base, child)
+	trust, _ = ctxGetMCPAdapterLoopTrust(req)
+	assert.Equal(t, "orders-rest-v2", trust.VersionAPIID)
+
+	unmarked := httptest.NewRequest(http.MethodPost, "/", nil)
+	handOverMCPAdapterLoopTrust(unmarked, base, child)
+	_, ok := ctxGetMCPAdapterLoopTrust(unmarked)
+	assert.False(t, ok, "a request without loop trust gets none")
 }

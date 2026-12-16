@@ -31,6 +31,9 @@ type mcpAdapterLoopTrust struct {
 	SourceRESTAPIID  string
 	AdapterAPIID     string
 	CallerProxyAPIID string
+	// VersionAPIID is the child version of SourceRESTAPIID that serves the
+	// tool call, set when the source API's VersionCheck hands it over.
+	VersionAPIID string
 }
 
 func ctxSetMCPAdapterCallerProxyID(r *http.Request, proxyAPIID string) {

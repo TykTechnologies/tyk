@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -475,6 +476,7 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	if !ok {
 		return nil, fmt.Errorf("source REST API %q handler not found", sourceRESTAPIID)
 	}
+	addDefaultURLVersion(upstreamReq, sourceSpec)
 	addSourceListenPath(upstreamReq, sourceSpec)
 	// The tool call carries the context of the request that looped into the
 	// adapter. Point the routing state at the tool call, as a tyk:// loop does
@@ -486,6 +488,31 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 	rec := restmcpadapter.NewRecorder()
 	handler.ServeHTTP(rec, upstreamReq)
 	return rec, nil
+}
+
+// addDefaultURLVersion puts the default version in front of a tool call to a
+// source API versioned by URL. A tool call names no version, so it reaches the
+// default version as a direct call to that version does, instead of taking the
+// operation path's first segment for the version.
+func addDefaultURLVersion(r *http.Request, sourceSpec *APISpec) {
+	if sourceSpec == nil || sourceSpec.APIDefinition == nil {
+		return
+	}
+	versioning := sourceSpec.VersionDefinition
+	if !versioning.Enabled || versioning.Location != apidef.URLLocation {
+		return
+	}
+	version := versioning.Default
+	if version == apidef.Self {
+		version = versioning.Name
+	}
+	if version == "" {
+		return
+	}
+	r.URL.Path = "/" + version + r.URL.Path
+	if r.URL.RawPath != "" {
+		r.URL.RawPath = "/" + url.PathEscape(version) + r.URL.RawPath
+	}
 }
 
 // addSourceListenPath sends a tool call to the source API as a direct call to

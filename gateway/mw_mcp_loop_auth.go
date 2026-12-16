@@ -49,7 +49,7 @@ func (m *MCPLoopAuthBypassMiddleware) validLoopTrust(trust mcpAdapterLoopTrust) 
 	if trust.SourceRESTAPIID == "" || trust.AdapterAPIID == "" || trust.CallerProxyAPIID == "" {
 		return false
 	}
-	if trust.SourceRESTAPIID != m.Spec.APIID {
+	if trust.SourceRESTAPIID != m.Spec.APIID && (trust.VersionAPIID == "" || trust.VersionAPIID != m.Spec.APIID) {
 		return false
 	}
 
@@ -117,6 +117,17 @@ func mcpLoopAuthEnabledForSpec(spec *APISpec) bool {
 		return false
 	}
 	return !spec.IsMCPManaged() && !spec.IsSyntheticMCPAdapter()
+}
+
+// handOverMCPAdapterLoopTrust lets the child version that serves a tool call
+// to a versioned source REST API accept the loop trust issued for its base.
+func handOverMCPAdapterLoopTrust(r *http.Request, base, child *APISpec) {
+	trust, ok := ctxGetMCPAdapterLoopTrust(r)
+	if !ok || child == nil || child.APIDefinition == nil || trust.SourceRESTAPIID != base.APIID {
+		return
+	}
+	trust.VersionAPIID = child.APIID
+	ctxSetMCPAdapterLoopTrust(r, trust)
 }
 
 func isMCPAdapterLoopRequest(r *http.Request) bool {
