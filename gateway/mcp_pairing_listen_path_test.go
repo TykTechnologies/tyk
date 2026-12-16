@@ -739,3 +739,20 @@ func TestToolCallPathPrefixesKeepTheEscapedPathValid(t *testing.T) {
 	assert.Equal(t, "/my orders/v 1/orders/a/b/cancel", req.URL.Path)
 	assert.Equal(t, "/my%20orders/v%201/orders/a%2Fb/cancel", req.URL.EscapedPath())
 }
+
+// The loader can replace the listen path after MakeSpec, from the KV store.
+// A tool call marked for the listen path it resolved to still keeps it.
+func TestToolCallKeepsAListenPathResolvedAfterMakeSpec(t *testing.T) {
+	ts := StartTest(nil)
+	t.Cleanup(ts.Close)
+	ts.Gw.LoadAPI(ordersSourceAPI("http://upstream.invalid", sourceAPIOptions{listenPath: "/orders/", strip: true}))
+	loaded := ts.Gw.getApiSpec("orders-rest")
+	require.NotNil(t, loaded)
+	loaded.Proxy.ListenPath = "/{tenant}/"
+
+	req := httptest.NewRequest(http.MethodPost, "/orders/records", nil)
+	addSourceListenPath(req, loaded)
+
+	assert.Equal(t, "/orders/records", req.URL.Path)
+	assert.Equal(t, "/orders/records", loaded.stripListenPathFor(req, req.URL.Path))
+}
