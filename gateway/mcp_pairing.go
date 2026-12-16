@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	restmcpadapter "github.com/TykTechnologies/tyk/internal/mcp/adapter"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
@@ -469,14 +471,51 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 		CallerProxyAPIID: callerProxyID,
 	})
 
-	handler, _, ok := gw.findInternalHttpHandlerByNameOrID(sourceRESTAPIID)
+	handler, sourceSpec, ok := gw.findInternalHttpHandlerByNameOrID(sourceRESTAPIID)
 	if !ok {
 		return nil, fmt.Errorf("source REST API %q handler not found", sourceRESTAPIID)
 	}
+	addSourceListenPath(upstreamReq, sourceSpec)
+	// The tool call carries the context of the request that looped into the
+	// adapter. Point the routing state at the tool call, as a tyk:// loop does
+	// for its target.
+	target := *upstreamReq.URL
+	ctxSetInternalRedirectTarget(upstreamReq, &target)
+	ctxSetVersionInfo(upstreamReq, nil)
 
 	rec := restmcpadapter.NewRecorder()
 	handler.ServeHTTP(rec, upstreamReq)
 	return rec, nil
+}
+
+// addSourceListenPath sends a tool call to the source API as a direct call to
+// the operation: its path starts with the source API's listen path, which the
+// source API then strips, or keeps, by its own setting, before it looks up the
+// operation. Without it, an operation path that starts with the listen path
+// loses that part, and an API that keeps its listen path never sends it
+// upstream.
+//
+// A templated listen path (/{tenant}/) has no value to put in front. The call
+// is marked instead, so the source API strips nothing from its path: the
+// operation's middleware applies, and a source API that strips its listen path
+// sends upstream what a direct call sends. One that keeps its listen path sends
+// the operation path without the tenant, as a tool call has none to send.
+func addSourceListenPath(r *http.Request, sourceSpec *APISpec) {
+	if sourceSpec == nil || sourceSpec.APIDefinition == nil {
+		return
+	}
+	listenPath := strings.TrimSuffix(sourceSpec.Proxy.ListenPath, "/")
+	if listenPath == "" {
+		return
+	}
+	if httputil.IsMuxTemplate(listenPath) {
+		ctxSetMCPToolCallKeepsListenPath(r, sourceSpec.APIID)
+		return
+	}
+	r.URL.Path = listenPath + r.URL.Path
+	if r.URL.RawPath != "" {
+		r.URL.RawPath = listenPath + r.URL.RawPath
+	}
 }
 
 func logMCPToolHiddenFromCaller(adapterSpec *APISpec, callerProxyID, toolName string) {

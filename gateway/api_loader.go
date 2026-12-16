@@ -913,7 +913,7 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		targetUrl, err := d.SH.Spec.getRedirectTargetUrl(ctxGetInternalRedirectTarget(r))
+		targetUrl, err := d.SH.Spec.getRedirectTargetUrl(r, ctxGetInternalRedirectTarget(r))
 
 		if err != nil {
 			log.Errorf("failed to create internal redirect url: %s", err)

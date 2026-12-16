@@ -530,3 +530,32 @@ func TestToolCallsIntoAVersionedSourceAPI(t *testing.T) {
 		})
 	}
 }
+
+// The mark a tool call into a templated listen path carries applies to its
+// source API and that API's child versions only: a loop from the source API
+// into another API, and any request without the mark, strip as before.
+func TestToolCallKeepsOnlyTheSourceAPIListenPath(t *testing.T) {
+	spec := func(apiID, listenPath, baseID string) *APISpec {
+		s := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: apiID}}
+		s.Proxy.ListenPath = listenPath
+		s.VersionDefinition.BaseID = baseID
+		return s
+	}
+	source := spec("orders-rest", "/{tenant}/", "")
+	child := spec("orders-rest-v2", "/orders-v2/", "orders-rest")
+	other := spec("stock-rest", "/{tenant}/", "")
+
+	marked := httptest.NewRequest(http.MethodPost, "/orders/records", nil)
+	ctxSetMCPToolCallKeepsListenPath(marked, source.APIID)
+	ctxSetBaseListenPath(marked, source.Proxy.ListenPath)
+	unmarked := httptest.NewRequest(http.MethodPost, "/orders/records", nil)
+	ctxSetBaseListenPath(unmarked, source.Proxy.ListenPath)
+
+	assert.Equal(t, "/orders/records", source.stripListenPathFor(marked, marked.URL.Path))
+	assert.Equal(t, "/orders/records", child.stripBaseListenPath(marked, marked.URL.Path))
+	assert.Equal(t, "/records", other.stripListenPathFor(marked, marked.URL.Path))
+
+	assert.Equal(t, "/records", source.stripListenPathFor(unmarked, unmarked.URL.Path))
+	assert.Equal(t, "/records", child.stripBaseListenPath(unmarked, unmarked.URL.Path))
+	assert.Equal(t, "/records", source.stripListenPathFor(nil, "/orders/records"))
+}
