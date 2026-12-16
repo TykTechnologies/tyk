@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/ctx"
+	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	restmcpadapter "github.com/TykTechnologies/tyk/internal/mcp/adapter"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
@@ -420,14 +424,109 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 		CallerProxyAPIID: callerProxyID,
 	})
 
-	handler, _, ok := gw.findInternalHttpHandlerByNameOrID(sourceRESTAPIID)
+	handler, sourceSpec, ok := gw.findInternalHttpHandlerByNameOrID(sourceRESTAPIID)
 	if !ok {
 		return nil, fmt.Errorf("source REST API %q handler not found", sourceRESTAPIID)
 	}
+	pinSourceVersionArgument(upstreamReq, sourceSpec)
+	addSourceURLVersion(upstreamReq, sourceSpec)
+	addSourceListenPath(upstreamReq, sourceSpec)
+	// The tool call carries the context of the request that looped into the
+	// adapter, including the internal redirect target of that loop. Clear it,
+	// so the source API routes the tool call's own, current URL: versioning
+	// may still change it. An untyped nil, as a typed nil *url.URL would be
+	// returned as the target.
+	setCtxValue(upstreamReq, ctx.InternalRedirectTarget, nil)
+	// The version resolved for the proxy must not pick the source API's
+	// version: the version key or path segment pinned above does, and
+	// getVersionFromRequest then strips it, or keeps it, as for a direct call.
+	ctxSetVersionInfo(upstreamReq, nil)
+	ctxSetVersionName(upstreamReq, nil)
 
 	rec := restmcpadapter.NewRecorder()
 	handler.ServeHTTP(rec, upstreamReq)
 	return rec, nil
+}
+
+// pinSourceVersionArgument sets the version key of a tool call to a source
+// API versioned by header or query parameter to the source API's own version.
+// The tool call's tools come from that API's own OAS document, so the call goes
+// to it, as addSourceURLVersion does for versioning by URL, and not to the
+// default version or one a tool argument names. The key is set, not removed,
+// as the operation may require it.
+func pinSourceVersionArgument(r *http.Request, sourceSpec *APISpec) {
+	version := sourceVersionName(sourceSpec)
+	if version == "" {
+		return
+	}
+	key := sourceSpec.VersionDefinition.Key
+	if key == "" {
+		return
+	}
+	switch sourceSpec.VersionDefinition.Location {
+	case apidef.HeaderLocation:
+		r.Header.Set(key, version)
+	case apidef.URLParamLocation:
+		if query := r.URL.Query(); query.Get(key) != version || len(query[key]) != 1 {
+			query.Set(key, version)
+			r.URL.RawQuery = query.Encode()
+		}
+	}
+}
+
+// sourceVersionName is the source API's own version name, or "" when the
+// source API is not versioned. A child version, paired with an adapter of its
+// own, has no versioning of its own and gets nothing pinned.
+func sourceVersionName(sourceSpec *APISpec) string {
+	if sourceSpec == nil || sourceSpec.APIDefinition == nil || !sourceSpec.VersionDefinition.Enabled {
+		return ""
+	}
+	return sourceSpec.VersionDefinition.Name
+}
+
+// addSourceURLVersion puts the source API's own version in front of a tool
+// call to a source API versioned by URL, so it reaches that version as a direct
+// call naming it does, instead of taking the operation path's first segment
+// for the version.
+func addSourceURLVersion(r *http.Request, sourceSpec *APISpec) {
+	version := sourceVersionName(sourceSpec)
+	if version == "" || sourceSpec.VersionDefinition.Location != apidef.URLLocation {
+		return
+	}
+	r.URL.Path = "/" + version + r.URL.Path
+	if r.URL.RawPath != "" {
+		r.URL.RawPath = (&url.URL{Path: "/" + version}).EscapedPath() + r.URL.RawPath
+	}
+}
+
+// addSourceListenPath sends a tool call to the source API as a direct call to
+// the operation: its path starts with the source API's listen path, which the
+// source API then strips, or keeps, by its own setting, before it looks up the
+// operation. Without it, an operation path that starts with the listen path
+// loses that part, and an API that keeps its listen path never sends it
+// upstream.
+//
+// A templated listen path (/{tenant}/) has no value to put in front. The call
+// is marked instead, so the source API strips nothing from its path: the
+// operation's middleware applies, and a source API that strips its listen path
+// sends upstream what a direct call sends. One that keeps its listen path sends
+// the operation path without the tenant, as a tool call has none to send.
+func addSourceListenPath(r *http.Request, sourceSpec *APISpec) {
+	if sourceSpec == nil || sourceSpec.APIDefinition == nil {
+		return
+	}
+	listenPath := strings.TrimSuffix(sourceSpec.Proxy.ListenPath, "/")
+	if listenPath == "" {
+		return
+	}
+	if httputil.IsMuxTemplate(listenPath) {
+		ctxSetMCPToolCallKeepsListenPath(r, sourceSpec.APIID)
+		return
+	}
+	r.URL.Path = listenPath + r.URL.Path
+	if r.URL.RawPath != "" {
+		r.URL.RawPath = (&url.URL{Path: listenPath}).EscapedPath() + r.URL.RawPath
+	}
 }
 
 func logMCPToolHiddenFromCaller(adapterSpec *APISpec, callerProxyID, toolName string) {
