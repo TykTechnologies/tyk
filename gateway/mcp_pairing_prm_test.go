@@ -165,11 +165,6 @@ func TestMCPProxiesServeTheirProtectedResourceMetadata(t *testing.T) {
 		t.Helper()
 		assert.Contains(t, res.header.Get(header.WWWAuthenticate), `resource_metadata="`+ts.URL+path+`"`)
 	}
-	advertisesNothing := func(t *testing.T, res prmResponse) {
-		t.Helper()
-		assert.NotContains(t, res.header.Get(header.WWWAuthenticate), "resource_metadata")
-	}
-
 	t.Run("an API-to-MCP proxy serves the document its 401 advertises", func(t *testing.T) {
 		challenge := callPRMTest(t, ts, http.MethodPost, "/a2m-oauth2/", jsonRPC)
 		require.Equal(t, http.StatusUnauthorized, challenge.status, challenge.body)
@@ -218,7 +213,7 @@ func TestMCPProxiesServeTheirProtectedResourceMetadata(t *testing.T) {
 		for _, path := range []string{"/a2m-none/", "/a2m-mirror/"} {
 			res := callPRMTest(t, ts, http.MethodPost, path, jsonRPC)
 			require.Equal(t, http.StatusUnauthorized, res.status, path)
-			advertisesNothing(t, res)
+			assert.Empty(t, res.header.Values(header.WWWAuthenticate), path)
 		}
 
 		withJSONRPC := map[string]string{header.Authorization: "Bearer " + makeUnverifiedJWT(t, jwt.MapClaims{"scope": "openid"})}
@@ -227,8 +222,8 @@ func TestMCPProxiesServeTheirProtectedResourceMetadata(t *testing.T) {
 		}
 		res := callPRMTest(t, ts, http.MethodPost, "/a2m-scope/", withJSONRPC)
 		require.Equal(t, http.StatusForbidden, res.status, res.body)
-		assert.Contains(t, res.header.Get(header.WWWAuthenticate), `error="insufficient_scope"`)
-		advertisesNothing(t, res)
+		assert.Equal(t, []string{`Bearer error="insufficient_scope", error_description="missing required scope: orders:read", scope="orders:read"`},
+			res.header.Values(header.WWWAuthenticate))
 	})
 
 	t.Run("plain MCP proxies keep advertising and mirroring", func(t *testing.T) {
