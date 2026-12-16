@@ -69,6 +69,15 @@ func ctxSetMCPToolCallKeepsListenPath(r *http.Request, sourceAPIID string) {
 	setCtxValue(r, mcpToolCallKeepsListenKey, sourceAPIID)
 }
 
+// ctxClearMCPToolCallKeepsListenPath removes the mark when a tool call enters a
+// loop: the loop's path is the rewrite target, which a direct call's loop
+// strips too.
+func ctxClearMCPToolCallKeepsListenPath(r *http.Request) {
+	if _, ok := r.Context().Value(mcpToolCallKeepsListenKey).(string); ok {
+		setCtxValue(r, mcpToolCallKeepsListenKey, nil)
+	}
+}
+
 // mcpToolCallKeepsListenPath reports whether r is a tool call that keeps the
 // listen path of the API apiID. A loop from the source API into another API
 // carries the mark, so it only applies to the source API itself.

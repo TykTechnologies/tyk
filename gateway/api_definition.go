@@ -461,9 +461,11 @@ func (a APIDefinitionLoader) MakeSpec(def *model.MergedAPI, logger *logrus.Entry
 		logger.WithError(err).Error("Could not create OAS router")
 	}
 
-	if httputil.IsMuxTemplate(spec.Proxy.ListenPath) {
-		oasSpec.Servers = openapi3.Servers{{URL: "/"}}
-		spec.oasToolCallRouter, err = gorillamux.NewRouter(&oasSpec)
+	spec.listenPathTemplated = httputil.IsMuxTemplate(spec.Proxy.ListenPath)
+	if spec.listenPathTemplated {
+		toolCallSpec := oasSpec
+		toolCallSpec.Servers = openapi3.Servers{{URL: "/"}}
+		spec.oasToolCallRouter, err = gorillamux.NewRouter(&toolCallSpec)
 		if err != nil {
 			logger.WithError(err).Error("Could not create OAS router for MCP tool calls")
 		}
@@ -2764,7 +2766,7 @@ func (a *APISpec) StripListenPath(reqPath string) string {
 // path (see addSourceListenPath), so nothing is stripped from it. Every listen
 // path strip of a request in the API's chain goes through here.
 func (a *APISpec) stripListenPathFor(r *http.Request, reqPath string) string {
-	if mcpToolCallKeepsListenPath(r, a.APIID) {
+	if a.listenPathTemplated && mcpToolCallKeepsListenPath(r, a.APIID) {
 		return reqPath
 	}
 	return a.StripListenPath(reqPath)

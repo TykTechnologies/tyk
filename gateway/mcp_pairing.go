@@ -511,7 +511,7 @@ func addDefaultURLVersion(r *http.Request, sourceSpec *APISpec) {
 	}
 	r.URL.Path = "/" + version + r.URL.Path
 	if r.URL.RawPath != "" {
-		r.URL.RawPath = "/" + url.PathEscape(version) + r.URL.RawPath
+		r.URL.RawPath = (&url.URL{Path: "/" + version}).EscapedPath() + r.URL.RawPath
 	}
 }
 
@@ -541,7 +541,7 @@ func addSourceListenPath(r *http.Request, sourceSpec *APISpec) {
 	}
 	r.URL.Path = listenPath + r.URL.Path
 	if r.URL.RawPath != "" {
-		r.URL.RawPath = listenPath + r.URL.RawPath
+		r.URL.RawPath = (&url.URL{Path: listenPath}).EscapedPath() + r.URL.RawPath
 	}
 }
 

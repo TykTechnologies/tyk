@@ -17,6 +17,7 @@ import (
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -667,6 +668,7 @@ func TestToolCallKeepsOnlyTheSourceAPIListenPath(t *testing.T) {
 	spec := func(apiID, listenPath, baseID string) *APISpec {
 		s := &APISpec{APIDefinition: &apidef.APIDefinition{APIID: apiID}}
 		s.Proxy.ListenPath = listenPath
+		s.listenPathTemplated = httputil.IsMuxTemplate(listenPath)
 		s.VersionDefinition.BaseID = baseID
 		return s
 	}
