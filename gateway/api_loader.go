@@ -930,6 +930,8 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		d.SH.Spec.SanitizeProxyPaths(r)
+		// Defensive: the mark only applies to the source API and its child
+		// versions, so it matters only if this upstream loops back into them.
 		ctxClearMCPToolCallKeepsListenPath(r)
 		ctxSetInternalRedirectTarget(r, targetUrl)
 		ctxSetVersionInfo(r, nil)

@@ -87,9 +87,6 @@ type APISpec struct {
 	// oasToolCallRouter routes MCP tool calls, which carry no listen path,
 	// into an API with a templated listen path. Nil for other APIs.
 	oasToolCallRouter routers.Router
-	// listenPathTemplated is set when the listen path is a mux template;
-	// only then can a tool call keep its listen path.
-	listenPathTemplated bool
 
 	// UpstreamCertExpiryBatcher handles upstream certificate expiry checking
 	UpstreamCertExpiryBatcher      certcheck.BackgroundBatcher
