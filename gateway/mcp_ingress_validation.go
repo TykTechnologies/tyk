@@ -99,6 +99,11 @@ func rejectUnsupportedMCPHTTPMethod(w http.ResponseWriter, r *http.Request, spec
 	if r.Method == http.MethodPost || r.Method == http.MethodOptions {
 		return false
 	}
+	// PRMMiddleware, later in the chain, answers a GET for the document a
+	// challenge points MCP clients at to find the authorization server.
+	if wellKnown, ok := prmDocumentPath(spec); ok && r.Method == http.MethodGet && r.URL.Path == wellKnown {
+		return false
+	}
 
 	ingress := httpctx.GetMCPProtocolContext(r)
 	pairedWithoutLegacySession := spec != nil && spec.IsPairedMCPAdapterProxy() && (ingress == nil || !ingress.HasSession)
