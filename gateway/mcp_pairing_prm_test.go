@@ -92,7 +92,8 @@ func callPRMTest(t *testing.T, ts *Test, method, path string, hdr map[string]str
 func TestMCPProxiesServeTheirProtectedResourceMetadata(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(header.ContentType, "application/json")
-		_, _ = w.Write([]byte(`{"resource":"` + prmTestUpstreamResource + `","authorization_servers":["https://upstream-as.example.com"]}`))
+		_, err := w.Write([]byte(`{"resource":"` + prmTestUpstreamResource + `","authorization_servers":["https://upstream-as.example.com"]}`))
+		assert.NoError(t, err)
 	}))
 	t.Cleanup(upstream.Close)
 
