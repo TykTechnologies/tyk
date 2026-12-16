@@ -515,7 +515,7 @@ func TestEndpointMatcher_SpecBuiltOutsideMakeSpecKeepsLegacyMatching(t *testing.
 	if _, ok := spec.matcher().(legacyEndpointMatcher); !ok {
 		t.Fatalf("matcher() = %T, want legacyEndpointMatcher", spec.matcher())
 	}
-	if !urlSpec.matchesPath("/repro/users", spec) {
+	if !urlSpec.matchesPath(nil, "/repro/users", spec) {
 		t.Fatal("legacy matching compares against the full URL")
 	}
 }

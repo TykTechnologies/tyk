@@ -841,6 +841,7 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		r.URL.Scheme = "http"
+		ctxClearMCPToolCallKeepsListenPath(r)
 		if methodOverride := r.URL.Query().Get("method"); methodOverride != "" {
 			r.Method = methodOverride
 		}
@@ -913,7 +914,7 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		targetUrl, err := d.SH.Spec.getRedirectTargetUrl(ctxGetInternalRedirectTarget(r))
+		targetUrl, err := d.SH.Spec.getRedirectTargetUrl(r, ctxGetInternalRedirectTarget(r))
 
 		if err != nil {
 			log.Errorf("failed to create internal redirect url: %s", err)
@@ -929,6 +930,9 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		d.SH.Spec.SanitizeProxyPaths(r)
+		// Defensive: the mark only applies to the source API and its child
+		// versions, so it matters only if this upstream loops back into them.
+		ctxClearMCPToolCallKeepsListenPath(r)
 		ctxSetInternalRedirectTarget(r, targetUrl)
 		ctxSetVersionInfo(r, nil)
 		handler.ServeHTTP(w, r)
