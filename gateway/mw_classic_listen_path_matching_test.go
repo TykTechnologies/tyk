@@ -132,47 +132,85 @@ func TestClassicBlockList_ListenPathPrefixOfEndpoints(t *testing.T) {
 	}
 }
 
-// TestClassicEndpointMiddleware_ListenPathPrefixOfEndpoints covers endpoint-level
-// middleware matched through getMatchPathAndMethod, which used to strip the
-// listen path a second time. The full URL fallback masked that for endpoints
-// that include the listen path.
+// TestClassicEndpointMiddleware_ListenPathPrefixOfEndpoints pins the legacy
+// matching of Tyk Classic endpoint-level middleware matched through
+// getMatchPathAndMethod: TT-18822 only changes allow list and ignore
+// authentication entries, so other middleware must match exactly as before,
+// with and without allow_unsafe_listen_path_matching.
 func TestClassicEndpointMiddleware_ListenPathPrefixOfEndpoints(t *testing.T) {
-	transformHeader := func(v *apidef.VersionInfo) {
-		v.ExtendedPaths.TransformHeader = []apidef.HeaderInjectionMeta{{
-			Path:       "/employees/static",
-			Method:     http.MethodGet,
-			AddHeaders: map[string]string{"X-Matched": "yes"},
-		}}
+	transformHeader := func(path string) func(v *apidef.VersionInfo) {
+		return func(v *apidef.VersionInfo) {
+			v.ExtendedPaths.TransformHeader = []apidef.HeaderInjectionMeta{{
+				Path:       path,
+				Method:     http.MethodGet,
+				AddHeaders: map[string]string{"X-Matched": "yes"},
+			}}
+		}
 	}
 
-	t.Run("middleware applies to the endpoint proxied upstream", func(t *testing.T) {
-		ts := StartTest(nil)
-		defer ts.Close()
+	for _, allowUnsafe := range []bool{false, true} {
+		t.Run("allow_unsafe_listen_path_matching="+strconv.FormatBool(allowUnsafe), func(t *testing.T) {
+			t.Run("endpoint that includes the listen path", func(t *testing.T) {
+				ts := StartTest(func(globalConf *config.Config) {
+					globalConf.AllowUnsafeListenPathMatching = allowUnsafe
+				})
+				defer ts.Close()
 
-		loadEmployeesClassicAPI(ts, transformHeader)
+				loadEmployeesClassicAPI(ts, transformHeader("/employees/static"))
 
-		_, _ = ts.Run(t, []test.TestCase{
-			{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"X-Matched":"yes"`},
-			{Path: "/employees/static", Code: http.StatusOK, BodyNotMatch: `X-Matched`},
-		}...)
-	})
+				_, _ = ts.Run(t, []test.TestCase{
+					{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"X-Matched":"yes"`},
+					{Path: "/employees/static", Code: http.StatusOK, BodyNotMatch: `X-Matched`},
+				}...)
+			})
 
-	t.Run("allow_unsafe_listen_path_matching keeps the legacy matching", func(t *testing.T) {
-		ts := StartTest(func(globalConf *config.Config) {
-			globalConf.AllowUnsafeListenPathMatching = true
+			// The listen path is stripped before matching even when it is not
+			// stripped upstream, so an endpoint that includes it does not match.
+			t.Run("endpoint that includes the listen path, listen path not stripped", func(t *testing.T) {
+				ts := StartTest(func(globalConf *config.Config) {
+					globalConf.AllowUnsafeListenPathMatching = allowUnsafe
+				})
+				defer ts.Close()
+
+				ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+					spec.Proxy.ListenPath = "/employees"
+					spec.Proxy.StripListenPath = false
+					spec.UseKeylessAccess = true
+					UpdateAPIVersion(spec, "v1", func(v *apidef.VersionInfo) {
+						v.UseExtendedPaths = true
+						transformHeader("/employees/static")(v)
+					})
+				})
+
+				_, _ = ts.Run(t, []test.TestCase{
+					{Path: "/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`, BodyNotMatch: `X-Matched`},
+				}...)
+			})
+
+			// The listen path is stripped twice, so a prefix entry matches the
+			// path with the listen path removed from the upstream path too.
+			t.Run("prefix matching strips the listen path twice", func(t *testing.T) {
+				ts := StartTest(func(globalConf *config.Config) {
+					globalConf.AllowUnsafeListenPathMatching = allowUnsafe
+					globalConf.HttpServerOptions.EnablePathPrefixMatching = true
+				})
+				defer ts.Close()
+
+				loadEmployeesClassicAPI(ts, transformHeader("/static"))
+
+				_, _ = ts.Run(t, []test.TestCase{
+					{Path: "/employees/static", Code: http.StatusOK, BodyMatch: `"X-Matched":"yes"`},
+					{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"X-Matched":"yes"`},
+				}...)
+			})
 		})
-		defer ts.Close()
-
-		loadEmployeesClassicAPI(ts, transformHeader)
-
-		_, _ = ts.Run(t, []test.TestCase{
-			{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"X-Matched":"yes"`},
-		}...)
-	})
+	}
 }
 
-// TestGranularAccess_ListenPathPrefixOfAllowedURLs covers per-key path based
-// permissions (allowed_urls) on a Tyk Classic API.
+// TestGranularAccess_ListenPathPrefixOfAllowedURLs pins per-key path based
+// permissions (allowed_urls) on a Tyk Classic API: TT-18822 does not change
+// them, so with prefix matching they still also match the full request path,
+// regardless of allow_unsafe_listen_path_matching.
 func TestGranularAccess_ListenPathPrefixOfAllowedURLs(t *testing.T) {
 	setup := func(t *testing.T, conf func(*config.Config), allowedURL string) (*Test, map[string]string) {
 		t.Helper()
@@ -199,28 +237,20 @@ func TestGranularAccess_ListenPathPrefixOfAllowedURLs(t *testing.T) {
 		return ts, map[string]string{header.Authorization: key}
 	}
 
-	t.Run("prefix matching matches only the path proxied upstream", func(t *testing.T) {
-		ts, headers := setup(t, func(c *config.Config) {
-			c.HttpServerOptions.EnablePathPrefixMatching = true
-		}, "^/employees/static")
+	for _, allowUnsafe := range []bool{false, true} {
+		t.Run("prefix matching, allow_unsafe_listen_path_matching="+strconv.FormatBool(allowUnsafe), func(t *testing.T) {
+			ts, headers := setup(t, func(c *config.Config) {
+				c.HttpServerOptions.EnablePathPrefixMatching = true
+				c.AllowUnsafeListenPathMatching = allowUnsafe
+			}, "^/employees/static")
 
-		_, _ = ts.Run(t, []test.TestCase{
-			{Path: "/employees/employees/static", Headers: headers, Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
-			{Path: "/employees/static", Headers: headers, Code: http.StatusForbidden},
-		}...)
-	})
-
-	t.Run("prefix matching with allow_unsafe_listen_path_matching also matches the full request path", func(t *testing.T) {
-		ts, headers := setup(t, func(c *config.Config) {
-			c.HttpServerOptions.EnablePathPrefixMatching = true
-			c.AllowUnsafeListenPathMatching = true
-		}, "^/employees/static")
-
-		_, _ = ts.Run(t, []test.TestCase{
-			{Path: "/employees/employees/static", Headers: headers, Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
-			{Path: "/employees/static", Headers: headers, Code: http.StatusOK, BodyMatch: `"Url":"/static"`},
-		}...)
-	})
+			_, _ = ts.Run(t, []test.TestCase{
+				{Path: "/employees/employees/static", Headers: headers, Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
+				{Path: "/employees/static", Headers: headers, Code: http.StatusOK, BodyMatch: `"Url":"/static"`},
+				{Path: "/employees/other", Headers: headers, Code: http.StatusForbidden},
+			}...)
+		})
+	}
 
 	t.Run("wildcard matching keeps matching the full request path", func(t *testing.T) {
 		ts, headers := setup(t, nil, "/employees/static$")
@@ -230,4 +260,44 @@ func TestGranularAccess_ListenPathPrefixOfAllowedURLs(t *testing.T) {
 			{Path: "/employees/other", Headers: headers, Code: http.StatusForbidden},
 		}...)
 	})
+}
+
+// TestClassicAllowList_URLVersioning checks that matching the allow list only
+// against the path proxied upstream keeps Tyk Classic URL versioning working,
+// with and without strip_versioning_data.
+func TestClassicAllowList_URLVersioning(t *testing.T) {
+	for _, stripVersion := range []bool{false, true} {
+		t.Run("strip_versioning_data="+strconv.FormatBool(stripVersion), func(t *testing.T) {
+			ts := StartTest(nil)
+			defer ts.Close()
+
+			upstreamPath := "/v1/users"
+			if stripVersion {
+				upstreamPath = "/users"
+			}
+
+			ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+				spec.Proxy.ListenPath = "/lp"
+				spec.Proxy.StripListenPath = true
+				spec.UseKeylessAccess = true
+				spec.VersionData.NotVersioned = false
+				spec.VersionDefinition.Location = apidef.URLLocation
+				spec.VersionDefinition.StripVersioningData = stripVersion
+				spec.VersionData.Versions = map[string]apidef.VersionInfo{
+					"v1": {
+						Name:             "v1",
+						UseExtendedPaths: true,
+						ExtendedPaths: apidef.ExtendedPathsSet{
+							WhiteList: []apidef.EndPointMeta{{Path: "/users", Method: http.MethodGet}},
+						},
+					},
+				}
+			})
+
+			_, _ = ts.Run(t, []test.TestCase{
+				{Path: "/lp/v1/users", Code: http.StatusOK, BodyMatch: `"Url":"` + upstreamPath + `"`},
+				{Path: "/lp/v1/other", Code: http.StatusForbidden},
+			}...)
+		})
+	}
 }

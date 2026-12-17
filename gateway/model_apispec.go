@@ -473,9 +473,10 @@ func (a *APISpec) matcher() endpointMatcher {
 	return a.endpointMatcher
 }
 
-// newEndpointMatcher picks the matcher for the API. Tyk OAS and Tyk Classic
-// APIs match the path proxied upstream; allow_unsafe_listen_path_matching
-// restores legacyEndpointMatcher for both.
+// newEndpointMatcher picks the matcher for the API. Tyk OAS endpoints, and the
+// allow list and ignoreAuthentication entries of Tyk Classic APIs, match the
+// path proxied upstream; allow_unsafe_listen_path_matching restores
+// legacyEndpointMatcher for both.
 func newEndpointMatcher(spec *APISpec) endpointMatcher {
 	switch {
 	case spec.GlobalConfig.AllowUnsafeListenPathMatching:
@@ -558,16 +559,17 @@ func (oasEndpointMatcher) grants(r *http.Request, spec *URLSpec, api *APISpec) b
 	return api.oasOperationMatches(r, spec)
 }
 
-// classicEndpointMatcher matches Tyk Classic endpoints against the path proxied
-// upstream: the listen path is stripped once, in matchesPath. The full URL is
-// tried only where it cannot widen what reaches the upstream: block list and
-// internal entries, VEM paths, and APIs that do not strip the listen path, for
-// which the full URL is the path proxied upstream. Unlike oasEndpointMatcher,
-// allow entries keep the regex verdict, as Classic has no declared operations.
+// classicEndpointMatcher keeps legacyEndpointMatcher for Tyk Classic APIs,
+// except for allow list and ignoreAuthentication entries: those are matched
+// against the path proxied upstream, as matching them against the full URL can
+// approve one endpoint and proxy another. The full URL is still tried for them
+// where it is the path proxied upstream (listen path not stripped) and for VEM
+// paths, which have no listen path. Endpoint-level middleware, block list and
+// internal entries keep the legacy matching unchanged.
 type classicEndpointMatcher struct{}
 
-func (classicEndpointMatcher) matchPath(_ *http.Request, path string, _ *APISpec) string {
-	return path
+func (classicEndpointMatcher) matchPath(r *http.Request, path string, api *APISpec) string {
+	return legacyEndpointMatcher{}.matchPath(r, path, api)
 }
 
 func (classicEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
@@ -581,12 +583,18 @@ func (classicEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *AP
 	if spec.spec.MatchString(clean) {
 		return true
 	}
-	// match /listenpath/v3/users only where it cannot approve one endpoint
-	// and proxy another.
-	if fullPathIsProxied(api) || spec.Status == BlackList || spec.Status == Internal || agentprotocol.IsProtocolVEMPath(reqPath) {
-		return spec.spec.MatchString(reqPath)
+	// match /listenpath/v3/users, except for granting entries where that
+	// is not the path proxied upstream.
+	if grantsAccess(spec) && !fullPathIsProxied(api) && !agentprotocol.IsProtocolVEMPath(reqPath) {
+		return false
 	}
-	return false
+	return spec.spec.MatchString(reqPath)
+}
+
+// grantsAccess reports whether a matched entry lets a request through the
+// allow list or past authentication.
+func grantsAccess(spec *URLSpec) bool {
+	return spec.Status == WhiteList || spec.Status == Ignored
 }
 
 func (classicEndpointMatcher) grants(*http.Request, *URLSpec, *APISpec) bool {

@@ -608,8 +608,9 @@ type HttpServerOptionsConfig struct {
 	// - Non-versioned full path (listen path + endpoint): `/listen-path/json`
 	// - Path without version (endpoint only): `/json`
 	//
-	// The full path variations are only checked for block lists and internal endpoints,
-	// for Tyk Classic APIs that do not strip the listen path, or when AllowUnsafeListenPathMatching is enabled.
+	// For Tyk OAS APIs, the full path variations are only checked for block lists and internal endpoints.
+	// For Tyk Classic APIs that strip the listen path, they are not checked for allow lists and ignored endpoints.
+	// AllowUnsafeListenPathMatching restores the checks in both cases.
 	//
 	// For patterns that start with `/`, the gateway prepends `^` before performing the check, ensuring a true prefix match.
 	// For patterns that start with `^`, the gateway will already perform prefix matching so EnablePathPrefixMatching will have no impact.
@@ -631,8 +632,9 @@ type HttpServerOptionsConfig struct {
 	// - Non-versioned full path (listen path + endpoint): `/listen-path/json`
 	// - Path without version (endpoint only): `/json`
 	//
-	// The full path variations are only checked for block lists and internal endpoints,
-	// for Tyk Classic APIs that do not strip the listen path, or when AllowUnsafeListenPathMatching is enabled.
+	// For Tyk OAS APIs, the full path variations are only checked for block lists and internal endpoints.
+	// For Tyk Classic APIs that strip the listen path, they are not checked for allow lists and ignored endpoints.
+	// AllowUnsafeListenPathMatching restores the checks in both cases.
 	//
 	// For patterns that already end with `$`, the gateway will already perform suffix matching so EnablePathSuffixMatching will have no impact. For all other patterns, the gateway appends `$` before performing the check, ensuring a true suffix match.
 	// This option allows for more specific and controlled routing of API requests, potentially reducing unintended matches. Note that you may need to adjust existing route definitions when enabling this option.
@@ -1189,14 +1191,15 @@ type Config struct {
 	// and proxy a different, undeclared path upstream.
 	// Defaults to false, which matches endpoints only against the path proxied upstream.
 	//
-	// The setting applies to Tyk OAS and Tyk Classic APIs, to endpoint-level
-	// middleware (allow list, URL rewrite, transforms, mock responses, etc.) and,
-	// when enable_path_prefix_matching is on, to the per-key and policy
-	// path-based permissions (allowed_urls).
-	// Block lists and internal endpoints still also match the full request path,
-	// as that can only reject more requests. Tyk Classic APIs with strip_listen_path
-	// disabled also match the full request path, as that is the path proxied upstream.
-	// Enable it only if your API definitions or policies declare endpoint paths
+	// For Tyk OAS APIs, the setting applies to endpoint-level middleware
+	// (allow list, URL rewrite, transforms, mock responses, etc.); block lists
+	// and internal endpoints still also match the full request path, as that can
+	// only reject more requests.
+	// For Tyk Classic APIs, the setting applies to allow list and ignore
+	// authentication entries only; other endpoint-level middleware keeps the
+	// legacy matching. Tyk Classic APIs with strip_listen_path disabled also
+	// match the full request path, as that is the path proxied upstream.
+	// Enable it only if your API definitions declare allowed endpoint paths
 	// that include the listen path.
 	AllowUnsafeListenPathMatching bool `json:"allow_unsafe_listen_path_matching"`
 

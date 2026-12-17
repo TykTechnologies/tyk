@@ -40,6 +40,8 @@ func TestURLSpec_matchesPath_ListenPathMatching(t *testing.T) {
 		reqPath     string
 		allowUnsafe bool
 		want        bool
+		// classic is the Tyk Classic result, where it differs from want.
+		classic *bool
 	}{
 		{
 			name:       "upstream path matches the endpoint",
@@ -67,9 +69,20 @@ func TestURLSpec_matchesPath_ListenPathMatching(t *testing.T) {
 			reqPath: "/employees/employees/123", want: true,
 		},
 		{
-			name:       "endpoint-level middleware does not match the full request path",
+			// Tyk Classic keeps the legacy matching for endpoint-level middleware.
+			name:       "endpoint-level middleware matches the full request path only for classic",
 			listenPath: "/employees", status: HeaderInjected, endpoint: "/employees/static",
+			reqPath: "/employees/static", want: false, classic: boolPtr(true),
+		},
+		{
+			name:       "ignored endpoint does not match the full request path",
+			listenPath: "/employees", status: Ignored, endpoint: "/employees/static",
 			reqPath: "/employees/static", want: false,
+		},
+		{
+			name:       "ignored endpoint matches the upstream path",
+			listenPath: "/employees", status: Ignored, endpoint: "/employees/static",
+			reqPath: "/employees/employees/static", want: true,
 		},
 		{
 			name:       "allow_unsafe_listen_path_matching matches the full request path",
@@ -105,7 +118,12 @@ func TestURLSpec_matchesPath_ListenPathMatching(t *testing.T) {
 				api := newAPI(isOAS, tc.listenPath, tc.allowUnsafe)
 				urlSpec := newURLSpec(tc.status, tc.endpoint)
 
-				assert.Equal(t, tc.want, urlSpec.matchesPath(tc.reqPath, api))
+				want := tc.want
+				if !isOAS && tc.classic != nil {
+					want = *tc.classic
+				}
+
+				assert.Equal(t, want, urlSpec.matchesPath(tc.reqPath, api))
 			})
 		}
 	}
