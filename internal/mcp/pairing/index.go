@@ -51,6 +51,12 @@ func CanonicalAdapterAPIID(sourceRESTAPIID string) string {
 	return sourceRESTAPIID + mcpadapter.APIIDSuffix
 }
 
+// OrgsCompatible reports whether a caller proxy in proxyOrgID may be paired
+// with a source REST API in sourceOrgID. An empty org ID matches any org.
+func OrgsCompatible(sourceOrgID, proxyOrgID string) bool {
+	return sourceOrgID == "" || proxyOrgID == "" || sourceOrgID == proxyOrgID
+}
+
 // NewSnapshot builds an immutable pairing snapshot from proxy-to-source records.
 func NewSnapshot(records []Record) (Snapshot, error) {
 	build := snapshotBuilder{
@@ -208,7 +214,7 @@ func (b *snapshotBuilder) add(record Record) error {
 	if record.CallerProxyAPIID == "" {
 		return fmt.Errorf("pairing caller proxy API ID is required")
 	}
-	if record.SourceOrgID != "" && record.CallerProxyOrgID != "" && record.SourceOrgID != record.CallerProxyOrgID {
+	if !OrgsCompatible(record.SourceOrgID, record.CallerProxyOrgID) {
 		return fmt.Errorf("cross-org REST-as-MCP pairing refused: source %q org %q, caller proxy %q org %q",
 			record.SourceRESTAPIID, record.SourceOrgID, record.CallerProxyAPIID, record.CallerProxyOrgID)
 	}
