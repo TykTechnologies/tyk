@@ -1614,19 +1614,18 @@ func (gw *Gateway) reloadURLStructure(done func()) {
 	gw.reloadQueue <- done
 }
 
-func (gw *Gateway) extractLogLevel(cfg *config.Config) logrus.Level {
-	var level logrus.Level
-	var ok bool
-
-	if logLevel := tyklog.CoalesceEnvOr(cfg.LogLevel, tyklog.EnvTykLoglevel, tyklog.EnvTykGwLoglevel); logLevel != "" {
-		if level, ok = logLevel.LogrusLevel(); !ok {
-			mainLog.Fatalf("Invalid log level %q specified in config, must be error, warn, debug or info. ", logLevel)
-		}
-	} else {
-		level = logrus.InfoLevel
+// extractLogLevel returns the configured level. An invalid value comes back as raw with ok false and level info.
+func (gw *Gateway) extractLogLevel(cfg *config.Config) (level logrus.Level, raw tyklog.Level, ok bool) {
+	raw = tyklog.CoalesceEnvOr(cfg.LogLevel, tyklog.EnvTykLoglevel, tyklog.EnvTykGwLoglevel)
+	if raw == "" {
+		return logrus.InfoLevel, raw, true
 	}
 
-	return level
+	if level, ok = raw.LogrusLevel(); !ok {
+		return logrus.InfoLevel, raw, false
+	}
+
+	return level, raw, true
 }
 
 // resolveLogFormat picks the log format to use.
@@ -1678,9 +1677,11 @@ func (gw *Gateway) buildSinks(cfg *config.Config) ([]*tyklog.Sink, tyklog.Format
 	}
 
 	log.Debugf("Building logger format=%q", format)
-	sink := tyklog.NewSink(os.Stderr, tyklog.NewFormatter(format), tyklog.AcceptorAllowAll)
+	return []*tyklog.Sink{newStderrSink(format)}, format, nil
+}
 
-	return []*tyklog.Sink{sink}, format, nil
+func newStderrSink(format tyklog.Format) *tyklog.Sink {
+	return tyklog.NewSink(os.Stderr, tyklog.NewFormatter(format), tyklog.AcceptorAllowAll)
 }
 
 // warnUncoveredLevels reports generated levels that no sink accepts. The warning goes through
@@ -1705,8 +1706,7 @@ func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink)
 		return
 	}
 
-	stderrSink := tyklog.NewSink(os.Stderr, tyklog.NewFormatter(tyklog.FormatText), tyklog.AcceptorAllowAll)
-	stderrSink.Sink(&logrus.Entry{
+	newStderrSink(tyklog.FormatText).Sink(&logrus.Entry{
 		Level:   logrus.WarnLevel,
 		Message: msg,
 		Time:    time.Now(),
@@ -1714,12 +1714,41 @@ func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink)
 	})
 }
 
-func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
+// logSettings is what the logger needs from the configuration, resolved before it is set up.
+type logSettings struct {
+	level  logrus.Level
+	sinks  []*tyklog.Sink
+	format tyklog.Format
+}
+
+// initLogger sets up l from the loaded configuration, before initSystem, so entries go out
+// in the configured format from then on. A level or sinks it cannot use are fatal through l.
+func (gw *Gateway) initLogger(l *tyklog.Logger) {
 	gwConfig := gw.GetConfig()
+	level, rawLevel, levelOK := gw.extractLogLevel(&gwConfig)
+	sinks, format, sinksErr := gw.buildSinks(&gwConfig)
+	if sinksErr != nil {
+		sinks, format = []*tyklog.Sink{newStderrSink(tyklog.FormatText)}, tyklog.FormatText
+	}
+
+	settings := logSettings{level: level, sinks: sinks, format: format}
+	l.Setup(func(builder *tyklog.Builder) {
+		gw.setupLogger(builder, settings)
+	})
+
+	if !levelOK {
+		l.WithField("prefix", "main").Fatalf("Invalid log level %q specified in config, must be error, warn, debug or info. ", rawLevel)
+	}
+	if sinksErr != nil {
+		l.Fatalf("Failed to build log sinks: %v", sinksErr)
+	}
+}
+
+func (gw *Gateway) setupLogger(builder *tyklog.Builder, settings logSettings) {
 	builder.RedirectStdlib(logrus.WarnLevel)
 	builder.WithPropagate()
 
-	level := gw.extractLogLevel(&gwConfig)
+	level := settings.level
 	discardOutput := gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == ""
 
 	if discardOutput {
@@ -1734,20 +1763,26 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 	}
 
 	builder.WithLevel(level)
-
-	sinks, format, err := gw.buildSinks(&gwConfig)
-	if err != nil {
-		log.Fatalf("Failed to build log sinks: %v", err)
-		return
-	}
-	builder.SetLogformat(format)
-	for _, sink := range sinks {
+	builder.SetLogformat(settings.format)
+	for _, sink := range settings.sinks {
 		builder.AddSinker(sink)
 	}
 
 	if !discardOutput {
-		gw.warnUncoveredLevels(level, sinks)
+		gw.warnUncoveredLevels(level, settings.sinks)
 	}
+}
+
+// attachLogHooks adds the hooks of the full configuration to the logger set up by initLogger.
+func (gw *Gateway) attachLogHooks(l *tyklog.Logger) {
+	for _, hook := range gw.logHooks() {
+		l.AttachHook(hook)
+	}
+}
+
+func (gw *Gateway) logHooks() []logrus.Hook {
+	gwConfig := gw.GetConfig()
+	var hooks []logrus.Hook
 
 	if gwConfig.UseSentry {
 		mainLog.Debug("Enabling Sentry support")
@@ -1771,7 +1806,7 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 
 		if err == nil {
 			hook.Timeout = 0
-			builder.AddHook(hook)
+			hooks = append(hooks, hook)
 		}
 		mainLog.Debug("Sentry hook active")
 	}
@@ -1783,7 +1818,7 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 			syslog.LOG_INFO, "")
 
 		if err == nil {
-			builder.AddHook(hook)
+			hooks = append(hooks, hook)
 		}
 		mainLog.Debug("Syslog hook active")
 	}
@@ -1793,7 +1828,7 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 		hook := grayloghook.NewGraylogHook(gwConfig.GraylogNetworkAddr,
 			map[string]interface{}{"tyk-module": "gateway"})
 
-		builder.AddHook(hook)
+		hooks = append(hooks, hook)
 
 		mainLog.Debug("Graylog hook active")
 	}
@@ -1818,16 +1853,18 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 			hook = logstashhook.New(conn, logstashhook.DefaultFormatter(logrus.Fields{
 				"type": appName,
 			}))
-			builder.AddHook(hook)
+			hooks = append(hooks, hook)
 			mainLog.Debug("Logstash hook active")
 		}
 	}
 
 	if gwConfig.UseRedisLog {
 		hook := gw.newRedisHook()
-		builder.AddHook(hook)
+		hooks = append(hooks, hook)
 		mainLog.Debug("Redis log hook active")
 	}
+
+	return hooks
 }
 
 func (gw *Gateway) initSystem() error {
@@ -1923,7 +1960,7 @@ func (gw *Gateway) initSystem() error {
 		}
 	}
 
-	log.Setup(gw.setupLogger)
+	gw.attachLogHooks(log)
 
 	mainLog.Info("PIDFile location set to: ", gwConfig.PIDFileLocation)
 
@@ -2352,6 +2389,7 @@ func Start() {
 
 	gw := NewGateway(gwConfig, ctx)
 	gwConfig = gw.GetConfig()
+	gw.initLogger(log)
 
 	if err := gw.initSystem(); err != nil {
 		mainLog.Fatalf("Error initialising system: %v", err)

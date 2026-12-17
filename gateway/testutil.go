@@ -1253,6 +1253,7 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 
 	cli.Init(confPaths)
 
+	gw.initLogger(log)
 	err = gw.initSystem()
 	if err != nil {
 		panic(err)

@@ -6,8 +6,11 @@ import (
 	"io"
 	stdlog "log"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,24 +67,165 @@ const splitSinks = `[
 
 func buildTestLogger(t *testing.T, cfg config.Config) *tyklog.Logger {
 	t.Helper()
+	l := tyklog.New()
+	newLoggerTestGateway(t, cfg).initLogger(l)
+	return l
+}
+
+func newLoggerTestGateway(t *testing.T, cfg config.Config) *Gateway {
+	t.Helper()
 	restoreStandardLogger(t)
 	gw := NewGateway(cfg, t.Context())
 	gw.setTestMode(false)
-	return tyklog.Build(gw.setupLogger)
+	return gw
 }
 
-// restoreStandardLogger undoes changes setupLogger makes to the global logrus logger through propagation.
+// restoreStandardLogger undoes changes setupLogger makes to the global logrus logger and the standard library logger.
 func restoreStandardLogger(t *testing.T) {
 	t.Helper()
 	std := logrus.StandardLogger()
 	out, formatter, level, hooks := std.Out, std.Formatter, std.GetLevel(), std.ReplaceHooks(make(logrus.LevelHooks))
 	std.ReplaceHooks(hooks)
+	stdlibFlags, stdlibWriter := stdlog.Flags(), stdlog.Writer()
 	t.Cleanup(func() {
 		std.SetOutput(out)
 		std.SetFormatter(formatter)
 		std.SetLevel(level)
 		std.ReplaceHooks(hooks)
+		stdlog.SetFlags(stdlibFlags)
+		stdlog.SetOutput(stdlibWriter)
 	})
+}
+
+// newExitCatchingLogger returns a logger whose fatal entries record the exit code instead of exiting.
+func newExitCatchingLogger() (*tyklog.Logger, *int) {
+	l := tyklog.New()
+	exitCode := -1
+	l.AsLogrus().ExitFunc = func(code int) {
+		l.Flush()
+		exitCode = code
+	}
+	return l, &exitCode
+}
+
+func nonEmptyLines(out string) []string {
+	return lo.Filter(strings.Split(out, "\n"), func(line string, _ int) bool { return strings.TrimSpace(line) != "" })
+}
+
+func fatalJSONLines(t *testing.T, out string) []map[string]any {
+	t.Helper()
+	var fatals []map[string]any
+	for _, line := range nonEmptyLines(out) {
+		var entry map[string]any
+		require.NoErrorf(t, json.Unmarshal([]byte(line), &entry), "not a JSON line: %s", line)
+		if entry["level"] == "fatal" {
+			fatals = append(fatals, entry)
+		}
+	}
+	return fatals
+}
+
+func Test_GW_initLogger(t *testing.T) {
+	jsonFormat := `"json"`
+
+	t.Run("a fatal before the hooks are attached is a single JSON line", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		stderr := captureStream(t, &os.Stderr)
+		l, exitCode := newExitCatchingLogger()
+
+		l.Debug("early-debug")
+		l.WithField("prefix", "main").Info("early-info")
+		newLoggerTestGateway(t, config.Config{LogLevel: "info", LogFormat: logFormatFromJSON(t, jsonFormat)}).initLogger(l)
+		fatal := l.WithField("prefix", "main").Fatal
+		fatal("startup-failure")
+
+		out := stderr()
+		fatals := fatalJSONLines(t, out)
+		require.Len(t, fatals, 1)
+		assert.Equal(t, "startup-failure", fatals[0]["message"])
+		assert.Contains(t, out, `"message":"early-info"`)
+		assert.NotContains(t, out, "early-debug")
+		assert.NotContains(t, out, "level=")
+		assert.NotContains(t, out, "msg=")
+		assert.Equal(t, 1, *exitCode)
+	})
+
+	t.Run("an invalid level is fatal in the configured format", func(t *testing.T) {
+		cases := map[string]func(t *testing.T) config.Config{
+			"from the config": func(t *testing.T) config.Config {
+				t.Helper()
+				return config.Config{LogLevel: "bogus", LogFormat: logFormatFromJSON(t, jsonFormat)}
+			},
+			"from TYK_GW_LOGLEVEL": func(t *testing.T) config.Config {
+				t.Helper()
+				t.Setenv(tyklog.EnvTykGwLoglevel, "bogus")
+				t.Setenv(tyklog.EnvTykGwLogformat, "json")
+				path := filepath.Join(t.TempDir(), "tyk.conf")
+				require.NoError(t, os.WriteFile(path, []byte(`{}`), 0o600))
+				var cfg config.Config
+				require.NoError(t, config.Load([]string{path}, &cfg))
+				return cfg
+			},
+		}
+
+		for name, newConfig := range cases {
+			t.Run(name, func(t *testing.T) {
+				cli.InitTest(t, nil)
+				cfg := newConfig(t)
+				stderr := captureStream(t, &os.Stderr)
+				l, exitCode := newExitCatchingLogger()
+
+				newLoggerTestGateway(t, cfg).initLogger(l)
+
+				fatals := fatalJSONLines(t, stderr())
+				require.Len(t, fatals, 1)
+				assert.Equal(t, `Invalid log level "bogus" specified in config, must be error, warn, debug or info. `, fatals[0]["message"])
+				assert.Equal(t, "main", fatals[0]["prefix"])
+				assert.Equal(t, 1, *exitCode)
+			})
+		}
+	})
+
+	t.Run("invalid sinks are fatal as text on stderr", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		stdout, stderr := captureStream(t, &os.Stdout), captureStream(t, &os.Stderr)
+		l, exitCode := newExitCatchingLogger()
+
+		cfg := config.Config{LogLevel: "info", LogFormat: logFormatFromJSON(t, `[{"level": "loud", "format": "json", "output": "stdout"}]`)}
+		newLoggerTestGateway(t, cfg).initLogger(l)
+
+		errOut := stderr()
+		assert.Contains(t, errOut, "level=fatal")
+		assert.Contains(t, errOut, `Failed to build log sinks: log_format[0]: unknown level \"loud\"`)
+		assert.Empty(t, stdout())
+		assert.Equal(t, 1, *exitCode)
+	})
+
+	t.Run("entries go out as they are logged", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		stderr := captureStream(t, &os.Stderr)
+		l := tyklog.New()
+
+		newLoggerTestGateway(t, config.Config{LogLevel: "info", LogFormat: logFormatFromJSON(t, jsonFormat)}).initLogger(l)
+		l.Info("immediate-entry")
+
+		assert.Contains(t, stderr(), `"message":"immediate-entry"`)
+	})
+}
+
+func Test_GW_attachLogHooks(t *testing.T) {
+	cli.InitTest(t, nil)
+	captureStream(t, &os.Stderr)
+	gw := newLoggerTestGateway(t, config.Config{LogLevel: "info", UseRedisLog: true})
+	l := tyklog.New()
+	gw.initLogger(l)
+	before := len(l.Hooks[logrus.InfoLevel])
+	stdBefore := len(logrus.StandardLogger().Hooks[logrus.InfoLevel])
+
+	gw.attachLogHooks(l)
+
+	assert.Len(t, l.Hooks[logrus.InfoLevel], before+1)
+	assert.Len(t, logrus.StandardLogger().Hooks[logrus.InfoLevel], stdBefore+1)
 }
 
 func Test_GW_setupLogger_propagatesToStandardLogger(t *testing.T) {

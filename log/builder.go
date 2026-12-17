@@ -72,12 +72,14 @@ func (b *Builder) buildAndPropagate(dest *Logger) {
 		logrusStdLog = b.stdLog
 	}
 	dest.legacyLogFormatEnabled = b.legacyLogFormatEnabled
+	dest.propagateTo = nil
 	b.discardLogger(dest.innerLogger)
 	b.applyHooksAndSinks(dest.innerLogger)
 
 	if b.propagate {
 		b.discardLogger(logrusStdLog)
 		b.applyHooksAndSinks(logrusStdLog)
+		dest.propagateTo = logrusStdLog
 	}
 
 	b.redirectStdlib(dest)
