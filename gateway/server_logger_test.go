@@ -1,14 +1,21 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
 	stdlog "log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
@@ -83,17 +90,27 @@ func newLoggerTestGateway(t *testing.T, cfg config.Config) *Gateway {
 // restoreStandardLogger undoes changes setupLogger makes to the global logrus logger and the standard library logger.
 func restoreStandardLogger(t *testing.T) {
 	t.Helper()
-	std := logrus.StandardLogger()
-	out, formatter, level, hooks := std.Out, std.Formatter, std.GetLevel(), std.ReplaceHooks(make(logrus.LevelHooks))
-	std.ReplaceHooks(hooks)
+	restoreLogrusLogger(t, logrus.StandardLogger())
 	stdlibFlags, stdlibWriter := stdlog.Flags(), stdlog.Writer()
 	t.Cleanup(func() {
-		std.SetOutput(out)
-		std.SetFormatter(formatter)
-		std.SetLevel(level)
-		std.ReplaceHooks(hooks)
 		stdlog.SetFlags(stdlibFlags)
 		stdlog.SetOutput(stdlibWriter)
+	})
+}
+
+// restoreLogrusLogger puts back l's output, formatter, level and hooks; AddHook appends in place, so the hooks are copied.
+func restoreLogrusLogger(t *testing.T, l *logrus.Logger) {
+	t.Helper()
+	out, formatter, level := l.Out, l.Formatter, l.GetLevel()
+	hooks := make(logrus.LevelHooks, len(l.Hooks))
+	for lvl, levelHooks := range l.Hooks {
+		hooks[lvl] = slices.Clone(levelHooks)
+	}
+	t.Cleanup(func() {
+		l.SetOutput(out)
+		l.SetFormatter(formatter)
+		l.SetLevel(level)
+		l.ReplaceHooks(hooks)
 	})
 }
 
@@ -226,6 +243,107 @@ func Test_GW_attachLogHooks(t *testing.T) {
 
 	assert.Len(t, l.Hooks[logrus.InfoLevel], before+1)
 	assert.Len(t, logrus.StandardLogger().Hooks[logrus.InfoLevel], stdBefore+1)
+}
+
+// Startup that blocks on an unreachable KV backend must not hold back the entries logged before it,
+// or a kill during the wait loses them.
+func Test_GW_startupEntriesWrittenWhileKVBlocks(t *testing.T) {
+	logSetupMu.Lock()
+	t.Cleanup(logSetupMu.Unlock)
+	cli.InitTest(t, nil)
+	restoreStandardLogger(t)
+	t.Setenv(tyklog.EnvTykGwLogformat, "json")
+
+	requested, release := make(chan struct{}), make(chan struct{})
+	notifyRequested, releaseOnce := sync.OnceFunc(func() { close(requested) }), sync.OnceFunc(func() { close(release) })
+	consul := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		notifyRequested()
+		<-release
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(consul.Close)
+	t.Cleanup(releaseOnce)
+
+	confPath := filepath.Join(t.TempDir(), "tyk.conf")
+	confJSON, err := json.Marshal(map[string]any{
+		"secret":  "consul://tyk/secret",
+		"storage": map[string]any{"type": "redis", "host": "127.0.0.1", "port": 1},
+		"kv":      map[string]any{"consul": map[string]any{"address": strings.TrimPrefix(consul.URL, "http://"), "scheme": "http"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(confPath, confJSON, 0o600))
+	*cli.Conf = confPath
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	reader := bufio.NewReader(r)
+	origStderr := os.Stderr
+	os.Stderr = w
+
+	inner := log.AsLogrus()
+	restoreLogrusLogger(t, inner)
+	origExit := inner.ExitFunc
+	inner.ExitFunc = func(int) { runtime.Goexit() }
+	restoreLogState := log.Reset()
+
+	done, drained := make(chan struct{}), make(chan error, 1)
+	var initErr error
+	t.Cleanup(func() {
+		assert.NoError(t, r.SetReadDeadline(time.Time{}))
+		go func() {
+			_, err := io.Copy(io.Discard, reader)
+			drained <- err
+		}()
+		releaseOnce()
+		select {
+		case <-done:
+			assert.NoError(t, initErr)
+		case <-time.After(10 * time.Second):
+			t.Error("initSystem did not finish after the KV backend answered")
+		}
+		restoreLogState()
+		inner.ExitFunc = origExit
+		os.Stderr = origStderr
+		assert.NoError(t, w.Close())
+		assert.NoError(t, <-drained)
+		assert.NoError(t, r.Close())
+	})
+
+	gwConfig := config.Config{}
+	require.NoError(t, config.Load([]string{confPath}, &gwConfig))
+	gw := NewGateway(gwConfig, t.Context())
+	gw.setTestMode(false)
+	gw.initLogger(log)
+
+	go func() {
+		defer close(done)
+		initErr = gw.initSystem()
+	}()
+
+	select {
+	case <-requested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup did not reach the KV backend")
+	}
+
+	require.NoError(t, r.SetReadDeadline(time.Now().Add(time.Second)))
+	var version map[string]any
+	for version == nil {
+		line, err := reader.ReadString('\n')
+		require.NoError(t, err, "no version line written while startup is blocked")
+		var entry map[string]any
+		require.NoErrorf(t, json.Unmarshal([]byte(line), &entry), "not a JSON line: %s", line)
+		if entry["message"] == "Tyk API Gateway "+VERSION {
+			version = entry
+		}
+	}
+
+	select {
+	case <-done:
+		t.Fatal("initSystem returned before the KV backend answered")
+	default:
+	}
+	assert.Equal(t, "info", version["level"])
 }
 
 func Test_GW_setupLogger_propagatesToStandardLogger(t *testing.T) {
