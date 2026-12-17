@@ -33,6 +33,10 @@ type IdP struct {
 	// the conventional "scope" claim. Mirrors the dashboard's model.ClientIdP.
 	ScopeClaimName string                  `json:"scope_claim_name"`
 	APIMappings    map[string]ScopeMapping `json:"api_mappings"`
+
+	// BasePolicyClaims are the JWT claims, in order, that hold the base policy ID. The Gateway reads them only
+	// when the API definition sets neither its own policy claim nor a client ID field.
+	BasePolicyClaims []string `json:"base_policy_claims,omitempty"`
 }
 
 // ScopeMapping is the value type of IdP.APIMappings; the map key is the api_id.
@@ -69,6 +73,8 @@ type Binding struct {
 	// ScopeClaimName is denormalised from the bound IdP at rebuild time so the
 	// JWT hot path resolves the scope claim without a second registry lookup.
 	ScopeClaimName string
+	// BasePolicyClaims is denormalised from the bound IdP, like ScopeClaimName.
+	BasePolicyClaims []string
 	// matchedWithoutIssuer is set on the per-request copy when the token named
 	// no issuer and was matched by kid (allow_unsafe_idp_missing_issuer).
 	matchedWithoutIssuer bool
@@ -192,13 +198,14 @@ func (r *IdPRegistry) rebuild(idps []IdP) {
 				continue
 			}
 			bindingsByAPI[apiID] = append(bindingsByAPI[apiID], Binding{
-				OrgID:           idp.OrgID,
-				IdPID:           idp.ID,
-				Issuer:          idp.Issuer,
-				JWKSURI:         idp.JWKSURI,
-				ScopeToPolicy:   sm.ScopeToPolicy,
-				DefaultPolicies: sm.DefaultPolicies,
-				ScopeClaimName:  idp.ScopeClaimName,
+				OrgID:            idp.OrgID,
+				IdPID:            idp.ID,
+				Issuer:           idp.Issuer,
+				JWKSURI:          idp.JWKSURI,
+				ScopeToPolicy:    sm.ScopeToPolicy,
+				DefaultPolicies:  sm.DefaultPolicies,
+				ScopeClaimName:   idp.ScopeClaimName,
+				BasePolicyClaims: idp.BasePolicyClaims,
 			})
 			indexed = true
 		}
