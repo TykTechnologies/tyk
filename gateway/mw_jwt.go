@@ -923,7 +923,8 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 	// returns the manual map unchanged — byte-identical for manual APIs.
 	binding := ctxGetMatchedBinding(r)
 	scopeMap := scopeToPolicyMapForRequest(k.Spec.GetScopeToPolicyMapping(), binding)
-	claimsOnly := k.claimsOnlyMode(scopeMap)
+	defaultPolicies := defaultPoliciesForRequest(k.Spec.JWTDefaultPolicies, binding)
+	claimsOnly := k.claimsOnlyMode(scopeMap, defaultPolicies)
 
 	// Generate a virtual token
 	data := []byte(baseFieldData)
@@ -954,9 +955,9 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 		basePolicyID, foundPolicy = k.getBasePolicyID(r, claims)
 		if !foundPolicy {
 			// Only use default policies if configured - scope mapping may provide policies later
-			if len(k.Spec.JWTDefaultPolicies) > 0 {
+			if len(defaultPolicies) > 0 {
 				isDefaultPol = true
-				basePolicyID = k.Spec.JWTDefaultPolicies[0]
+				basePolicyID = defaultPolicies[0]
 			}
 		}
 
@@ -967,7 +968,7 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 				true)
 
 			if isDefaultPol {
-				for _, pol := range k.Spec.JWTDefaultPolicies {
+				for _, pol := range defaultPolicies {
 					if !contains(session.ApplyPolicies, pol) {
 						session.ApplyPolicies = append(session.ApplyPolicies, pol)
 					}
@@ -1007,9 +1008,9 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 		// extract policy ID from JWT token
 		basePolicyID, foundPolicy = k.getBasePolicyID(r, claims)
 		if !foundPolicy {
-			if len(k.Spec.JWTDefaultPolicies) > 0 {
+			if len(defaultPolicies) > 0 {
 				isDefaultPol = true
-				basePolicyID = k.Spec.JWTDefaultPolicies[0]
+				basePolicyID = defaultPolicies[0]
 			}
 		}
 		// check if we received a valid policy ID in claim (skip if no base policy for scope-only auth)
@@ -1037,12 +1038,12 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 			// check a policy is removed/added from/to default policies
 
 			for _, pol := range session.PolicyIDs() {
-				if !contains(k.Spec.JWTDefaultPolicies, pol) && basePolicyID != pol {
+				if !contains(defaultPolicies, pol) && basePolicyID != pol {
 					defaultPolicyListChanged = true
 				}
 			}
 
-			for _, defPol := range k.Spec.JWTDefaultPolicies {
+			for _, defPol := range defaultPolicies {
 				if !contains(session.PolicyIDs(), defPol) {
 					defaultPolicyListChanged = true
 				}
@@ -1060,7 +1061,7 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 			session.SetPolicies(basePolicyID)
 
 			if isDefaultPol {
-				for _, pol := range k.Spec.JWTDefaultPolicies {
+				for _, pol := range defaultPolicies {
 					if !contains(session.ApplyPolicies, pol) {
 						session.ApplyPolicies = append(session.ApplyPolicies, pol)
 					}
@@ -1137,7 +1138,7 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 		}
 	}
 
-	if !claimsOnly && basePolicyID == "" && len(k.Spec.JWTDefaultPolicies) == 0 {
+	if !claimsOnly && basePolicyID == "" && len(defaultPolicies) == 0 {
 		if len(session.PolicyIDs()) == 0 {
 			k.reportLoginFailure(baseFieldData, r)
 			k.Logger().Error("No policies could be determined from token (no base policy, no valid scopes)")
@@ -1243,8 +1244,8 @@ const claimsOnlySessionLifetime int64 = 3600
 // for this request: a Tyk OAS API without any policy source (base policy claim,
 // client ID base field, default policies, scope claim, effective scope-to-policy
 // mapping) and with at least one custom claim rule that restricts access.
-func (k *JWTMiddleware) claimsOnlyMode(scopeMap map[string]string) bool {
-	if !k.Spec.IsOAS || len(scopeMap) > 0 || len(k.Spec.JWTDefaultPolicies) > 0 ||
+func (k *JWTMiddleware) claimsOnlyMode(scopeMap map[string]string, defaultPolicies []string) bool {
+	if !k.Spec.IsOAS || len(scopeMap) > 0 || len(defaultPolicies) > 0 ||
 		k.Spec.JWTPolicyFieldName != "" || k.Spec.JWTClientIDBaseField != "" ||
 		k.Spec.GetScopeClaimName() != "" {
 		return false
