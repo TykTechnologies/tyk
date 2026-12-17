@@ -935,3 +935,22 @@ func TestToolCallKeepsAListenPathResolvedAfterMakeSpec(t *testing.T) {
 	assert.Equal(t, "/orders/records", req.URL.Path)
 	assert.Equal(t, "/orders/records", loaded.stripListenPathFor(req, req.URL.Path))
 }
+
+// runtimeMCPProxySpec is an API-to-MCP proxy over restAPIID that allows the given operations.
+func runtimeMCPProxySpec(apiID, restAPIID string, operationIDs ...string) *APISpec {
+	doc := mcpRuntimeDoc(apiID, oas.AdapterLoopURL(restAPIID))
+	doc.SetTykMCPServerExtension(allowMCPServerPrimitives(operationIDs...))
+	return requireToken(mcpRuntimeOASSpec(doc, false))
+}
+
+func allowMCPServerPrimitives(operationIDs ...string) *oas.TykMCPServer {
+	primitives := make([]oas.TykMCPServerPrimitive, 0, len(operationIDs))
+	for _, operationID := range operationIDs {
+		allow := true
+		primitives = append(primitives, oas.TykMCPServerPrimitive{
+			Source: oas.TykMCPServerSource{OperationID: operationID},
+			Allow:  &allow,
+		})
+	}
+	return &oas.TykMCPServer{Primitives: primitives}
+}
