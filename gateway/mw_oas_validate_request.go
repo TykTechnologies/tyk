@@ -131,8 +131,8 @@ func (k *ValidateRequest) ProcessRequest(w http.ResponseWriter, r *http.Request,
 	// This allows prefix/suffix matching to work: request to /anything/abc can be
 	// validated against the /anything operation.
 	// We pass both the stripped path (for path param extraction) and full path (for regexp listen paths).
-	strippedPath := k.Spec.StripListenPath(r.URL.Path)
-	route, pathParams, err := k.Spec.findRouteForOASPath(urlSpec.OASPath, urlSpec.OASMethod, strippedPath, r.URL.Path)
+	strippedPath := k.Spec.stripListenPathFor(r, r.URL.Path)
+	route, pathParams, err := k.Spec.findRouteForOASPath(r, urlSpec.OASPath, urlSpec.OASMethod, strippedPath, r.URL.Path)
 	if err != nil || route == nil {
 		log.WithFields(logrus.Fields{
 			"method":   r.Method,
@@ -178,7 +178,7 @@ func (k *ValidateRequest) ProcessRequest(w http.ResponseWriter, r *http.Request,
 // a more restrictive type:number candidate.
 func (k *ValidateRequest) processRequestWithCandidates(r *http.Request, urlSpec *URLSpec) (int, error) {
 	normalizeHeaders(r.Header)
-	strippedPath := k.Spec.StripListenPath(r.URL.Path)
+	strippedPath := k.Spec.stripListenPathFor(r, r.URL.Path)
 
 	for _, candidate := range urlSpec.OASValidateRequestCandidates {
 		if candidate.OASValidateRequestMeta == nil || !candidate.OASValidateRequestMeta.Enabled {
@@ -256,7 +256,13 @@ func candidatesErrorResponseCode(candidates []ValidateRequestCandidate) int {
 // the path parameter schemas defined in the OAS operation. This is used as a quick
 // pre-filter before committing to full request validation.
 func pathParamsMatchOperation(pathParams map[string]string, operation *openapi3.Operation) bool {
-	for _, paramRef := range operation.Parameters {
+	return pathParamsMatchParameters(pathParams, operation.Parameters)
+}
+
+// pathParamsMatchParameters reports whether every path parameter in parameters
+// that has a schema is present in pathParams with a conforming value.
+func pathParamsMatchParameters(pathParams map[string]string, parameters openapi3.Parameters) bool {
+	for _, paramRef := range parameters {
 		if paramRef == nil || paramRef.Value == nil || paramRef.Value.In != "path" {
 			continue
 		}

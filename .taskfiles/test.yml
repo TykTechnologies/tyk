@@ -58,7 +58,7 @@ tasks:
     dir: '{{.dir}}'
     desc: "Run e2e/integration tests"
     aliases: [ e2e-combined ]
-    deps: [ clean, deps, plugin:race, plugin:norace, services:up ]
+    deps: [ clean, deps, compile, plugin:race, plugin:norace, services:up ]
     vars:
       package:
         sh: go mod edit -json | jq .Module.Path -r
@@ -67,6 +67,52 @@ tasks:
       - defer: { task: report }
       - rm -rf coverage && mkdir -p coverage
       - go test -p 1 -parallel 1 -json {{.testArgs}} -coverprofile=coverage/{{.product}}-all.cov -count=1 -v ./... > coverage/{{.product}}-all.json
+
+  # local - run the integration-combined tests on a developer machine
+  #
+  # Unlike integration-combined, it does not start or stop services: Redis must
+  # already run on localhost:6379. It checks the non-Go dependencies first and
+  # stops before the build when one is missing; SKIP_PREFLIGHT=1 skips that
+  # check for a caller that has just run test:preflight itself. Of the Go tools
+  # it installs only gotestsum, which the report needs. Extra go test flags go
+  # after --, for example: task test:local -- -race -run TestKeyHandler
+
+  local:
+    dir: '{{.dir}}'
+    desc: "Run e2e/integration tests against already running services"
+    aliases: [ e2e-local ]
+    env:
+      PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+      # Without it, dlpython loads the newest python3.X-config on PATH, which
+      # may be newer than the python3 the preflight checked.
+      TYK_GW_COPROCESSOPTIONS_PYTHONVERSION: '{{.python}}'
+    cmds:
+      - task: preflight
+        if: '[ "${SKIP_PREFLIGHT:-}" != "1" ]'
+      - task: clean
+      - task: deps:gotestsum
+      - task: plugin:race
+      - task: plugin:norace
+      - defer: { task: report }
+      - rm -rf coverage && mkdir -p coverage
+      - go test -p 1 -parallel 1 -json {{.testArgs}} -coverprofile=coverage/{{.product}}-all.cov -count=1 -v {{.CLI_ARGS}} ./... > coverage/{{.product}}-all.json
+
+  preflight:
+    dir: '{{.dir}}'
+    desc: "Check the dependencies test:local needs; installs nothing"
+    cmds:
+      - bash bin/test-preflight.sh
+
+  # compile - build and vet every test binary with all CPUs, without running
+  # any test (-exec=true runs /bin/true instead of the binary). The serial
+  # `go test -p 1` run then finds compiled packages and vet results in the
+  # build cache and only links. Flags must match testArgs, or the cache
+  # misses. A failure only warns; the test run reports it per package.
+  compile:
+    dir: '{{.dir}}'
+    desc: "Compile test binaries in parallel without running tests"
+    cmds:
+      - go test -exec=true -count=1 {{.testArgs}} ./... > /dev/null || echo "::warning::test compile pre-pass failed; the test run reports the errors"
 
   plugin:race:
     dir: '{{.dir}}'

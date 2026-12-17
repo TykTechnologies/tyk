@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -197,6 +198,34 @@ func TestSSETap_UpstreamEOF_FlushesRemaining(t *testing.T) {
 
 	got := readAll(t, tap)
 	assert.Equal(t, input, got, "incomplete data at EOF should be forwarded")
+}
+
+// A reader may return the last bytes together with io.EOF, as an HTTP body
+// with a Content-Length does. Bytes after the last complete event must still
+// reach the client, also when they are not SSE at all (a compressed body
+// whose bytes happen to contain a blank line).
+func TestSSETap_UpstreamEOFWithData_FlushesRemaining(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+		hooks []SSEHook
+	}{
+		{name: "incomplete event after a complete one", input: "data: one\n\ndata: incomplete"},
+		{name: "binary trailer after a blank line", input: "\x1f\x8b\x00\x00event: message\ndata: x\n\n\x01\x00\x00\xff\xff\x03\x00"},
+		{name: "with a pass hook", input: "data: one\n\ndata: incomplete", hooks: []SSEHook{&passHook{}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := &trackingCloser{Reader: iotest.DataErrReader(strings.NewReader(tc.input))}
+			tap := NewSSETap(body, tc.hooks...)
+
+			got := readAll(t, tap)
+			assert.Equal(t, tc.input, got, "every upstream byte should be forwarded")
+		})
+	}
 }
 
 func TestSSETap_Close_CleansUp(t *testing.T) {

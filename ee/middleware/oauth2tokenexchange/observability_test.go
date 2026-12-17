@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/internal/event"
 	"github.com/TykTechnologies/tyk/internal/oauth2common"
 )
@@ -56,6 +58,74 @@ func TestEventPayload_LogFields_SafeFields(t *testing.T) {
 	assert.Equal(t, []string{"read", "write"}, f["oauth2_scopes_requested"])
 
 	assertNoForbiddenKeys(t, f)
+}
+
+// TestEventPayload_DelegationFields pins the delegation signals: when an actor
+// token is attached the log line and audit meta carry oauth2_actor_source,
+// oauth2_actor_azp, and oauth2_delegation_observed — and never the actor's
+// subject identity. Impersonation (no actor source) emits none of them.
+func TestEventPayload_DelegationFields(t *testing.T) {
+	t.Parallel()
+
+	delegated := okPayload()
+	delegated.ActorSource = "client_credentials"
+	delegated.ActorAzp = "tyk-gateway-actor"
+	delegated.DelegationObserved = true
+
+	for name, m := range map[string]map[string]interface{}{
+		"log":   delegated.LogFields(),
+		"audit": delegated.AuditMeta(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, "client_credentials", m["oauth2_actor_source"])
+			assert.Equal(t, "tyk-gateway-actor", m["oauth2_actor_azp"])
+			assert.Equal(t, true, m["oauth2_delegation_observed"])
+			assertNoForbiddenKeys(t, m)
+		})
+	}
+
+	impersonation := okPayload().AuditMeta()
+	assert.NotContains(t, impersonation, "oauth2_actor_source")
+	assert.NotContains(t, impersonation, "oauth2_actor_azp")
+	assert.NotContains(t, impersonation, "oauth2_delegation_observed")
+}
+
+func TestEventPayload_ResourceOnlyWhenSent(t *testing.T) {
+	t.Parallel()
+
+	p := okPayload()
+	p.Resources = []string{"https://api.internal"}
+	assert.Equal(t, []string{"https://api.internal"}, p.LogFields()["oauth2_resource"])
+	assert.Equal(t, []string{"https://api.internal"}, p.AuditMeta()["oauth2_resource"])
+
+	p.Audience = "abc123"
+	p.Resources = nil
+	assert.NotContains(t, p.LogFields(), "oauth2_resource")
+	assert.NotContains(t, p.AuditMeta(), "oauth2_resource")
+}
+
+func TestEventPayload_ResourceIsBounded(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("r", oauth2common.MaxIdPErrorBodyBytes+10)
+	p := okPayload()
+	p.Resources = []string{long}
+	got := p.LogFields()["oauth2_resource"].([]string)
+	require.Len(t, got, 1)
+	assert.Equal(t, long[:oauth2common.MaxIdPErrorBodyBytes]+truncatedSuffix, got[0])
+
+	many := make([]string, maxLoggedResources+5)
+	for i := range many {
+		many[i] = fmt.Sprintf("https://r%d", i)
+	}
+	p.Resources = many
+	for _, fields := range []map[string]interface{}{p.LogFields(), p.AuditMeta()} {
+		got := fields["oauth2_resource"].([]string)
+		require.Len(t, got, maxLoggedResources+1)
+		assert.Equal(t, many[:maxLoggedResources], got[:maxLoggedResources])
+		assert.Equal(t, truncatedSuffix, got[maxLoggedResources])
+	}
+	assert.Len(t, p.Resources, maxLoggedResources+5, "capping must not mutate the payload")
 }
 
 // TestEventPayload_LogFields_FailureCarriesIdPError pins TC6's failure variant.
@@ -140,6 +210,24 @@ func TestEventPayload_CapsAzpFields(t *testing.T) {
 	}
 }
 
+// TestEventPayload_CapsActorAzp pins that the actor authorized-party field is
+// length-capped like the other azp fields: for the header/static sources it is
+// an azp claim decoded from an unverified caller-supplied token, so its size
+// is attacker-controlled up to the request header limit.
+func TestEventPayload_CapsActorAzp(t *testing.T) {
+	t.Parallel()
+
+	p := okPayload()
+	p.ActorSource = "header"
+	p.ActorAzp = strings.Repeat("c", oauth2common.MaxIdPErrorBodyBytes+500)
+
+	maxLen := oauth2common.MaxIdPErrorBodyBytes + len(truncatedSuffix)
+	for _, m := range []map[string]interface{}{p.LogFields(), p.AuditMeta()} {
+		actor, _ := m["oauth2_actor_azp"].(string)
+		assert.LessOrEqual(t, len(actor), maxLen)
+	}
+}
+
 // TestEventPayload_AuditMeta_Succeeded pins TC7: a successful exchange's audit
 // meta carries the oauth2_-namespaced safe fields and no identity/token.
 func TestEventPayload_AuditMeta_Succeeded(t *testing.T) {
@@ -176,6 +264,35 @@ func TestEventPayload_AuditMeta_FailedCarriesIdPError(t *testing.T) {
 	assertNoForbiddenKeys(t, meta)
 }
 
+// TestEventPayload_UnexpectedTokenTypeFields pins that a refused token type is
+// logged and audited with both types (the issued one capped, being
+// IdP-supplied) and without the idp_error fields, which describe IdP failures.
+func TestEventPayload_UnexpectedTokenTypeFields(t *testing.T) {
+	t.Parallel()
+
+	p := okPayload()
+	p.Outcome = oauth2common.OutcomeUnexpectedTokenType
+	p.RequestedTokenType = oas.OAuth2TokenTypeAccessToken
+	p.IssuedTokenType = "urn:ietf:params:oauth:token-type:id_token"
+
+	for name, fields := range map[string]map[string]interface{}{"log": p.LogFields(), "audit": p.AuditMeta()} {
+		assert.Equal(t, "unexpected_token_type", fields["oauth2_exchange_outcome"], name)
+		assert.Equal(t, oas.OAuth2TokenTypeAccessToken, fields["oauth2_requested_token_type"], name)
+		assert.Equal(t, "urn:ietf:params:oauth:token-type:id_token", fields["oauth2_issued_token_type"], name)
+		assert.NotContains(t, fields, "oauth2_idp_error", name)
+		assertNoForbiddenKeys(t, fields)
+	}
+
+	p.IssuedTokenType = strings.Repeat("x", 4*oauth2common.MaxIdPErrorBodyBytes)
+	got, _ := p.LogFields()["oauth2_issued_token_type"].(string)
+	assert.True(t, strings.HasSuffix(got, "...(truncated)"), "issued_token_type must be capped")
+
+	// The fields only appear on this outcome.
+	ok := okPayload()
+	ok.RequestedTokenType, ok.IssuedTokenType = "a", "b"
+	assert.NotContains(t, ok.LogFields(), "oauth2_issued_token_type")
+}
+
 // TestEventPayload_AuditDecision pins TC7/TC8/TC14: ok → Succeeded; idp_error
 // and no_matching_provider → Failed; misconfig → no audit event.
 func TestEventPayload_AuditDecision(t *testing.T) {
@@ -189,6 +306,7 @@ func TestEventPayload_AuditDecision(t *testing.T) {
 		{oauth2common.OutcomeOK, event.OAuth2ExchangeSucceeded, true},
 		{oauth2common.OutcomeIdPError, event.OAuth2ExchangeFailed, true},
 		{oauth2common.OutcomeNoMatchingProvider, event.OAuth2ExchangeFailed, true},
+		{oauth2common.OutcomeUnexpectedTokenType, event.OAuth2ExchangeFailed, true},
 		{oauth2common.OutcomeMisconfig, "", false},
 	}
 	for _, tt := range tests {

@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,17 +45,24 @@ var secretsConfMatch = regexp.MustCompile(`\$secret_conf.([A-Za-z0-9[.\-\_]+)`)
 var fileMatch = regexp.MustCompile(`\$secret_file\.([A-Za-z0-9_\/\-\.]+)`)
 
 func (gw *Gateway) urlRewrite(meta *apidef.URLRewriteMeta, r *http.Request) (string, error) {
+	target, _, err := gw.rewriteTarget(meta, r)
+	return target, err
+}
+
+// rewriteTarget rewrites the request URL with meta and also returns the
+// rewrite_to template that was selected: the rule's own, or the matched
+// trigger's.
+func (gw *Gateway) rewriteTarget(meta *apidef.URLRewriteMeta, r *http.Request) (string, string, error) {
 	rawPath := r.URL.String()
 	path := rawPath
 
 	log.Debug("Inbound path: ", path)
-	newpath := path
 
 	if meta.MatchRegexp == nil {
 		var err error
 		meta.MatchRegexp, err = regexp.Compile(meta.MatchPattern)
 		if err != nil {
-			return path, fmt.Errorf("URLRewrite regexp error %s", meta.MatchPattern)
+			return path, "", fmt.Errorf("URLRewrite regexp error %s", meta.MatchPattern)
 		}
 	}
 
@@ -76,7 +84,7 @@ func (gw *Gateway) urlRewrite(meta *apidef.URLRewriteMeta, r *http.Request) (str
 	if len(matchGroups) == 0 && containsEscapedChars(rawPath) {
 		unescapedPath, err := url.PathUnescape(rawPath)
 		if err != nil {
-			return unescapedPath, fmt.Errorf("failed to decode URL path: %s", rawPath)
+			return unescapedPath, "", fmt.Errorf("failed to decode URL path: %s", rawPath)
 		}
 
 		matchGroups = meta.MatchRegexp.FindAllStringSubmatch(unescapedPath, -1)
@@ -84,34 +92,171 @@ func (gw *Gateway) urlRewrite(meta *apidef.URLRewriteMeta, r *http.Request) (str
 
 	// Make sure it matches the string
 	log.Debug("Rewriter checking matches, len is: ", len(matchGroups))
-	if len(matchGroups) > 0 {
-		newpath = rewriteToPath
-		// get the indices for the replacements:
-		replaceGroups := dollarMatch.FindAllStringSubmatch(rewriteToPath, -1)
-
-		log.Debug(matchGroups)
-		log.Debug(replaceGroups)
-
-		groupReplace := make(map[string]string)
-		for mI, replacementVal := range matchGroups[0] {
-			indexVal := "$" + strconv.Itoa(mI)
-			groupReplace[indexVal] = replacementVal
-		}
-
-		for _, v := range replaceGroups {
-			newpath = strings.Replace(newpath, v[0], groupReplace[v[0]], -1)
-		}
-
-		log.Debug("URL Re-written from: ", path)
-		log.Debug("URL Re-written to: ", newpath)
-
-		// put url_rewrite path to context to be used in ResponseTransformMiddleware
-		ctxSetUrlRewritePath(r, r.URL.Path)
+	// The API client's URL is sent on as it is: variables are resolved only
+	// in the rewrite_to template that the API manager wrote.
+	if len(matchGroups) == 0 {
+		return path, rewriteToPath, nil
 	}
 
-	newpath = gw.ReplaceTykVariables(r, newpath, true)
+	// Each secret is resolved once, so the host check below compares against
+	// the values this rewrite used, without a second lookup in the secret store.
+	varsReq := r
+	if strings.Contains(rewriteToPath, "$secret_") {
+		varsReq = r.WithContext(context.WithValue(r.Context(), resolvedSecretsKey{}, map[string]string{}))
+	}
 
-	return newpath, nil
+	newpath := gw.expandRewriteTo(varsReq, rewriteToPath, matchGroups[0])
+	newpath = keepSingleLeadingSlash(rewriteToPath, newpath)
+
+	log.Debug("URL Re-written from: ", path)
+	log.Debug("URL Re-written to: ", newpath)
+
+	// put url_rewrite path to context to be used in ResponseTransformMiddleware
+	ctxSetUrlRewritePath(r, r.URL.Path)
+
+	if gw.requestValueSetsHost(varsReq, rewriteToPath, newpath) {
+		return path, "", errRewriteHostFromRequest
+	}
+
+	return newpath, rewriteToPath, nil
+}
+
+// expandRewriteTo builds the rewritten URL from rewriteTo. It resolves
+// variables only in the text of rewriteTo itself, then inserts each numbered
+// capture as it is, in one pass. Text from the request is therefore never read
+// as a variable, or as another capture. A capture that the pattern does not
+// have is inserted as an empty string.
+func (gw *Gateway) expandRewriteTo(r *http.Request, rewriteTo string, captures []string) string {
+	refs := dollarMatch.FindAllStringIndex(rewriteTo, -1)
+	if len(refs) == 0 {
+		return gw.ReplaceTykVariables(r, rewriteTo, true)
+	}
+
+	var b strings.Builder
+	b.Grow(len(rewriteTo))
+	last := 0
+	for _, ref := range refs {
+		b.WriteString(gw.ReplaceTykVariables(r, rewriteTo[last:ref[0]], true))
+		// $01 names no capture, as before: only the exact $N of a group counts.
+		num := rewriteTo[ref[0]+1 : ref[1]]
+		if i, err := strconv.Atoi(num); err == nil && i < len(captures) && strconv.Itoa(i) == num {
+			b.WriteString(captures[i])
+		}
+		last = ref[1]
+	}
+	b.WriteString(gw.ReplaceTykVariables(r, rewriteTo[last:], true))
+
+	return b.String()
+}
+
+// loopControlParams are the query parameters DummyProxyHandler reads to
+// control a loop: the method of the looped request, the loop limit and
+// whether rate limits and quotas are checked.
+var loopControlParams = []string{"method", "loop_limit", "check_limits"}
+
+// loopControlsFromTemplate makes the loop control parameters of a loop
+// target's query come only from the selected rewrite template. Capture groups
+// and variables substituted into the template can carry client input, such as
+// the request's own query string, so any control parameter they bring in is
+// dropped. A template value that itself holds a variable is dropped too.
+//
+// It works on the query of the parsed target, which is the query
+// DummyProxyHandler reads.
+func loopControlsFromTemplate(template, rawQuery string) string {
+	allowed := url.Values{}
+	templateURL, _, _ := strings.Cut(template, "#")
+	if _, templateQuery, ok := strings.Cut(templateURL, "?"); ok {
+		values, _ := url.ParseQuery(templateQuery)
+		for _, name := range loopControlParams {
+			value := values.Get(name)
+			if value == "" {
+				continue
+			}
+
+			if strings.Contains(value, "$") {
+				log.WithField("param", name).Warning("URL rewrite: loop control parameters must be literal values, ignoring one that uses a variable")
+				continue
+			}
+
+			allowed.Set(name, value)
+		}
+	}
+
+	query, _ := url.ParseQuery(rawQuery)
+
+	changed := len(allowed) > 0
+	for _, name := range loopControlParams {
+		if _, found := query[name]; found {
+			changed = true
+		}
+		query.Del(name)
+	}
+
+	if !changed {
+		return rawQuery
+	}
+
+	for name, values := range allowed {
+		query[name] = values
+	}
+
+	return query.Encode()
+}
+
+// errRewriteHostFromRequest is returned when a value from the request would
+// set the scheme, user info, host or port of the rewritten URL.
+var errRewriteHostFromRequest = errors.New("the rewritten URL can't take its host from the request")
+
+// resolvedSecretsKey is the context key of a map from secret reference to the
+// value it resolved to. When a request carries one, replaceVariables reuses
+// those values instead of asking the secret store again.
+type resolvedSecretsKey struct{}
+
+// keepSingleLeadingSlash keeps a rewritten path that the API manager started
+// with a single "/" from starting with "//". An empty value at the start, as
+// with "/$1/$2" and an empty $1, would otherwise make the rest read as a host
+// and be dropped from the path.
+func keepSingleLeadingSlash(rewriteTo, rewritten string) string {
+	if strings.HasPrefix(rewriteTo, "/") && !strings.HasPrefix(rewriteTo, "//") && strings.HasPrefix(rewritten, "//") {
+		return "/" + strings.TrimLeft(rewritten, "/")
+	}
+	return rewritten
+}
+
+// requestValueSetsHost reports whether values from the request changed the
+// scheme, user info, host or port of rewritten, the result of rewriteTo. Only
+// a host that the API manager wrote, literally or through a variable only they
+// set, may send the request to another server or, through tyk://, to another
+// API.
+//
+// It rebuilds the rewrite with every request value (numbered captures and
+// $tyk_context variables) left empty, and compares the two URLs. That second
+// pass runs only when the rewritten URL has a host and rewriteTo has a
+// variable; a rewrite_to without variables was written by the API manager.
+func (gw *Gateway) requestValueSetsHost(r *http.Request, rewriteTo, rewritten string) bool {
+	if !strings.Contains(rewritten, "//") || !strings.Contains(rewriteTo, "$") {
+		return false
+	}
+
+	got, err := url.Parse(rewritten)
+	if err != nil || got.Host == "" {
+		return false
+	}
+
+	withoutRequest := r.WithContext(r.Context())
+	ctxSetData(withoutRequest, map[string]interface{}{})
+
+	apiManagerOnly := gw.expandRewriteTo(withoutRequest, rewriteTo, nil)
+	apiManagerOnly = keepSingleLeadingSlash(rewriteTo, apiManagerOnly)
+
+	want, err := url.Parse(apiManagerOnly)
+	if err != nil {
+		return true
+	}
+
+	return !strings.EqualFold(got.Scheme, want.Scheme) ||
+		!strings.EqualFold(got.Host, want.Host) ||
+		got.User.String() != want.User.String()
 }
 
 // ReplaceTykVariables implements a variable replacement hook. It will replace
@@ -207,12 +352,25 @@ func (gw *Gateway) replaceVariables(
 
 		case secretsConfLabel, envLabel, vaultLabel, consulLabel, fileLabel:
 
-			val, err := gw.kvResolver.Resolve(reqCtx, dollarSecretToKVRef(label, key))
+			ref := dollarSecretToKVRef(label, key)
+			resolved, recording := reqCtx.Value(resolvedSecretsKey{}).(map[string]string)
+			if val, ok := resolved[ref]; recording && ok {
+				in = strings.ReplaceAll(in, v, val)
+				continue
+			}
+
+			val, err := gw.kvResolver.Resolve(reqCtx, ref)
 			if err != nil {
+				if recording {
+					resolved[ref] = ""
+				}
 				in = emptyStringFn(key, in, v)
 				continue
 			}
 
+			if recording {
+				resolved[ref] = val
+			}
 			in = strings.ReplaceAll(in, v, val)
 
 		default:
@@ -220,8 +378,8 @@ func (gw *Gateway) replaceVariables(
 			val, ok := vals[key]
 			if ok {
 				valStr := valToStr(val)
-				// If contains url with domain
-				if escape && !strings.HasPrefix(valStr, "http") {
+				operatorURL := label == metaLabel && isAbsoluteHTTPURL(valStr)
+				if escape && !operatorURL {
 					valStr = url.QueryEscape(valStr)
 				}
 				in = strings.ReplaceAll(in, v, valStr)
@@ -233,6 +391,19 @@ func (gw *Gateway) replaceVariables(
 	}
 
 	return in
+}
+
+// isAbsoluteHTTPURL reports whether s is an absolute http or https URL with a
+// host. replaceVariables inserts such a value unescaped only when it comes
+// from session metadata, which the operator sets, so that metadata can route a
+// request to a full upstream URL. Request context values are always escaped,
+// because a client can control them.
+func isAbsoluteHTTPURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 func valToStr(v interface{}) string {
@@ -407,7 +578,11 @@ func (m *URLRewriteMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 	log.Debug(r.URL)
 	oldPath := r.URL.String()
 
-	p, err := m.Gw.urlRewrite(umeta, r)
+	p, template, err := m.Gw.rewriteTarget(umeta, r)
+	if errors.Is(err, errRewriteHostFromRequest) {
+		m.Logger().WithField("path", umeta.Path).Warning("URL rewrite blocked: ", err)
+		return err, http.StatusBadRequest
+	}
 	if err != nil {
 		log.Error(err)
 		return err, http.StatusInternalServerError
@@ -430,6 +605,10 @@ func (m *URLRewriteMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		log.Error("URL Rewrite failed, could not parse: ", p)
 	} else {
+		if newURL.Scheme == LoopScheme {
+			newURL.RawQuery = loopControlsFromTemplate(template, newURL.RawQuery)
+		}
+
 		//Setting new path here breaks request middleware
 		//New path is set in DummyProxyHandler/Cache middleware
 		ctxSetURLRewriteTarget(r, newURL)

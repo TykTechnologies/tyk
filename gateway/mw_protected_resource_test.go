@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -968,6 +969,30 @@ func TestAuthKeyMiddleware_PRMWWWAuthenticate(t *testing.T) {
 		assert.Contains(t, wwwAuth, `resource_metadata=`)
 		assert.Contains(t, wwwAuth, `.well-known/oauth-protected-resource`)
 	})
+
+	// The challenge is not limited to MCP APIs. The scheme a client sends in
+	// X-Forwarded-Proto is validated before it reaches resource_metadata.
+	t.Run("AuthKey challenge validates X-Forwarded-Proto", func(t *testing.T) {
+		host := strings.TrimPrefix(ts.URL, "http://")
+		for _, tc := range []struct {
+			proto, scheme string
+		}{
+			{proto: "https", scheme: "https"},
+			{proto: "HTTPS", scheme: "https"},
+			{proto: "https, http", scheme: "http"},
+			{proto: "https, bogus", scheme: "http"},
+			{proto: `https" foo="bar`, scheme: "http"},
+		} {
+			resp, _ := ts.Run(t, test.TestCase{
+				Method:  http.MethodGet,
+				Path:    "/authkey-prm/test",
+				Headers: map[string]string{"X-Forwarded-Proto": tc.proto},
+				Code:    http.StatusUnauthorized,
+			})
+			want := `resource_metadata="` + tc.scheme + "://" + host + `/authkey-prm/.well-known/oauth-protected-resource"`
+			assert.Contains(t, resp.Header.Get(header.WWWAuthenticate), want, "X-Forwarded-Proto %q", tc.proto)
+		}
+	})
 }
 
 // TestPRMHappyPath_FullDiscoveryFlow tests the full MCP authorization discovery flow:
@@ -1477,6 +1502,21 @@ func TestAugmentMCPWWWAuthenticate(t *testing.T) {
 		assert.Contains(t, got, `Bearer realm="OAuth"`)
 		assert.Contains(t, got, `resource_metadata="http://gw.example/.well-known/oauth-protected-resource/jira"`)
 		assert.NotContains(t, got, "upstream.example")
+	})
+
+	t.Run("TLS client cannot downgrade resource_metadata", func(t *testing.T) {
+		res := mkResponse(http.StatusUnauthorized, `Bearer realm="OAuth"`)
+		res.Request.TLS = &tls.ConnectionState{}
+		res.Request.Header.Set("X-Forwarded-Proto", "http")
+		augmentMCPWWWAuthenticate(res, res.Request, mkSpec(true, true))
+		assert.Contains(t, res.Header.Get(header.WWWAuthenticate), `resource_metadata="https://gw.example/.well-known/oauth-protected-resource/jira"`)
+	})
+
+	t.Run("TLS terminator reports https", func(t *testing.T) {
+		res := mkResponse(http.StatusUnauthorized, `Bearer realm="OAuth"`)
+		res.Request.Header.Set("X-Forwarded-Proto", "https")
+		augmentMCPWWWAuthenticate(res, res.Request, mkSpec(true, true))
+		assert.Contains(t, res.Header.Get(header.WWWAuthenticate), `resource_metadata="https://gw.example/.well-known/oauth-protected-resource/jira"`)
 	})
 
 	t.Run("noop on non-401", func(t *testing.T) {

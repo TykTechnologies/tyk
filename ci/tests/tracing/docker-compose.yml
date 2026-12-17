@@ -95,6 +95,8 @@ services:
       - 9000:8080
     env_file:
       - ./configs/tyk.env
+    environment:
+      - TYK_GW_SECRET=tracing-test-secret
     volumes:
       - ./apps:/opt/tyk-gateway/apps
       - ./policies:/opt/tyk-gateway/policies
