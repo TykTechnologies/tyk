@@ -170,7 +170,7 @@ func (e *ErrorHandler) handleErrorExtended(w http.ResponseWriter, r *http.Reques
 		// paired completions instead of exposing the stripped proxy path.
 		pairedMCPCompletion := e.Spec.IsPairedMCPAdapterProxy() && httpctx.GetJSONRPCRoutingState(r) != nil
 		if e.Spec.Proxy.StripListenPath && !pairedMCPCompletion {
-			r.URL.Path = e.Spec.StripListenPath(r.URL.Path)
+			r.URL.Path = e.Spec.stripListenPathFor(r, r.URL.Path)
 		}
 
 		oauthClientID := ""

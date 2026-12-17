@@ -24,6 +24,7 @@ const (
 	mcpAdapterParentRequestKey mcpContextKey = "mcp_adapter_parent_request"
 	mcpAdapterLoopTrustKey     mcpContextKey = "mcp_adapter_loop_trust"
 	mcpAdapterLoopBypassKey    mcpContextKey = "mcp_adapter_loop_bypass"
+	mcpToolCallKeepsListenKey  mcpContextKey = "mcp_tool_call_keeps_listen_path"
 )
 
 type mcpAdapterLoopTrust struct {
@@ -56,6 +57,33 @@ func ctxGetMCPAdapterLoopTrust(r *http.Request) (mcpAdapterLoopTrust, bool) {
 		}
 	}
 	return mcpAdapterLoopTrust{}, false
+}
+
+// ctxSetMCPToolCallKeepsListenPath marks a tool call into a source API whose
+// listen path is templated. The call carries no listen path, so the source
+// API must not strip one from it (see APISpec.stripListenPathFor).
+func ctxSetMCPToolCallKeepsListenPath(r *http.Request, sourceAPIID string) {
+	setCtxValue(r, mcpToolCallKeepsListenKey, sourceAPIID)
+}
+
+// ctxClearMCPToolCallKeepsListenPath removes the mark when a tool call enters a
+// loop: the loop's path is the rewrite target, which a direct call's loop
+// strips too.
+func ctxClearMCPToolCallKeepsListenPath(r *http.Request) {
+	if _, ok := r.Context().Value(mcpToolCallKeepsListenKey).(string); ok {
+		setCtxValue(r, mcpToolCallKeepsListenKey, nil)
+	}
+}
+
+// mcpToolCallKeepsListenPath reports whether r is a tool call that keeps the
+// listen path of the API apiID. A loop from the source API into another API
+// carries the mark, so it only applies to the source API itself.
+func mcpToolCallKeepsListenPath(r *http.Request, apiID string) bool {
+	if r == nil || apiID == "" {
+		return false
+	}
+	sourceAPIID, ok := r.Context().Value(mcpToolCallKeepsListenKey).(string)
+	return ok && sourceAPIID == apiID
 }
 
 func ctxSetMCPAdapterLoopAuthBypassed(r *http.Request, bypassed bool) {
