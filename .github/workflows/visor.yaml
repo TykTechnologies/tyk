@@ -23,7 +23,7 @@ jobs:
   visor:
     runs-on: ubuntu-latest
     steps:
-      - uses: probelabs/visor/prepare@327d896d3034d5c1f03741432a90bd9c13a022f6 # Visor review pilot
+      - uses: probelabs/visor/prepare@3da27efc5fdebe0f138ce21fe005280ee6aaf95d # Visor review pilot
         id: review
         with:
           provider: ${{ vars.VISOR_PROVIDER || 'tyk-bedrock' }}
@@ -33,8 +33,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          # Include the merge commit's first parent for local diff inspection on PRs.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - id: visor
-        uses: probelabs/visor@327d896d3034d5c1f03741432a90bd9c13a022f6 # Visor review pilot
+        uses: probelabs/visor@3da27efc5fdebe0f138ce21fe005280ee6aaf95d # Visor review pilot
         if: steps.review.outputs.allowed == 'true'
         timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 15 }}
         with:
@@ -51,6 +53,9 @@ jobs:
                 (vars.VISOR_PROVIDER == 'google' && secrets.GOOGLE_API_KEY) ||
                 (vars.VISOR_PROVIDER == 'fireworks' && secrets.FIREWORKS_API_KEY) ||
                 (vars.VISOR_PROVIDER == 'openai' && secrets.VISOR_OPENAI_API_KEY) || '' }}
+          # Use the runner's PR checkout. A separate worktree fetches origin
+          # again and can resolve the default branch instead of the PR.
+          VISOR_WORKSPACE_ENABLED: ${{ github.event_name == 'pull_request' && 'false' || '' }}
           VISOR_MODEL: ${{ steps.review.outputs.profile == 'bedrock-proxy' && 'us.amazon.ergo-1.0' || vars[steps.review.outputs.model_var] || (steps.review.outputs.profile == 'bedrock' && 'us.amazon.ergo-1.0') || '' }}
           VISOR_BEDROCK_PROXY_URL: https://ai-gateway.tyk.technology/llm/stream/amazon-bedrock-ergo
           VISOR_GOOGLE_API_URL: ${{ vars.VISOR_PROVIDER == 'google' && (vars.VISOR_GOOGLE_API_URL || secrets.GOOGLE_API_URL) || '' }}
@@ -62,13 +67,11 @@ jobs:
       # The pinned action creates a private directory under runner.temp. The
       # timeline excludes payloads, credentials, headers and raw error messages.
       - name: Attach Visor review timeline
-        if: >-
-          ${{ !cancelled() && startsWith(steps.visor.outputs.review-trace-path, format('{0}/visor-review-', runner.temp))
-          && endsWith(steps.visor.outputs.review-trace-path, '/review.jsonl')
-          && !contains(steps.visor.outputs.review-trace-path, '..') }}
+        if: ${{ !cancelled() && steps.visor.outputs.review-trace-path != '' }}
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: visor-review-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ steps.visor.outputs.review-trace-path }}
+          path: ${{ runner.temp }}/visor-review-${{ github.run_id }}-${{ github.run_attempt }}/review.jsonl
           retention-days: 3
           if-no-files-found: warn
