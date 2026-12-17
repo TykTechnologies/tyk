@@ -14,6 +14,8 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -343,6 +345,35 @@ func TestIdPRegistry_RebuildCarriesDefaultPolicies(t *testing.T) {
 	bindings = r.BindingsForAPI("api-a")
 	require.Len(t, bindings, 1)
 	assert.Empty(t, bindings[0].DefaultPolicies)
+}
+
+func TestIdPRegistry_RebuildCarriesBasePolicyClaims(t *testing.T) {
+	gw := &Gateway{apisByID: map[string]*APISpec{"api-a": specInOrg("org-1"), "api-b": specInOrg("org-1")}}
+	r := newIdPRegistry(gw)
+
+	idps, err := unmarshalIdPs([]byte(`[{
+		"client_idp_id": "idp-1",
+		"org_id": "org-1",
+		"issuer": "https://i1",
+		"base_policy_claims": ["pol", "pol2"],
+		"api_mappings": {"api-a": {}, "api-b": {}}
+	}]`))
+	require.NoError(t, err)
+
+	r.rebuild(idps)
+
+	for _, apiID := range []string{"api-a", "api-b"} {
+		bindings := r.BindingsForAPI(apiID)
+		require.Len(t, bindings, 1, apiID)
+		assert.Equal(t, []string{"pol", "pol2"}, bindings[0].BasePolicyClaims, apiID)
+	}
+
+	idps[0].BasePolicyClaims = nil
+	r.rebuild(idps)
+
+	bindings := r.BindingsForAPI("api-a")
+	require.Len(t, bindings, 1)
+	assert.Empty(t, bindings[0].BasePolicyClaims)
 }
 
 // rebuild is build-then-swap: a previous snapshot must be fully replaced.
@@ -1088,6 +1119,164 @@ func TestIdPRegistry_JWT_UnresolvableDefaultPolicy(t *testing.T) {
 	assert.Equal(t, fromAPIDefinition, fromRegistry)
 }
 
+func TestIdPRegistry_JWT_BasePolicyClaims(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	polA, polB, polC := registryDefaultsPolicy(ts), registryDefaultsPolicy(ts), registryDefaultsPolicy(ts)
+
+	testCases := []struct {
+		name         string
+		oas          bool
+		apiPolicy    string
+		apiClientID  string
+		apiDefaults  []string
+		idpClaims    []string
+		claims       jwt.MapClaims
+		wantCode     int
+		wantPolicies []string
+	}{
+		{
+			name:         "Tyk Classic API gets the policy in the IdP's claim",
+			idpClaims:    []string{"pol"},
+			claims:       jwt.MapClaims{"pol": polA},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polA},
+		},
+		{
+			name:         "Tyk OAS API gets the policy in the IdP's claim",
+			oas:          true,
+			idpClaims:    []string{"pol"},
+			claims:       jwt.MapClaims{"pol": polA},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polA},
+		},
+		{
+			name:         "the first listed claim the token holds is used",
+			idpClaims:    []string{"pol", "pol2"},
+			claims:       jwt.MapClaims{"pol2": polB},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polB},
+		},
+		{
+			name:         "an earlier listed claim wins over a later one",
+			idpClaims:    []string{"pol", "pol2"},
+			claims:       jwt.MapClaims{"pol": polA, "pol2": polB},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polA},
+		},
+		{
+			name:         "a token with none of the claims gets the default policies",
+			apiDefaults:  []string{polB},
+			idpClaims:    []string{"pol", "pol2"},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polB},
+		},
+		{
+			name:         "the API definition's policy claim wins over the IdP's",
+			apiPolicy:    "api_pol",
+			apiDefaults:  []string{polB},
+			idpClaims:    []string{"pol"},
+			claims:       jwt.MapClaims{"api_pol": polA, "pol": polC},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polA},
+		},
+		{
+			name:         "the IdP's claim is ignored when the API definition names its own",
+			apiPolicy:    "api_pol",
+			apiDefaults:  []string{polB},
+			idpClaims:    []string{"pol"},
+			claims:       jwt.MapClaims{"pol": polC},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polB},
+		},
+		{
+			name:         "the Tyk OAS API definition's policy claim wins over the IdP's",
+			oas:          true,
+			apiPolicy:    "api_pol",
+			apiDefaults:  []string{polB},
+			idpClaims:    []string{"pol"},
+			claims:       jwt.MapClaims{"pol": polC},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polB},
+		},
+		{
+			name:         "the IdP's claim is ignored when the API definition sets a client ID field",
+			apiClientID:  "azp",
+			apiDefaults:  []string{polB},
+			idpClaims:    []string{"pol"},
+			claims:       jwt.MapClaims{"pol": polC},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polB},
+		},
+		{
+			name:      "a claim naming no existing policy is refused",
+			idpClaims: []string{"pol"},
+			claims:    jwt.MapClaims{"pol": "no-such-policy"},
+			wantCode:  http.StatusForbidden,
+		},
+		{
+			name:         "an IdP without the list leaves policy claims unread",
+			apiDefaults:  []string{polB},
+			claims:       jwt.MapClaims{"pol": polA},
+			wantCode:     http.StatusOK,
+			wantPolicies: []string{polB},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			loadBasePolicyClaimsAPI(ts, tc.oas, tc.apiPolicy, tc.apiClientID, tc.apiDefaults)
+
+			idp := registryDefaultsIdP("idp-1", registryDefaultsIssuer, "", ScopeMapping{})
+			idp.BasePolicyClaims = tc.idpClaims
+			ts.Gw.idpRegistry.rebuild([]IdP{idp})
+
+			userID := uuid.New()
+
+			_, _ = ts.Run(t, test.TestCase{
+				Path:    registryDefaultsPath,
+				Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, userID, tc.claims)},
+				Code:    tc.wantCode,
+			})
+
+			if tc.wantPolicies != nil {
+				assert.Equal(t, tc.wantPolicies, sessionPolicyIDs(ts, userID))
+			}
+		})
+	}
+}
+
+func TestJWTMiddleware_BasePolicyIDFromBinding(t *testing.T) {
+	logger, hook := logrustest.NewNullLogger()
+	logger.SetLevel(logrus.DebugLevel)
+
+	mw := newTestJWTMiddleware("api-a")
+	mw.logger = logrus.NewEntry(logger)
+	binding := &Binding{IdPID: "idp-1", BasePolicyClaims: []string{"pol", "pol2"}}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+
+	policyID, found := mw.getBasePolicyID(r, jwt.MapClaims{"pol2": "pol-b"}, binding)
+	assert.True(t, found)
+	assert.Equal(t, "pol-b", policyID)
+	require.NotNil(t, hook.LastEntry())
+	assert.Equal(t, logrus.DebugLevel, hook.LastEntry().Level)
+	assert.Contains(t, hook.LastEntry().Message, "pol2")
+	assert.Contains(t, hook.LastEntry().Message, "idp-1")
+
+	_, found = mw.getBasePolicyID(r, jwt.MapClaims{}, binding)
+	assert.False(t, found)
+	assert.Contains(t, hook.LastEntry().Message, "[pol pol2]")
+	assert.Contains(t, hook.LastEntry().Message, "idp-1")
+
+	_, found = mw.getBasePolicyID(r, jwt.MapClaims{"pol": "pol-a"}, nil)
+	assert.False(t, found)
+
+	mw.Spec.JWTPolicyFieldName = "api_pol"
+	_, found = mw.getBasePolicyID(r, jwt.MapClaims{"pol": "pol-a"}, binding)
+	assert.False(t, found)
+}
+
 func registryDefaultsPolicy(ts *Test) string {
 	return ts.CreatePolicy(func(p *user.Policy) {
 		p.AccessRights = map[string]user.AccessDefinition{registryDefaultsAPIID: {APIName: registryDefaultsAPIID}}
@@ -1108,6 +1297,27 @@ func loadRegistryJWTAPI(ts *Test, apiDefaults []string, scopes apidef.ScopeClaim
 		spec.Scopes.JWT = scopes
 		spec.Proxy.ListenPath = registryDefaultsPath
 	})
+}
+
+func loadBasePolicyClaimsAPI(ts *Test, asOAS bool, policyClaim, clientIDField string, apiDefaults []string) {
+	spec := buildJWTTestAPI(registryDefaultsAPIID, asOAS, func(jwtConf *oas.JWT) {
+		jwtConf.Source = ""
+		jwtConf.DefaultPolicies = apiDefaults
+
+		if policyClaim != "" {
+			jwtConf.BasePolicyClaims = []string{policyClaim}
+		}
+	})
+	spec.Proxy.ListenPath = registryDefaultsPath
+
+	if !asOAS {
+		spec.JWTSource = ""
+		spec.JWTDefaultPolicies = apiDefaults
+		spec.JWTPolicyFieldName = policyClaim
+	}
+
+	spec.JWTClientIDBaseField = clientIDField
+	ts.Gw.LoadAPI(spec)
 }
 
 func registryDefaultsIdP(id, issuer, scopeClaimName string, mapping ScopeMapping) IdP {

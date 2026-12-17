@@ -714,7 +714,7 @@ func (k *JWTMiddleware) getPolicyIDFromToken(claims jwt.MapClaims) (string, bool
 	}
 }
 
-func (k *JWTMiddleware) getBasePolicyID(r *http.Request, claims jwt.MapClaims) (policyID string, found bool) {
+func (k *JWTMiddleware) getBasePolicyID(r *http.Request, claims jwt.MapClaims, binding *Binding) (policyID string, found bool) {
 	if k.Spec.JWTPolicyFieldName != "" {
 		policyID, found = k.getPolicyIDFromToken(claims)
 		return
@@ -741,7 +741,32 @@ func (k *JWTMiddleware) getBasePolicyID(r *http.Request, claims jwt.MapClaims) (
 		return pols[0], true
 	}
 
+	if binding == nil || len(binding.BasePolicyClaims) == 0 || k.apiNamesBasePolicyClaims() {
+		return
+	}
+
+	for _, claimField := range binding.BasePolicyClaims {
+		if policyID, found = getClaimValue(claims, claimField); found {
+			k.Logger().Debugf("Found policy in claim: %s, listed by client IdP %s", claimField, binding.IdPID)
+
+			return
+		}
+	}
+
+	k.Logger().Debugf("Could not identify a policy to apply to this token from client IdP %s fields: %v", binding.IdPID, binding.BasePolicyClaims)
+
 	return
+}
+
+// apiNamesBasePolicyClaims also checks the Tyk OAS list, which only reaches JWTPolicyFieldName once the API is normalised.
+func (k *JWTMiddleware) apiNamesBasePolicyClaims() bool {
+	if !k.Spec.IsOAS {
+		return false
+	}
+
+	jwtConfig := k.Spec.OAS.GetJWTConfiguration()
+
+	return jwtConfig != nil && len(jwtConfig.BasePolicyClaims) > 0
 }
 
 func (k *JWTMiddleware) getUserIdFromClaim(claims jwt.MapClaims) (string, error) {
@@ -924,7 +949,7 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 	binding := ctxGetMatchedBinding(r)
 	scopeMap := scopeToPolicyMapForRequest(k.Spec.GetScopeToPolicyMapping(), binding)
 	defaultPolicies := defaultPoliciesForRequest(k.Spec.JWTDefaultPolicies, binding)
-	claimsOnly := k.claimsOnlyMode(scopeMap, defaultPolicies)
+	claimsOnly := k.claimsOnlyMode(scopeMap, defaultPolicies, binding)
 
 	// Generate a virtual token
 	data := []byte(baseFieldData)
@@ -952,7 +977,7 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 		k.Logger().Debug("Key does not exist, creating")
 
 		// We need a base policy as a template, either get it from the token itself OR a proxy client ID within Tyk
-		basePolicyID, foundPolicy = k.getBasePolicyID(r, claims)
+		basePolicyID, foundPolicy = k.getBasePolicyID(r, claims, binding)
 		if !foundPolicy {
 			// Only use default policies if configured - scope mapping may provide policies later
 			if len(defaultPolicies) > 0 {
@@ -1006,7 +1031,7 @@ func (k *JWTMiddleware) processCentralisedJWT(r *http.Request, token *jwt.Token)
 		k.Logger().Debug("Policy applied to key")
 	} else {
 		// extract policy ID from JWT token
-		basePolicyID, foundPolicy = k.getBasePolicyID(r, claims)
+		basePolicyID, foundPolicy = k.getBasePolicyID(r, claims, binding)
 		if !foundPolicy {
 			if len(defaultPolicies) > 0 {
 				isDefaultPol = true
@@ -1243,11 +1268,12 @@ const claimsOnlySessionLifetime int64 = 3600
 // claimsOnlyMode reports whether custom claim validation alone decides access
 // for this request: a Tyk OAS API without any policy source (base policy claim,
 // client ID base field, default policies, scope claim, effective scope-to-policy
-// mapping) and with at least one custom claim rule that restricts access.
-func (k *JWTMiddleware) claimsOnlyMode(scopeMap map[string]string, defaultPolicies []string) bool {
+// mapping, base policy claims of the matched registry binding) and with at least
+// one custom claim rule that restricts access.
+func (k *JWTMiddleware) claimsOnlyMode(scopeMap map[string]string, defaultPolicies []string, binding *Binding) bool {
 	if !k.Spec.IsOAS || len(scopeMap) > 0 || len(defaultPolicies) > 0 ||
 		k.Spec.JWTPolicyFieldName != "" || k.Spec.JWTClientIDBaseField != "" ||
-		k.Spec.GetScopeClaimName() != "" {
+		k.Spec.GetScopeClaimName() != "" || (binding != nil && len(binding.BasePolicyClaims) > 0) {
 		return false
 	}
 

@@ -144,6 +144,7 @@ func TestJWTClaimsOnly_Detection(t *testing.T) {
 		classic   bool
 		configure func(jwtConf *oas.JWT)
 		scopeMap  map[string]string
+		binding   *Binding
 		expected  bool
 	}{
 		{
@@ -253,6 +254,11 @@ func TestJWTClaimsOnly_Detection(t *testing.T) {
 			scopeMap:  map[string]string{"read": "pol"},
 		},
 		{
+			name:      "base policy claims from a registry binding",
+			configure: func(c *oas.JWT) { c.CustomClaimValidation = restricting },
+			binding:   &Binding{BasePolicyClaims: []string{"pol"}},
+		},
+		{
 			name:    "classic API",
 			classic: true,
 		},
@@ -268,7 +274,7 @@ func TestJWTClaimsOnly_Detection(t *testing.T) {
 				scopeMap = scopeToPolicyMapForRequest(spec.GetScopeToPolicyMapping(), nil)
 			}
 
-			assert.Equal(t, tc.expected, mw.claimsOnlyMode(scopeMap, spec.JWTDefaultPolicies))
+			assert.Equal(t, tc.expected, mw.claimsOnlyMode(scopeMap, spec.JWTDefaultPolicies, tc.binding))
 		})
 	}
 
@@ -277,7 +283,7 @@ func TestJWTClaimsOnly_Detection(t *testing.T) {
 		spec.IsOAS = false
 		mw := &JWTMiddleware{BaseMiddleware: &BaseMiddleware{Spec: spec}}
 
-		assert.False(t, mw.claimsOnlyMode(nil, spec.JWTDefaultPolicies))
+		assert.False(t, mw.claimsOnlyMode(nil, spec.JWTDefaultPolicies, nil))
 	})
 }
 
@@ -741,6 +747,38 @@ func TestJWTClaimsOnly_RegistryDefaultPoliciesNotClaimsOnly(t *testing.T) {
 		Path: registryDefaultsPath,
 		Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, userID,
 			jwt.MapClaims{"client_id": "trusted-client"})},
+		Code: http.StatusOK,
+	})
+
+	assert.Equal(t, []string{polA}, sessionPolicyIDs(ts, userID))
+
+	_, claimsOnlySession := ts.storedSession(ts.claimsOnlySessionID(registryDefaultsAPIID, userID))
+	assert.False(t, claimsOnlySession)
+}
+
+func TestJWTClaimsOnly_RegistryBasePolicyClaimsNotClaimsOnly(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	polA := registryDefaultsPolicy(ts)
+
+	spec := buildJWTTestAPI(registryDefaultsAPIID, true, func(jwtConf *oas.JWT) {
+		jwtConf.Source = ""
+		jwtConf.CustomClaimValidation = blockingClaimRule("trusted-client")
+	})
+	spec.Proxy.ListenPath = registryDefaultsPath
+	ts.Gw.LoadAPI(spec)
+
+	idp := registryDefaultsIdP("idp-1", registryDefaultsIssuer, "", ScopeMapping{})
+	idp.BasePolicyClaims = []string{"pol"}
+	ts.Gw.idpRegistry.rebuild([]IdP{idp})
+
+	userID := uuid.New()
+
+	_, _ = ts.Run(t, test.TestCase{
+		Path: registryDefaultsPath,
+		Headers: map[string]string{"authorization": registryDefaultsToken(registryDefaultsIssuer, userID,
+			jwt.MapClaims{"client_id": "trusted-client", "pol": polA})},
 		Code: http.StatusOK,
 	})
 
