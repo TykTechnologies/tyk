@@ -570,6 +570,7 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error
 
 	destPath := gw.getBundleDestPath(spec)
 	var existingErr error
+	var fallback *Bundle
 	defer func() {
 		if err != nil && existingErr != nil {
 			err = errors.Join(existingErr, err)
@@ -588,7 +589,7 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error
 			Gw:   gw,
 		}
 
-		err = gw.verifyPublishedBundle(bundleFs, &bundle, spec.CustomMiddlewareBundle)
+		fallback, err = gw.checkExistingBundle(bundleFs, &bundle, spec.CustomMiddlewareBundle)
 		if err == nil {
 			log.WithFields(logrus.Fields{
 				"prefix": "main",
@@ -612,17 +613,17 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error
 
 	bundle, err := gw.FetchBundle(bundleFs, spec)
 	if err != nil {
-		return bundleError(spec, err, "Couldn't fetch bundle")
+		return useFallbackBundle(fallback, bundleError(spec, err, "Couldn't fetch bundle"))
 	}
 
 	tmpPath, err := stageBundleDir(spec, bundleFs, destPath)
 	if err != nil {
-		return bundleError(spec, err, "Couldn't create bundle directory")
+		return useFallbackBundle(fallback, bundleError(spec, err, "Couldn't create bundle directory"))
 	}
 	defer removeBundleDir(spec, bundleFs, tmpPath)
 
 	if err := saveBundle(bundleFs, &bundle, tmpPath, spec); err != nil {
-		return bundleError(spec, err, "Couldn't save bundle")
+		return useFallbackBundle(fallback, bundleError(spec, err, "Couldn't save bundle"))
 	}
 
 	log.WithFields(logrus.Fields{
@@ -633,7 +634,7 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error
 
 	if err := loadBundleManifest(bundleFs, &bundle, spec, false, false); err != nil {
 		bundleError(spec, err, "Couldn't load bundle")
-		return err
+		return useFallbackBundle(fallback, err)
 	}
 
 	replace := existingErr != nil && !gw.bundleDirUsable(bundleFs, spec, destPath, spec.CustomMiddlewareBundle)
@@ -682,6 +683,7 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 
 	loaded := false
 	var existingErr error
+	var fallback *Bundle
 	defer func() {
 		if err != nil && existingErr != nil {
 			err = errors.Join(existingErr, err)
@@ -693,11 +695,12 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 			"prefix": "main",
 		}).Info("Loading existing bundle: ", bundleName)
 
-		if err := gw.verifyPublishedBundle(bundleFs, &bundle, bundleName); err != nil {
+		fallback, err = gw.checkExistingBundle(bundleFs, &bundle, bundleName)
+		if err == nil {
+			loaded = true
+		} else {
 			warnUnusableBundle(bundleName, err)
 			existingErr = fmt.Errorf("%s: %w", fmt.Sprintf("Couldn't load bundle %q", bundleName), err)
-		} else {
-			loaded = true
 		}
 	}
 
@@ -708,22 +711,22 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 
 		fetched, err := gw.FetchBundleByName(bundleFs, spec, bundleName)
 		if err != nil {
-			return bundleError(spec, err, fmt.Sprintf("Couldn't fetch bundle %q", bundleName))
+			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't fetch bundle %q", bundleName)))
 		}
 
 		tmpPath, err := stageBundleDir(spec, bundleFs, destPath)
 		if err != nil {
-			return bundleError(spec, err, fmt.Sprintf("Couldn't create bundle directory for %q", bundleName))
+			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't create bundle directory for %q", bundleName)))
 		}
 		defer removeBundleDir(spec, bundleFs, tmpPath)
 
 		fetched.Path = tmpPath
 		if err := saveBundle(bundleFs, &fetched, tmpPath, spec); err != nil {
-			return bundleError(spec, err, fmt.Sprintf("Couldn't save bundle %q", bundleName))
+			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't save bundle %q", bundleName)))
 		}
 
 		if err := loadBundleManifestNamed(bundleFs, &fetched, bundleName, false, false); err != nil {
-			return bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName))
+			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName)))
 		}
 
 		replace := existingErr != nil && !gw.bundleDirUsable(bundleFs, spec, destPath, bundleName)
@@ -745,6 +748,11 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 		}
 	}
 
+	return mergeLoadedBundle(spec, &bundle, subdir, bundleName)
+}
+
+// mergeLoadedBundle merges a loaded bundle's manifest into spec.CustomMiddleware.
+func mergeLoadedBundle(spec *APISpec, bundle *Bundle, subdir, bundleName string) error {
 	if err := mergeBundleManifest(spec, &bundle.Manifest, subdir, bundleName); err != nil {
 		return bundleError(spec, err, fmt.Sprintf("Couldn't merge bundle %q", bundleName))
 	}
@@ -754,6 +762,25 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 	}).Info("----> Merged bundle into spec: ", bundleName)
 
 	return nil
+}
+
+// useFallbackBundle adds the kept existing bundle to its spec in place of a failed refetch; without one it returns err.
+func useFallbackBundle(fallback *Bundle, err error) error {
+	if fallback == nil {
+		return err
+	}
+	warnIncompleteBundle(fallback.Name, err)
+	fallback.AddToSpec()
+	return nil
+}
+
+// mergeFallbackBundle merges the kept existing bundle in place of a failed refetch; without one it returns err.
+func mergeFallbackBundle(spec *APISpec, fallback *Bundle, subdir string, err error) error {
+	if fallback == nil {
+		return err
+	}
+	warnIncompleteBundle(fallback.Name, err)
+	return mergeLoadedBundle(spec, fallback, subdir, fallback.Name)
 }
 
 // loadBundleManifestNamed mirrors loadBundleManifest but uses the supplied
@@ -805,10 +832,44 @@ func (gw *Gateway) verifyPublishedBundle(bundleFs afero.Fs, bundle *Bundle, bund
 	}
 	for _, f := range bundle.Manifest.FileList {
 		if _, err := bundleFs.Stat(filepath.Join(bundle.Path, f)); err != nil {
-			return err
+			return &bundleFileMissingError{err: err}
 		}
 	}
 	return nil
+}
+
+// checkExistingBundle verifies a published bundle dir; a nil error means use it as is. On error, a non-nil
+// fallback is the existing bundle, usable only if the refetch fails before publishing.
+func (gw *Gateway) checkExistingBundle(bundleFs afero.Fs, b *Bundle, bundleName string) (fallback *Bundle, err error) {
+	err = gw.verifyPublishedBundle(bundleFs, b, bundleName)
+	switch {
+	case err == nil || !isBundleFileMissing(err):
+		return nil, err
+	case !gw.GetConfig().EnableBundleDownloader:
+		warnIncompleteBundle(bundleName, err)
+		return nil, nil
+	default:
+		kept := *b
+		return &kept, err
+	}
+}
+
+// bundleFileMissingError reports a file_list entry missing from a bundle whose manifest loaded.
+type bundleFileMissingError struct{ err error }
+
+func (e *bundleFileMissingError) Error() string { return e.err.Error() }
+
+func (e *bundleFileMissingError) Unwrap() error { return e.err }
+
+func isBundleFileMissing(err error) bool {
+	var missing *bundleFileMissingError
+	return errors.As(err, &missing)
+}
+
+func warnIncompleteBundle(bundleName string, err error) {
+	log.WithFields(logrus.Fields{
+		"prefix": "main",
+	}).WithError(err).Warning("Published bundle has missing files and could not be fetched again, using it as is: ", bundleName)
 }
 
 // bundleDirUsable re-checks dest before it is replaced, so a bundle another gateway published there meanwhile is kept.
