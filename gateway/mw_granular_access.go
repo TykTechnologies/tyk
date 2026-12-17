@@ -46,7 +46,7 @@ func (m *GranularAccessMiddleware) ProcessRequest(w http.ResponseWriter, r *http
 
 	if isPrefixMatch {
 		urlPaths := []string{
-			m.Spec.StripListenPath(r.URL.Path),
+			m.Spec.stripListenPathFor(r, r.URL.Path),
 			r.URL.Path,
 		}
 

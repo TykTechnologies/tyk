@@ -220,21 +220,39 @@ func oauth2PRMWellKnownPath(spec *APISpec, prm *oas.OAuth2PRM) string {
 	return path.Join(spec.Proxy.ListenPath, prm.GetWellKnownPath())
 }
 
-// prmMetadataURL returns the absolute URL of the PRM document this API
-// publishes — the new oauth2.protectedResourceMetadata location when
-// configured (it wins), otherwise the deprecated top-level block, or ""
-// when neither is configured. Used to fill the RFC 9728 §5.1
-// `resource_metadata` parameter on Bearer challenges.
-func prmMetadataURL(r *http.Request, spec *APISpec) string {
+// prmDocumentPath returns the path of the PRM document this API publishes,
+// and false when it publishes none. The new oauth2.protectedResourceMetadata
+// location wins when configured, otherwise the deprecated top-level block.
+//
+// An API-to-MCP proxy publishes only a static document: a mirrored one is the
+// upstream MCP server's, and an API-to-MCP proxy has no upstream MCP server.
+// Advertising and serving both go through here, so a challenge never points
+// at a URL the Gateway refuses.
+func prmDocumentPath(spec *APISpec) (string, bool) {
 	if spec == nil {
-		return ""
+		return "", false
 	}
 	var wellKnown string
+	var mirrored bool
 	if _, prm := spec.GetOAuth2PRMConfig(); prm != nil {
-		wellKnown = oauth2PRMWellKnownPath(spec, prm)
+		wellKnown, mirrored = oauth2PRMWellKnownPath(spec, prm), prm.IsMirrorMode(spec.IsMCPManaged())
 	} else if prm := spec.GetPRMConfig(); prm != nil {
-		wellKnown = prmWellKnownPath(spec, prm)
+		wellKnown, mirrored = prmWellKnownPath(spec, prm), prm.IsMirrorMode(spec.IsMCPManaged())
 	} else {
+		return "", false
+	}
+	if mirrored && spec.IsPairedMCPAdapterProxy() {
+		return "", false
+	}
+	return wellKnown, true
+}
+
+// prmMetadataURL returns the absolute URL of the PRM document this API
+// publishes (see prmDocumentPath), or "" when it publishes none. Used to fill
+// the RFC 9728 §5.1 `resource_metadata` parameter on Bearer challenges.
+func prmMetadataURL(r *http.Request, spec *APISpec) string {
+	wellKnown, ok := prmDocumentPath(spec)
+	if !ok {
 		return ""
 	}
 	return advertisedOriginForSpec(r, spec) + wellKnown
