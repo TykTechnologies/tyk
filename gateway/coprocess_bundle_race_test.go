@@ -226,6 +226,80 @@ func testBundleRaceInterruptedSaveRecovers(t *testing.T) {
 	})
 }
 
+// Pins pre-TT-14782 behaviour: an existing dir with a loadable unsigned manifest loads even if a file_list entry is missing and no refetch is possible.
+func TestBundleExistingDirMissingFileKeepsLegacyBehaviour(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+	failingURL := serveFailingBundleServer(t)
+
+	writeBrokenDir := func(t *testing.T, fs afero.Fs, dest string) {
+		t.Helper()
+		require.NoError(t, fs.MkdirAll(dest, 0700))
+		require.NoError(t, afero.WriteFile(fs, filepath.Join(dest, "manifest.json"), b.manifest, 0600))
+		require.NoError(t, afero.WriteFile(fs, filepath.Join(dest, "middleware.js"), b.files["middleware.js"], 0600))
+	}
+
+	for _, tc := range []struct {
+		name       string
+		bundle     string
+		downloader bool
+		wantPre    int
+	}{
+		{"single bundle, downloader disabled", "race-bundle.zip", false, 1},
+		{"single bundle, bundle server fails", "race-bundle.zip", true, 1},
+		{"multi bundle, downloader disabled", "race-a.zip,race-b.zip", false, 2},
+		{"multi bundle, bundle server fails", "race-a.zip,race-b.zip", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := newRaceGatewayDownloader(t, t.TempDir(), failingURL, tc.downloader)
+			spec := raceSpec(tc.bundle)
+			fs := afero.NewOsFs()
+
+			names := parseBundleNames(tc.bundle)
+			if len(names) == 1 {
+				writeBrokenDir(t, fs, gw.getBundleDestPath(spec))
+			} else {
+				for _, name := range names {
+					writeBrokenDir(t, fs, filepath.Join(gw.getBundleDestPath(spec), bundleSubdirName(name)))
+				}
+			}
+
+			require.NoError(t, gw.loadBundleWithFs(spec, fs))
+			assert.Len(t, spec.CustomMiddleware.Pre, tc.wantPre)
+		})
+	}
+
+	// Pins that a single-bundle dir without a manifest still fails when it cannot be refetched.
+	t.Run("single bundle, no manifest, downloader disabled", func(t *testing.T) {
+		gw := newRaceGatewayDownloader(t, t.TempDir(), failingURL, false)
+		spec := raceSpec("race-bundle.zip")
+		fs := afero.NewOsFs()
+
+		dest := gw.getBundleDestPath(spec)
+		require.NoError(t, fs.MkdirAll(dest, 0700))
+		require.NoError(t, afero.WriteFile(fs, filepath.Join(dest, "middleware.js"), b.files["middleware.js"], 0600))
+
+		assert.Error(t, gw.loadBundleWithFs(spec, fs))
+	})
+}
+
+func newRaceGatewayDownloader(t *testing.T, middlewarePath, bundleBaseURL string, enabled bool) *Gateway {
+	t.Helper()
+	gw := newRaceGateway(t, middlewarePath, bundleBaseURL)
+	conf := gw.GetConfig()
+	conf.EnableBundleDownloader = enabled
+	gw.SetConfig(conf)
+	return gw
+}
+
+func serveFailingBundleServer(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "bundle gone", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/"
+}
+
 func TestMultiBundleNameCannotEscape(t *testing.T) {
 	b := buildRaceBundle(t, 1<<10)
 	baseURL := serveRaceBundle(t, b)
