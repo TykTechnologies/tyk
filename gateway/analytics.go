@@ -2,7 +2,7 @@ package gateway
 
 import (
 	"fmt"
-	mathRand "math/rand"
+	mathrand "math/rand"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,7 +78,10 @@ func (r *RedisAnalyticsHandler) Init() {
 	r.workerBufferSize = recordsBufferSize / uint64(ps)
 	log.WithField("workerBufferSize", r.workerBufferSize).Debug("Analytics pool worker buffer size")
 	r.enableMultipleAnalyticsKeys = r.globalConf.AnalyticsConfig.EnableMultipleAnalyticsKeys
-	r.analyticsSerializer = serializer.NewAnalyticsSerializer(r.globalConf.AnalyticsConfig.SerializerType)
+	r.analyticsSerializer = serializer.NewAnalyticsSerializer(
+		r.globalConf.AnalyticsConfig.SerializerType,
+		serializer.WithLogger(log.AsLogrus()),
+	)
 
 	r.Start()
 }
@@ -100,7 +103,9 @@ func (r *RedisAnalyticsHandler) Stop() {
 
 	// close channel to stop workers
 	r.mu.Lock()
-	close(r.recordsChan)
+	if r.recordsChan != nil {
+		close(r.recordsChan)
+	}
 	r.mu.Unlock()
 
 	// wait for all workers to be done
@@ -141,14 +146,14 @@ func (r *RedisAnalyticsHandler) recordWorker() {
 	// this is buffer to send one pipelined command to redis
 	// use r.recordsBufferSize as cap to reduce slice re-allocations
 	recordsBuffer := make([][]byte, 0, r.workerBufferSize)
-	mathRand.Seed(time.Now().Unix())
+	mathrand.Seed(time.Now().Unix())
 
 	// read records from channel and process
 	lastSentTs := time.Now()
 	for {
 		analyticKey := analyticsKeyName
 		if r.enableMultipleAnalyticsKeys {
-			suffix := mathRand.Intn(10)
+			suffix := mathrand.Intn(10)
 			analyticKey = fmt.Sprintf("%v_%v", analyticKey, suffix)
 		}
 		serliazerSuffix := r.analyticsSerializer.GetSuffix()
@@ -204,6 +209,9 @@ func (r *RedisAnalyticsHandler) recordWorker() {
 			}
 			if !strings.HasPrefix(record.RawPath, "/") {
 				record.RawPath = "/" + record.RawPath
+			}
+			if record.OriginalPath != "" && !strings.HasPrefix(record.OriginalPath, "/") {
+				record.OriginalPath = "/" + record.OriginalPath
 			}
 
 			if encoded, err := r.analyticsSerializer.Encode(record); err != nil {

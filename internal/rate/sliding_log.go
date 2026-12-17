@@ -2,35 +2,61 @@ package rate
 
 import (
 	"context"
+	"embed"
 	"errors"
+	"fmt"
+	"io"
 	"strconv"
 	"time"
 
+	"github.com/samber/lo"
+	"github.com/sirupsen/logrus"
+
+	"github.com/TykTechnologies/tyk/internal/rate/model"
 	"github.com/TykTechnologies/tyk/internal/redis"
+)
+
+//go:embed scripts/*.lua
+var fs embed.FS
+
+func mustScript(path string) *redis.Script {
+	return redis.NewScript(string(lo.Must(fs.ReadFile(path))))
+}
+
+var (
+	slidingLogAdd = mustScript("scripts/sliding_log_add.lua")
 )
 
 // SlidingLog implements sliding log storage in redis.
 type SlidingLog struct {
-	conn     redis.UniversalClient
-	pipeline bool
+	conn   redis.UniversalClient
+	logger logrus.FieldLogger
 
-	// PipelineFn is exposed for black box tests in the same package.
-	PipelineFn func(context.Context, func(redis.Pipeliner) error) error
+	// smoothingFn will evaluate the current rate and must return true if
+	// the request should be blocked. It's required.
+	smoothingFn SmoothingFn
 }
 
-// RedisClientProvider is a hidden storage API, providing us with a redis.UniversalClient.
-type RedisClientProvider interface {
-	// Client returns the redis.UniversalClient or an error if not available.
-	Client() (redis.UniversalClient, error)
+// Option configures a SlidingLog.
+type Option func(*SlidingLog)
+
+// WithLogger sets the logger. By default nothing is logged.
+func WithLogger(logger logrus.FieldLogger) Option {
+	return func(r *SlidingLog) {
+		r.logger = logger
+	}
 }
 
 // ErrRedisClientProvider is returned if NewSlidingLog isn't passed a valid RedisClientProvider parameter.
-var ErrRedisClientProvider = errors.New("Client doesn't implement RedisClientProvider")
+var (
+	ErrRedisClientProvider = errors.New("client doesn't implement RedisClientProvider")
+	ErrUnexpectedResponse  = errors.New("unexpected response")
+)
 
 // NewSlidingLog creates a new SlidingLog instance with a storage.Handler. In case
 // the storage is offline, it's expected to return nil and an error to handle.
-func NewSlidingLog(client interface{}, pipeline bool) (*SlidingLog, error) {
-	cluster, ok := client.(RedisClientProvider)
+func NewSlidingLog(client any, smoothingFn SmoothingFn, opts ...Option) (*SlidingLog, error) {
+	cluster, ok := client.(model.RedisClientProvider)
 	if !ok {
 		return nil, ErrRedisClientProvider
 	}
@@ -40,132 +66,133 @@ func NewSlidingLog(client interface{}, pipeline bool) (*SlidingLog, error) {
 		return nil, err
 	}
 
-	return NewSlidingLogRedis(conn, pipeline), nil
+	return NewSlidingLogRedis(conn, smoothingFn, opts...), nil
 }
 
 // NewSlidingLogRedis creates a new SlidingLog instance with a redis.UniversalClient.
-func NewSlidingLogRedis(conn redis.UniversalClient, pipeline bool) *SlidingLog {
-	return &SlidingLog{
-		conn:     conn,
-		pipeline: pipeline,
+func NewSlidingLogRedis(conn redis.UniversalClient, smoothingFn SmoothingFn, opts ...Option) *SlidingLog {
+	r := &SlidingLog{
+		conn:        conn,
+		logger:      defaultLogger,
+		smoothingFn: smoothingFn,
 	}
+
+	for _, opt := range opts {
+		opt(r)
+	}
+
+	return r
 }
 
-// ExecPipeline will run a pipeline function in a pipeline or transaction.
-func (r *SlidingLog) ExecPipeline(ctx context.Context, pipeFn func(redis.Pipeliner) error) error {
-	if r.PipelineFn != nil {
-		return r.PipelineFn(ctx, pipeFn)
+// Do returns the window stats, whether the request should be blocked, and an error.
+// On error the request is blocked: no rate limit can be enforced without storage.
+func (r *SlidingLog) Do(ctx context.Context, key string, maxAllowed, per int64) (Stats, bool, error) {
+	stats, err := r.invokeSlidingLogAdd(ctx, key, maxAllowed, per)
+
+	if err != nil {
+		return NewEmptyStats(), true, err
 	}
 
-	return r.execPipeline(ctx, pipeFn)
+	return stats, r.smoothingFn(ctx, key, int64(stats.Count), maxAllowed), err
 }
 
-func (r *SlidingLog) execPipeline(ctx context.Context, pipeFn func(redis.Pipeliner) error) error {
-	if r.pipeline {
-		_, err := r.conn.Pipelined(ctx, pipeFn)
-		return err
+// invokeSlidingLogAdd records a hit and returns the window occupation before it.
+// Time comes from the redis server, so gateways with skewed clocks agree on the window.
+func (r *SlidingLog) invokeSlidingLogAdd(ctx context.Context, key string, maxAllowed, per int64) (Stats, error) {
+	res, err := slidingLogAdd.Run(ctx, r.conn, []string{key}, maxAllowed, per).Slice()
+	if err != nil {
+		return NewEmptyStats(), err
 	}
 
-	_, err := r.conn.TxPipelined(ctx, pipeFn)
-	return err
+	return r.statsFromReply(res, key, maxAllowed, per)
 }
 
-// SetCount returns the number of items in the current sliding log window, before adding a new item.
-// The sliding log is trimmed removing older items, and a `per` seconds expiration is set on the complete log.
-func (r *SlidingLog) SetCount(ctx context.Context, now time.Time, keyName string, per int64) (int64, error) {
-	onePeriodAgo := now.Add(time.Duration(-1*per) * time.Second)
-
-	var res *redis.IntCmd
-
-	pipeFn := func(pipe redis.Pipeliner) error {
-		pipe.ZRemRangeByScore(ctx, keyName, "-inf", strconv.Itoa(int(onePeriodAgo.UnixNano())))
-		res = pipe.ZCard(ctx, keyName)
-
-		element := redis.Z{
-			Score:  float64(now.UnixNano()),
-			Member: strconv.Itoa(int(now.UnixNano())),
-		}
-
-		pipe.ZAdd(ctx, keyName, element)
-		pipe.Expire(ctx, keyName, time.Duration(per)*time.Second)
-
-		return nil
-	}
-
-	if err := r.ExecPipeline(ctx, pipeFn); err != nil {
-		return 0, err
-	}
-
-	return res.Result()
+// slidingLogAddReply is the result of sliding_log_add.lua.
+type slidingLogAddReply struct {
+	count        int64
+	remaining    int64
+	earliestNano int64
+	nowNano      int64
+	collisions   int64
 }
 
-// GetCount returns the number of items in the current sliding log window.
-// The sliding log is trimmed removing older items.
-func (r *SlidingLog) GetCount(ctx context.Context, now time.Time, keyName string, per int64) (int64, error) {
-	onePeriodAgo := now.Add(time.Duration(-1*per) * time.Second)
-
-	var res *redis.IntCmd
-
-	pipeFn := func(pipe redis.Pipeliner) error {
-		pipe.ZRemRangeByScore(ctx, keyName, "-inf", strconv.Itoa(int(onePeriodAgo.UnixNano())))
-		res = pipe.ZCard(ctx, keyName)
-
-		return nil
+func parseSlidingLogAddReply(res []any) (slidingLogAddReply, error) {
+	if len(res) != 5 {
+		return slidingLogAddReply{}, fmt.Errorf("%w: %d fields", ErrUnexpectedResponse, len(res))
 	}
 
-	if err := r.ExecPipeline(ctx, pipeFn); err != nil {
-		return 0, err
-	}
+	var reply slidingLogAddReply
+	var errs [5]error
 
-	return res.Result()
+	reply.count, errs[0] = intField(res, 0)
+	reply.remaining, errs[1] = intField(res, 1)
+	reply.earliestNano, errs[2] = nanoField(res, 2)
+	reply.nowNano, errs[3] = nanoField(res, 3)
+	reply.collisions, errs[4] = intField(res, 4)
+
+	return reply, errors.Join(errs[:]...)
 }
 
-// Set returns the items in the current sliding log window, before adding a new item.
-// The sliding log is trimmed removing older items, and a `per` seconds expiration is set on the complete log.
-func (r *SlidingLog) Set(ctx context.Context, now time.Time, keyName string, per int64) ([]string, error) {
-	onePeriodAgo := now.Add(time.Duration(-1*per) * time.Second)
-
-	var res *redis.StringSliceCmd
-
-	pipeFn := func(pipe redis.Pipeliner) error {
-		pipe.ZRemRangeByScore(ctx, keyName, "-inf", strconv.Itoa(int(onePeriodAgo.UnixNano())))
-		res = pipe.ZRange(ctx, keyName, 0, -1)
-
-		element := redis.Z{
-			Score:  float64(now.UnixNano()),
-			Member: strconv.Itoa(int(now.UnixNano())),
-		}
-
-		pipe.ZAdd(ctx, keyName, element)
-		pipe.Expire(ctx, keyName, time.Duration(per)*time.Second)
-
-		return nil
+func intField(res []any, i int) (int64, error) {
+	v, ok := res[i].(int64)
+	if !ok {
+		return 0, fmt.Errorf("%w: field %d is %T", ErrUnexpectedResponse, i, res[i])
 	}
 
-	if err := r.ExecPipeline(ctx, pipeFn); err != nil {
-		return nil, err
-	}
-
-	return res.Result()
+	return v, nil
 }
 
-// Get returns the items in the current sliding log window.
-// The sliding log is trimmed removing older items.
-func (r *SlidingLog) Get(ctx context.Context, now time.Time, keyName string, per int64) ([]string, error) {
-	onePeriodAgo := now.Add(time.Duration(-1*per) * time.Second)
-
-	var res *redis.StringSliceCmd
-
-	pipeFn := func(pipe redis.Pipeliner) error {
-		pipe.ZRemRangeByScore(ctx, keyName, "-inf", strconv.Itoa(int(onePeriodAgo.UnixNano())))
-		res = pipe.ZRange(ctx, keyName, 0, -1)
-
-		return nil
+func nanoField(res []any, i int) (int64, error) {
+	str, ok := res[i].(string)
+	if !ok {
+		return 0, fmt.Errorf("%w: field %d is %T", ErrUnexpectedResponse, i, res[i])
 	}
 
-	if err := r.ExecPipeline(ctx, pipeFn); err != nil {
-		return nil, err
+	v, err := strconv.ParseInt(str, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: field %d: %w", ErrUnexpectedResponse, i, err)
 	}
 
-	return res.Result()
+	return v, nil
+}
+
+// statsFromReply turns the result of sliding_log_add.lua into Stats.
+func (r *SlidingLog) statsFromReply(res []any, key string, maxAllowed, per int64) (Stats, error) {
+	reply, err := parseSlidingLogAddReply(res)
+	if err != nil {
+		return NewEmptyStats(), err
+	}
+
+	if reply.collisions > 0 {
+		r.logger.
+			WithField("key", key).
+			WithField("collisions", reply.collisions).
+			Debug("sliding log: hits in the same microsecond")
+	}
+
+	var reset time.Duration
+	if reply.remaining == 0 {
+		reset = time.Duration(reply.earliestNano + per*int64(time.Second) - reply.nowNano)
+	}
+
+	if reset < 0 {
+		reset = 0
+	}
+
+	return Stats{
+		Count:     int(reply.count),
+		Remaining: int(reply.remaining),
+		Limit:     int(maxAllowed),
+		Reset:     reset,
+	}, nil
+}
+
+// defaultLogger is shared by every SlidingLog built without WithLogger;
+// NewSlidingLogRedis runs per request, so it must not allocate a logger.
+var defaultLogger = discardLogger()
+
+func discardLogger() logrus.FieldLogger {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	return logger
 }

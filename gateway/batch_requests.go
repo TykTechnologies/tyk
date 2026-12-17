@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/TykTechnologies/tyk/internal/crypto"
 )
 
 // RequestDefinition defines a batch request
@@ -40,7 +42,7 @@ type BatchRequestHandler struct {
 
 // doRequest will make the same request but return a BatchReplyUnit
 func (b *BatchRequestHandler) doRequest(req *http.Request, relURL string) BatchReplyUnit {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
+	tr := &http.Transport{TLSClientConfig: crypto.ClientTLSDefaults(&tls.Config{})}
 
 	if cert := b.Gw.getUpstreamCertificate(req.Host, b.API); cert != nil {
 		tr.TLSClientConfig.Certificates = []tls.Certificate{*cert}
@@ -182,13 +184,13 @@ func (b *BatchRequestHandler) ManualBatchRequest(requestObject []byte) ([]byte, 
 	// Decode request
 	var batchRequest BatchRequestStructure
 	if err := json.Unmarshal(requestObject, &batchRequest); err != nil {
-		return nil, fmt.Errorf("Could not decode batch request, decoding failed: %v", err)
+		return nil, fmt.Errorf("could not decode batch request, decoding failed: %w", err)
 	}
 
 	// Construct the unsafe requests
 	requestSet, err := b.ConstructRequests(batchRequest, true)
 	if err != nil {
-		return nil, fmt.Errorf("Batch request creation failed , request structure malformed: %v", err)
+		return nil, fmt.Errorf("batch request creation failed , request structure malformed: %w", err)
 	}
 
 	// Run requests and collate responses
@@ -197,7 +199,7 @@ func (b *BatchRequestHandler) ManualBatchRequest(requestObject []byte) ([]byte, 
 	// Encode responses
 	replyMessage, err := json.Marshal(&replySet)
 	if err != nil {
-		return nil, fmt.Errorf("Couldn't encode response to string: %v", err)
+		return nil, fmt.Errorf("couldn't encode response to string: %w", err)
 	}
 
 	return replyMessage, nil

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -12,7 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
-	mathRand "math/rand"
+	mathrand "math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -26,31 +27,33 @@ import (
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/TykTechnologies/tyk/apidef/oas"
-
-	"github.com/TykTechnologies/tyk/rpc"
-
 	"github.com/golang-jwt/jwt/v4"
-
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
-
-	"github.com/TykTechnologies/tyk/internal/httputil"
-	"github.com/TykTechnologies/tyk/internal/otel"
-	"github.com/TykTechnologies/tyk/internal/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/TykTechnologies/graphql-go-tools/pkg/execution/datasource"
 	"github.com/TykTechnologies/graphql-go-tools/pkg/graphql"
+	kvlib "github.com/TykTechnologies/storage/kv"
+	kvregistry "github.com/TykTechnologies/storage/kv/registry"
+	kvresolver "github.com/TykTechnologies/storage/kv/resolver"
 
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/cli"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/httputil"
+	"github.com/TykTechnologies/tyk/internal/model"
+	"github.com/TykTechnologies/tyk/internal/reflect"
+	"github.com/TykTechnologies/tyk/internal/uuid"
+	"github.com/TykTechnologies/tyk/rpc"
 	"github.com/TykTechnologies/tyk/storage"
-	_ "github.com/TykTechnologies/tyk/templates" // Don't delete
 	"github.com/TykTechnologies/tyk/test"
-	_ "github.com/TykTechnologies/tyk/testdata" // Don't delete
 	"github.com/TykTechnologies/tyk/user"
+
+	_ "github.com/TykTechnologies/tyk/templates" // Don't delete
+	_ "github.com/TykTechnologies/tyk/testdata"  // Don't delete
 )
 
 const jsonContentType = "application/json"
@@ -62,7 +65,6 @@ var (
 	// Used to store the test bundles:
 	testMiddlewarePath, _ = ioutil.TempDir("", "tyk-middleware-path")
 
-	defaultTestConfig config.Config
 	EnableTestDNSMock = false
 	MockHandle        *test.DnsMockHandle
 )
@@ -175,6 +177,7 @@ func (r *ReloadMachinery) Queued() bool {
 // EnsureQueued this will block until any queue happens. It will timeout after
 // 100ms
 func (r *ReloadMachinery) EnsureQueued(t *testing.T) {
+	t.Helper()
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 
@@ -198,6 +201,8 @@ func (r *ReloadMachinery) EnsureQueued(t *testing.T) {
 // EnsureReloaded this will block until any reload happens. It will timeout after
 // 200ms
 func (r *ReloadMachinery) EnsureReloaded(t *testing.T) {
+	t.Helper()
+
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -225,6 +230,8 @@ func (r *ReloadMachinery) Tick() {
 // TickOk triggers a reload and ensures a queue happened and a reload cycle
 // happens. This will block until all the cases are met.
 func (r *ReloadMachinery) TickOk(t *testing.T) {
+	t.Helper()
+
 	r.EnsureQueued(t)
 	r.Tick()
 	r.EnsureReloaded(t)
@@ -232,6 +239,9 @@ func (r *ReloadMachinery) TickOk(t *testing.T) {
 
 func InitTestMain(ctx context.Context, m *testing.M) int {
 	test.InitTestMain(ctx, m)
+
+	bundleBackoffMultiplier = 0
+	bundleMaxBackoffRetries = 0
 
 	if EnableTestDNSMock {
 		var errMock error
@@ -252,9 +262,12 @@ func InitTestMain(ctx context.Context, m *testing.M) int {
 // TestBrokenClients
 // TestGRPC_TokenBasedAuthentication
 
-// ResetTestConfig resets the config for the global gateway
+// Deprecated: ResetTestConfig resets the config for the global gateway.
+//
+// The function does nothing, the correct way is to reuse StartTest(), filling
+// the config from the provided callback. Usage impacts a few tests (small).
+// See TestCustomDomain for an updated test.
 func (s *Test) ResetTestConfig() {
-	s.Gw.SetConfig(defaultTestConfig)
 }
 
 // simulate reloads in the background, i.e. writes to
@@ -266,12 +279,10 @@ func (s *Test) reloadSimulation(ctx context.Context, gw *Gateway) {
 		case <-ctx.Done():
 			return
 		default:
-			gw.policiesMu.Lock()
-			gw.policiesByID["_"] = user.Policy{}
-			delete(gw.policiesByID, "_")
-			gw.policiesMu.Unlock()
-
 			gw.apisMu.Lock()
+			if gw.apisByID == nil {
+				gw.apisByID = make(map[string]*APISpec)
+			}
 			gw.apisByID["_"] = nil
 			delete(gw.apisByID, "_")
 			gw.apisMu.Unlock()
@@ -405,6 +416,7 @@ const (
 	handlerPathGraphQLProxyUpstream      = "/graphql-proxy-upstream"
 	handlerPathGraphQLProxyUpstreamError = "/graphql-proxy-upstream-error"
 	handlerPathRestDataSource            = "/rest-data-source"
+	handlerPathRestDataSourceV3          = "/rest-data-source-v2"
 	handlerPathGraphQLDataSource         = "/graphql-data-source"
 	handlerPathHeadersRestDataSource     = "/rest-headers-data-source"
 	handlerSubgraphAccounts              = "/subgraph-accounts"
@@ -424,6 +436,7 @@ const (
 	testGraphQLProxyUpstreamError = TestHttpAny + handlerPathGraphQLProxyUpstreamError
 	testGraphQLDataSource         = TestHttpAny + handlerPathGraphQLDataSource
 	testRESTDataSource            = TestHttpAny + handlerPathRestDataSource
+	testRESTDataSourceV3          = TestHttpAny + handlerPathRestDataSourceV3
 	testRESTHeadersDataSource     = TestHttpAny + handlerPathHeadersRestDataSource
 	testSubgraphAccounts          = TestHttpAny + handlerSubgraphAccounts
 	testSubgraphAccountsModified  = TestHttpAny + handlerSubgraphAccountsModified
@@ -520,6 +533,7 @@ func (s *Test) testHttpHandler(gw *Gateway) *mux.Router {
 	r.HandleFunc(handlerPathGraphQLProxyUpstreamError, graphqlProxyUpstreamHandlerError)
 	r.HandleFunc(handlerPathGraphQLDataSource, graphqlDataSourceHandler)
 	r.HandleFunc(handlerPathRestDataSource, restDataSourceHandler)
+	r.HandleFunc(handlerPathRestDataSourceV3, restDataSourceHandlerV2)
 	r.HandleFunc(handlerPathHeadersRestDataSource, restHeadersDataSourceHandler)
 	r.HandleFunc(handlerSubgraphAccounts, subgraphAccountsHandler)
 	r.HandleFunc(handlerSubgraphAccountsModified, subGraphAccountsHandlerAllAccounts)
@@ -616,13 +630,27 @@ func graphqlProxyUpstreamHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.WriteHeader(responseCode)
-	_, _ = w.Write([]byte(`{
+	response := []byte(`{
 		"data": {
 			"hello": "` + name + `",
 			"httpMethod": "` + r.Method + `",
 		}
-	}`))
+	}`)
+
+	// Only supports GZIP for testing purposes
+	acceptEncodingHeader := r.Header.Get("Accept-Encoding")
+	if acceptEncodingHeader != "" && strings.Contains(acceptEncodingHeader, "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		defer func() {
+			_ = gz.Close()
+		}()
+		w.WriteHeader(responseCode)
+		_, _ = gz.Write(response)
+		return
+	}
+	w.WriteHeader(responseCode)
+	_, _ = w.Write(response)
 }
 
 func graphqlDataSourceHandler(w http.ResponseWriter, r *http.Request) {
@@ -692,6 +720,37 @@ func restDataSourceHandler(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		]`))
+}
+
+func restDataSourceHandlerV2(w http.ResponseWriter, r *http.Request) {
+	_, _ = w.Write([]byte(`{
+  "data": [
+    {
+      "name": "Furkan",
+      "country": {
+        "name": "Turkey"
+      }
+    },
+    {
+      "name": "Leo",
+      "country": {
+        "name": "Russia"
+      }
+    },
+    {
+      "name": "Josh",
+      "country": {
+        "name": "UK"
+      }
+    },
+    {
+      "name": "Patric",
+      "country": {
+        "name": "Germany"
+      }
+    }
+  ]
+}`))
 }
 
 func subgraphAccountsHandler(w http.ResponseWriter, r *http.Request) {
@@ -829,7 +888,6 @@ func CreateStandardPolicy() *user.Policy {
 }
 
 func (s *Test) CreatePolicy(pGen ...func(p *user.Policy)) string {
-
 	pID := s.Gw.keyGen.GenerateAuthKey("")
 	pol := CreateStandardPolicy()
 	pol.ID = pID
@@ -838,11 +896,13 @@ func (s *Test) CreatePolicy(pGen ...func(p *user.Policy)) string {
 		pGen[0](pol)
 	}
 
-	s.Gw.policiesMu.Lock()
-	s.Gw.policiesByID[pol.ID] = *pol
-	s.Gw.policiesMu.Unlock()
+	s.Gw.policies.Add(*pol)
 
 	return pol.ID
+}
+
+func (s *Test) DeletePolicy(policyID model.PolicyID) {
+	s.Gw.policies.DeleteById(policyID)
 }
 
 func CreateJWKToken(jGen ...func(*jwt.Token)) string {
@@ -929,7 +989,7 @@ func TestReq(t testing.TB, method, urlStr string, body interface{}) *http.Reques
 func (gw *Gateway) CreateDefinitionFromString(defStr string) *APISpec {
 	loader := APIDefinitionLoader{Gw: gw}
 	def := loader.ParseDefinition(strings.NewReader(defStr))
-	spec := loader.MakeSpec(&nestedApiDefinition{APIDefinition: &def}, nil)
+	spec, _ := loader.MakeSpec(&model.MergedAPI{APIDefinition: &def}, nil)
 	return spec
 }
 
@@ -978,7 +1038,14 @@ type SlaveDataCenter struct {
 	Redis        config.StorageOptionsConf
 }
 
+// logSetupMu serialises Reset and Setup of the global logger; parallel tests start gateways concurrently.
+var logSetupMu sync.Mutex
+
 func StartTest(genConf func(globalConf *config.Config), testConfig ...TestConfig) *Test {
+	logSetupMu.Lock()
+	defer logSetupMu.Unlock()
+	defer log.Reset()()
+
 	t := &Test{
 		dynamicHandlers: make(map[string]http.HandlerFunc),
 	}
@@ -1059,10 +1126,27 @@ func (s *Test) AddDynamicHandler(path string, handlerFunc http.HandlerFunc) {
 	s.dynamicHandlers[path] = handlerFunc
 }
 
+// setTestScopeConfig overrides config in scope of test case.
+func (s *Test) setTestScopeConfig(t *testing.T, apply func(cnf *config.Config)) {
+	t.Helper()
+	cnf := s.Gw.GetConfig()
+	newCnf := reflect.Clone(cnf)
+	apply(&newCnf)
+	s.Gw.SetConfig(newCnf)
+	s.Gw.initMembers(newCnf)
+	t.Cleanup(func() {
+		s.Gw.SetConfig(cnf)
+		s.Gw.initMembers(cnf)
+	})
+}
+
 func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 	var gwConfig config.Config
 	if err := config.WriteDefault("", &gwConfig); err != nil {
 		panic(err)
+	}
+	if gwConfig.Secret == "" {
+		gwConfig.Secret = "test-gateway-secret"
 	}
 
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
@@ -1078,14 +1162,8 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 	}
 	gwConfig.CoProcessOptions = s.config.CoprocessConfig
 
-	gw := NewGateway(gwConfig, s.ctx)
-	gw.setTestMode(true)
-	gw.ConnectionWatcher = httputil.NewConnectionWatcher()
-
-	s.MockHandle = MockHandle
-
 	var err error
-	gwConfig.Storage.Database = mathRand.Intn(15)
+	gwConfig.Storage.Database = mathrand.Intn(15)
 	gwConfig.AppPath, err = ioutil.TempDir("", "tyk-test-")
 
 	if err != nil {
@@ -1098,6 +1176,7 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 	gatewayPath := filepath.Dir(b)
 	rootPath := filepath.Dir(gatewayPath)
 
+	gwConfig.TemplatePath = filepath.Join(rootPath, "templates")
 	gwConfig.AnalyticsConfig.GeoIPDBLocation = filepath.Join(rootPath, "testdata", "MaxMind-DB-test-ipv4-24.mmdb")
 	gwConfig.EnableJSVM = true
 	gwConfig.HashKeyFunction = storage.HashMurmur64
@@ -1110,12 +1189,31 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 	gwConfig.BundleBaseURL = testHttpBundles
 	gwConfig.MiddlewarePath = testMiddlewarePath
 
+	if err := config.FillEnv(&gwConfig); err != nil {
+		log.WithError(err).Error("error filling test config from env")
+	}
+
 	// force ipv4 for now, to work around the docker bug affecting
 	// Go 1.8 and earlier
 	gwConfig.ListenAddress = "127.0.0.1"
 	if genConf != nil {
 		genConf(&gwConfig)
 	}
+
+	// The gateway is constructed only after gwConfig has reached its final
+	// shape (defaults, test overrides, env, genConf). NewGateway builds parts
+	// of the gateway FROM the config it receives; a later SetConfig swaps the
+	// live config but does not rebuild those parts, so any config applied
+	// after construction is silently invisible to them. This also mirrors
+	// production, where the config is fully loaded and resolved before the
+	// gateway is built, and config changes restart the process. (Concrete
+	// example: the KV registry snapshots conf.Secrets and kv.file.base_path
+	// into its stores at construction.)
+	gw := NewGateway(gwConfig, s.ctx)
+	gw.setTestMode(true)
+	gw.ConnectionWatcher = httputil.NewConnectionWatcher()
+
+	s.MockHandle = MockHandle
 
 	s.TestServerRouter = s.testHttpHandler(gw)
 
@@ -1138,14 +1236,24 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 
 	gw.keyGen = DefaultKeyGenerator{Gw: gw}
 	gw.CoProcessInit()
-	gw.afterConfSetup()
+	if err := gw.afterConfSetup(); err != nil {
+		panic(err)
+	}
 
-	defaultTestConfig = gwConfig
 	gw.SetConfig(gwConfig)
+
+	// Compile error override patterns for O(1) lookup in tests
+	// (In production, this is done in initialiseSystem() when !isRunningTests())
+	if len(gwConfig.ErrorOverrides) > 0 {
+		compiled := CompileErrorOverrides(gwConfig.ErrorOverrides)
+		if compiled != nil {
+			gw.SetCompiledErrorOverrides(compiled)
+		}
+	}
 
 	cli.Init(confPaths)
 
-	err = gw.initialiseSystem()
+	err = gw.initSystem()
 	if err != nil {
 		panic(err)
 	}
@@ -1203,13 +1311,7 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 
 	go s.reloadSimulation(s.ctx, gw)
 
-	gw.TracerProvider = otel.InitOpenTelemetry(gw.ctx, mainLog.Logger, &gwConfig.OpenTelemetry,
-		gw.GetNodeID(),
-		VERSION,
-		gw.GetConfig().SlaveOptions.UseRPC,
-		gw.GetConfig().SlaveOptions.GroupID,
-		gw.GetConfig().DBAppConfOptions.NodeIsSegmented,
-		gw.GetConfig().DBAppConfOptions.Tags)
+	gw.InitOpenTelemetryInstruments()
 
 	return gw
 }
@@ -1233,9 +1335,10 @@ func (s *Test) Close() {
 		}
 	}
 
+	gwConfig := s.Gw.GetConfig()
+
 	s.Gw.DefaultProxyMux.swap(&proxyMux{}, s.Gw)
 	if s.config.SeparateControlAPI {
-		gwConfig := s.Gw.GetConfig()
 		gwConfig.ControlAPIPort = 0
 		s.Gw.SetConfig(gwConfig)
 	}
@@ -1258,21 +1361,41 @@ func (s *Test) Close() {
 	s.Gw.Analytics.Stop()
 	s.Gw.ReloadTestCase.StopTicker()
 	s.Gw.GlobalHostChecker.StopPoller()
+	s.Gw.NewRelicApplication.Shutdown(5 * time.Second)
+	if s.Gw.MetricInstruments != nil {
+		if err := s.Gw.MetricInstruments.Shutdown(ctxShutDown); err != nil {
+			log.WithError(err).Error("shutting down metric instruments")
+		}
+	}
 
 	err = s.RemoveApis()
 	if err != nil {
 		log.Error("could not remove apis")
 	}
+
+	s.Gw.cacheClose()
 }
 
 // RemoveApis clean all the apis from a living gw
 func (s *Test) RemoveApis() error {
 	s.Gw.apisMu.Lock()
-	defer s.Gw.apisMu.Unlock()
-	s.Gw.apiSpecs = []*APISpec{}
-	s.Gw.apisByID = map[string]*APISpec{}
+	defer func() {
+		s.Gw.apiSpecs = []*APISpec{}
+		s.Gw.apisByID = map[string]*APISpec{}
+		s.Gw.apisMu.Unlock()
+	}()
+
+	// clear bundle caches
+	for _, spec := range s.Gw.apiSpecs {
+		destPath := s.Gw.getBundleDestPath(spec)
+		if _, err := os.Stat(destPath); err == nil {
+			err = os.RemoveAll(destPath)
+			log.WithError(err).Infof("Clearing bundle cache: %s", destPath)
+		}
+	}
 
 	err := os.RemoveAll(s.Gw.GetConfig().AppPath)
+
 	if err != nil {
 		log.WithError(err).Error("removing apis from gw")
 	}
@@ -1287,6 +1410,8 @@ func (s *Test) Run(t testing.TB, testCases ...test.TestCase) (*http.Response, er
 
 // TODO:(gernest) when hot reload is supported enable this.
 func (s *Test) RunExt(t testing.TB, testCases ...test.TestCase) {
+	t.Helper()
+
 	s.Run(t, testCases...)
 	var testMatrix = []struct {
 		goagain          bool
@@ -1378,13 +1503,6 @@ func (s *Test) StopRPCClient() {
 	rpc.Reset()
 }
 
-func (s *Test) GetPolicyById(policyId string) (user.Policy, bool) {
-	s.Gw.policiesMu.Lock()
-	defer s.Gw.policiesMu.Unlock()
-	pol, found := s.Gw.policiesByID[policyId]
-	return pol, found
-}
-
 const sampleAPI = `{
     "api_id": "test",
 	"org_id": "default",
@@ -1453,6 +1571,11 @@ const testComposedSchema = "type Query {countries: [Country] headers: [Header]} 
 	"type Country {code: String name: String} " +
 	"type Header {name:String value: String}"
 
+const testComposedSchemaNotExtended = "type Query {countries: [Country] headers: [Header] people: [Person]} " +
+	"type Person {name: String country: Country} " +
+	"type Country {code: String name: String} " +
+	"type Header {name:String value: String}"
+
 const testGraphQLDataSourceConfigurationV2 = `
 {
 	"kind": "GraphQL",
@@ -1517,6 +1640,23 @@ const testRESTDataSourceConfigurationV2 = `
 	],
 	"config": {
 		"url": "` + testRESTDataSource + `",
+		"method": "GET",
+		"headers": {},
+		"query": [],
+		"body": ""
+	}
+}`
+
+const testRESTDataSourceConfigurationV3 = `
+{
+	"kind": "REST",
+	"name": "people",
+	"internal": true,
+	"root_fields": [
+		{ "type": "Query", "fields": ["people"] }
+	],
+	"config": {
+		"url": "` + testRESTDataSourceV3 + `",
 		"method": "GET",
 		"headers": {},
 		"query": [],
@@ -1683,7 +1823,7 @@ func getSampleOASAPI() oas.OAS {
 				Title:   "oas doc",
 				Version: "1",
 			},
-			Paths: make(openapi3.Paths),
+			Paths: openapi3.NewPaths(),
 		}}
 
 	oasAPI.SetTykExtension(tykExtension)
@@ -1711,50 +1851,102 @@ func BuildAPI(apiGens ...func(spec *APISpec)) (specs []*APISpec) {
 }
 
 func (gw *Gateway) LoadAPI(specs ...*APISpec) (out []*APISpec) {
+	cleanup := gw.setupTempAppPath()
+	defer cleanup()
+
+	gwConf := gw.GetConfig()
+	gw.writeSpecFiles(specs, gwConf.AppPath)
+
+	gw.DoReload()
+	return gw.collectLoadedSpecs(specs)
+}
+
+// setupTempAppPath creates a temporary directory for API specs and returns a cleanup function.
+func (gw *Gateway) setupTempAppPath() func() {
 	gwConf := gw.GetConfig()
 	oldPath := gwConf.AppPath
-	gwConf.AppPath, _ = ioutil.TempDir("", "apps")
+
+	tempPath, err := ioutil.TempDir("", "apps")
+	if err != nil {
+		log.WithError(err).Errorf("loadapi: failed to create temp dir")
+	}
+
+	gwConf.AppPath = tempPath
 	gw.SetConfig(gwConf, true)
-	defer func() {
+
+	return func() {
 		globalConf := gw.GetConfig()
 		os.RemoveAll(globalConf.AppPath)
 		globalConf.AppPath = oldPath
 		gw.SetConfig(globalConf, true)
-	}()
+	}
+}
 
+// writeSpecFiles writes API spec files to the specified directory.
+func (gw *Gateway) writeSpecFiles(specs []*APISpec, appPath string) {
 	for i, spec := range specs {
-		if spec.Name == "" {
-			spec.Name = randStringBytes(15)
-		}
-
-		specBytes, err := json.Marshal(spec.APIDefinition)
-		if err != nil {
-			log.WithError(err).Errorf("API Spec Marshal failed: %+v", spec)
-			panic(err)
-		}
-
-		specFilePath := filepath.Join(gwConf.AppPath, spec.APIID+strconv.Itoa(i)+".json")
-		if err := ioutil.WriteFile(specFilePath, specBytes, 0644); err != nil {
-			panic(err)
-		}
-
-		oasSpecBytes, err := json.Marshal(&spec.OAS)
-		if err != nil {
-			log.WithError(err).Errorf("OAS Marshal failed: %+v", spec)
-			panic(err)
-		}
-
-		oasSpecFilePath := filepath.Join(gwConf.AppPath, spec.APIID+strconv.Itoa(i)+"-oas.json")
-		if err := ioutil.WriteFile(oasSpecFilePath, oasSpecBytes, 0644); err != nil {
-			panic(err)
+		gw.ensureSpecName(spec)
+		gw.writeAPIDefinitionFile(spec, i, appPath)
+		if spec.IsOAS {
+			gw.writeOASFile(spec, i, appPath)
 		}
 	}
+}
 
-	gw.DoReload()
+// ensureSpecName generates a random name if the spec doesn't have one.
+func (gw *Gateway) ensureSpecName(spec *APISpec) {
+	if spec.Name == "" {
+		spec.Name = randStringBytes(15)
+	}
+}
+
+// writeAPIDefinitionFile marshals and writes the API definition to a file.
+func (gw *Gateway) writeAPIDefinitionFile(spec *APISpec, index int, appPath string) {
+	specBytes, err := json.Marshal(spec.APIDefinition)
+	if err != nil {
+		log.WithError(err).Errorf("API Spec Marshal failed: %+v", spec)
+		panic(err)
+	}
+
+	specFilePath := filepath.Join(appPath, spec.APIID+strconv.Itoa(index)+".json")
+	if err := ioutil.WriteFile(specFilePath, specBytes, 0644); err != nil {
+		panic(err)
+	}
+}
+
+// writeOASFile marshals and writes the OAS spec to a file.
+// Uses -mcp.json suffix for MCP APIs, -oas.json for regular OAS APIs.
+func (gw *Gateway) writeOASFile(spec *APISpec, index int, appPath string) {
+	oasSpecBytes, err := json.Marshal(&spec.OAS)
+	if err != nil {
+		log.WithError(err).Errorf("OAS Marshal failed: %+v", spec)
+		panic(err)
+	}
+
+	oasSpecFilePath := gw.getOASFilePath(spec, index, appPath)
+	if err := ioutil.WriteFile(oasSpecFilePath, oasSpecBytes, 0644); err != nil {
+		panic(err)
+	}
+}
+
+// getOASFilePath returns the file path for an OAS spec.
+// Uses -mcp.json suffix for MCP-managed APIs, -oas.json for regular OAS APIs,
+// matching writeOASAndAPIDefToFile.
+func (gw *Gateway) getOASFilePath(spec *APISpec, index int, appPath string) string {
+	baseName := spec.APIID + strconv.Itoa(index)
+	suffix := "-oas.json"
+	if spec.IsMCPManaged() {
+		suffix = "-mcp.json"
+	}
+	return filepath.Join(appPath, baseName+suffix)
+}
+
+// collectLoadedSpecs retrieves the loaded API specs after reload.
+func (gw *Gateway) collectLoadedSpecs(specs []*APISpec) []*APISpec {
+	out := make([]*APISpec, 0, len(specs))
 	for _, spec := range specs {
 		out = append(out, gw.getApiSpec(spec.APIID))
 	}
-
 	return out
 }
 
@@ -1816,7 +2008,6 @@ func (p *httpProxyHandler) handleHTTP(w http.ResponseWriter, req *http.Request) 
 }
 
 func (p *httpProxyHandler) Stop(s *Test) error {
-	s.ResetTestConfig()
 	return p.server.Close()
 }
 
@@ -1873,7 +2064,7 @@ func GenerateTestBinaryData() (buf *bytes.Buffer) {
 		c uint32
 	}
 	for i := 0; i < 10; i++ {
-		s := &testData{mathRand.Float32(), mathRand.Float64(), mathRand.Uint32()}
+		s := &testData{mathrand.Float32(), mathrand.Float64(), mathrand.Uint32()}
 		binary.Write(buf, binary.BigEndian, s)
 	}
 	return buf
@@ -1928,7 +2119,7 @@ func randStringBytes(n int) string {
 	b := make([]byte, n)
 
 	for i := range b {
-		b[i] = letters[mathRand.Intn(len(letters))]
+		b[i] = letters[mathrand.Intn(len(letters))]
 	}
 
 	return string(b)
@@ -1951,4 +2142,202 @@ func (m *testMessageAdapter) Channel() (string, error) {
 // Payload returns the message payload.
 func (m *testMessageAdapter) Payload() (string, error) {
 	return m.Msg, nil
+}
+
+func TestHelperSSEServer(tb testing.TB) *httptest.Server {
+	tb.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Connection", "keep-alive")
+
+		flusher, ok := w.(http.Flusher)
+		assert.True(tb, ok)
+		for i := 0; i < 5; i++ {
+			fmt.Fprintf(w, "data: %d\n", i)
+			flusher.Flush()
+			time.Sleep(50 * time.Millisecond)
+		}
+	}))
+}
+func TestHelperSSEStreamClient(tb testing.TB, ts *Test, enableWebSockets bool) error {
+	tb.Helper()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL, nil)
+	assert.NoError(tb, err)
+	req.Header.Set("Accept", "text/event-stream")
+	client := http.Client{}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	globalConf := ts.Gw.GetConfig()
+	globalConf.HttpServerOptions.EnableWebSockets = enableWebSockets
+	ts.Gw.SetConfig(globalConf)
+
+	res, err := client.Do(req)
+	assert.NoError(tb, err)
+
+	reader := bufio.NewReader(res.Body)
+	defer res.Body.Close()
+
+	i := 0
+	okChan := make(chan error)
+
+	go func() {
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil && assert.ErrorContains(tb, err, io.EOF.Error()) {
+				err = nil
+			}
+
+			assert.NoError(tb, err)
+
+			if len(line) == 0 {
+				break
+			}
+
+			assert.Equal(tb, fmt.Sprintf("data: %v\n", i), string(line))
+			i++
+		}
+		close(okChan)
+	}()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-okChan:
+	}
+	assert.Equal(tb, i, 5)
+	return nil
+}
+
+// MockErrorReader is a mock io.Reader that returns an error on Read
+type MockErrorReader struct {
+	ReturnError error
+}
+
+func (e *MockErrorReader) Read(_ []byte) (n int, err error) {
+	return 0, e.ReturnError
+}
+
+type MockReadCloser struct {
+	Reader      io.Reader
+	CloseError  error
+	CloseCalled bool
+}
+
+func (m *MockReadCloser) Read(p []byte) (n int, err error) {
+	return m.Reader.Read(p)
+}
+
+func (m *MockReadCloser) Close() error {
+	m.CloseCalled = true
+
+	return m.CloseError
+}
+
+func createMockReadCloserWithError(err error) *MockReadCloser {
+	return &MockReadCloser{
+		Reader: &MockErrorReader{err},
+	}
+}
+
+// fakeKVProvider is a registry-backed stand-in for a remote provider: a fixed
+// key→value map with the same not-found contract every real remote provider
+// (vault, consul, and future ones like aws/azure) implements. Standalone, so
+// the registry skips the cache wrapper and tests observe every Get.
+type fakeKVProvider struct {
+	data map[string]string
+}
+
+func (f fakeKVProvider) Get(_ context.Context, key string) (string, error) {
+	val, ok := f.data[key]
+	if !ok {
+		return "", &kvlib.KeyNotFoundError{KeyPath: key}
+	}
+
+	return val, nil
+}
+
+func (f fakeKVProvider) IsStandalone() bool { return true }
+
+// List returns every entry whose key has the given prefix, mirroring the
+// consul provider's Lister.
+func (f fakeKVProvider) List(_ context.Context, prefix string) (map[string]string, error) {
+	out := make(map[string]string)
+	for k, v := range f.data {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = v
+		}
+	}
+
+	return out, nil
+}
+
+// installKVRegistry replaces the gateway's registry and resolver with ones
+// built from the given store configs and factories (WithFactories merges on
+// top of the OSS defaults, so real provider types work with nil factories).
+// Test-mode gateways carry a local-only registry, so tests that need a
+// remote-type store — real or fake — install it through here.
+func installKVRegistry(
+	t *testing.T,
+	gw *Gateway,
+	storeCfgs map[string]kvlib.StoreConfig,
+	factories map[kvlib.ProviderType]kvlib.ProviderFactory,
+) {
+	t.Helper()
+
+	// Keep the gateway-promoted env store alongside the injected ones: tests
+	// mix $secret_env./env:// with remote stores, and swapping the registry
+	// must not disable env resolution.
+	if _, ok := storeCfgs["env"]; !ok {
+		envCfg, err := json.Marshal(map[string]any{"prefix": "TYK_SECRET_", "uppercase": true})
+		require.NoError(t, err)
+		storeCfgs["env"] = kvlib.StoreConfig{Type: kvlib.Env, Config: envCfg}
+	}
+
+	reg, err := kvregistry.NewFromConfig(
+		t.Context(),
+		nil,
+		kvregistry.WithDefaultStores(storeCfgs),
+		kvregistry.WithFactories(factories),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reg.Close(context.WithoutCancel(t.Context())) })
+
+	gw.kvRegistry = reg
+	gw.kvResolver = kvresolver.NewResolver(reg)
+}
+
+// installFakeKVStores replaces the gateway's registry and resolver with ones
+// carrying a fake provider per entry: store name → its key→value data. Any
+// store name works — new-syntax references (kv://<name>/...) route purely by
+// name, so future stores like "aws-prod" are faked the same way. The names
+// "vault"/"consul" additionally exercise the legacy-prefix routing
+// (vault:///consul:///$secret_*), which is hardwired to those two stores.
+func installFakeKVStores(t *testing.T, gw *Gateway, stores map[string]map[string]string) {
+	t.Helper()
+
+	factories := make(map[kvlib.ProviderType]kvlib.ProviderFactory, len(stores))
+	storeCfgs := make(map[string]kvlib.StoreConfig, len(stores))
+
+	for name, data := range stores {
+		typ := kvlib.ProviderType("fake_" + name)
+		provider := fakeKVProvider{data: data}
+		factories[typ] = func(_ json.RawMessage) (kvlib.Provider, error) {
+			return provider, nil
+		}
+		storeCfgs[name] = kvlib.StoreConfig{Type: typ}
+	}
+
+	installKVRegistry(t, gw, storeCfgs, factories)
+}
+
+func setTestValue[T any](t *testing.T, ptr *T, value T) {
+	t.Helper()
+
+	prev := *ptr
+	*ptr = value
+	t.Cleanup(func() {
+		*ptr = prev
+	})
 }

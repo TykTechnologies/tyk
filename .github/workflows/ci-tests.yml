@@ -1,3 +1,5 @@
+# yamllint disable rule:line-length
+---
 name: CI tests
 
 on:
@@ -10,132 +12,367 @@ on:
       - reopened
       - synchronize
       - ready_for_review
+      - labeled
   push:
     branches:
       - master
       - release-**
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
-  TYK_DB_REDISHOST: localhost
-  TYK_GW_STORAGE_HOST: localhost
   PYTHON_VERSION: "3.11"
   PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+  BRANCH_NAME: ${{ github.base_ref || github.ref_name }} # base_ref for PRs is 'master', but merges read in ref_name
 
 jobs:
+  dep-guard:
+    uses: TykTechnologies/github-actions/.github/workflows/dependency-guard.yml@production
+    permissions:
+      contents: read
+
+  lint:
+    needs: [dep-guard]
+    runs-on: ubuntu-latest
+    if: ${{ !github.event.pull_request.draft }}
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0 # zizmor: ignore[github-app] owner-wide token, scoping tracked separately
+        with:
+          app-id: ${{ secrets.PROBE_APP_ID }}
+          private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
+          owner: TykTechnologies
+
+      - name: "Checkout PR"
+        uses: TykTechnologies/github-actions/.github/actions/checkout-pr@production
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: "Get base ref"
+        run: |
+          git fetch origin ${{ env.BRANCH_NAME }}
+          git rev-parse origin/${{ env.BRANCH_NAME }}
+
+      - name: Setup Golang
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Pull requests only restore the Go caches and pushes to master save
+      # them, so per-PR entries don't fill the 10 GB repo cache and evict
+      # master's. Go refreshes the mtime of build cache entries it uses (when
+      # older than an hour), so entries older than the marker are unused and
+      # are trimmed before saving.
+      - name: Resolve Go cache paths
+        id: go-env
+        run: |
+          echo "modcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "buildcache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          touch -d '1 hour ago' "$RUNNER_TEMP/go-cache-restored"
+
+      - name: Restore Go module cache
+        id: go-mod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.modcache }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - name: Restore Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.buildcache }}
+          key: go-build-lint-${{ runner.os }}-go${{ steps.setup-go.outputs.go-version }}-${{ github.sha }}
+          restore-keys: go-build-lint-${{ runner.os }}-go${{ steps.setup-go.outputs.go-version }}-
+
+      - name: Setup CI Tooling
+        uses: shrink/actions-docker-extract@f1ef61065b78731fe3310b4e84e511f6a927a77e  # v4
+        with:
+          image: tykio/ci-tools@sha256:1796c0938247f42c580c501f7cd04e1144a59a62c6d8ba743572ff40371e1306  # latest
+          path: /usr/local/bin/.
+          destination: /usr/local/bin
+
+      - name: Run codegen and tidy
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_BRANCH: ${{ github.base_ref || 'master' }}
+        run: |
+          # Run linting without auto-fixing
+          task tidy
+          task --exit-code lint:check-git-state MESSAGE="task tidy made git state dirty, please run task lint locally and update PR"
+
+      - name: golangci-lint
+        id: golangci
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
+        timeout-minutes: 20
+        with:
+          version: v2.15.0
+          only-new-issues: ${{ github.event_name == 'pull_request' }}
+          # Output formats configured in .golangci.yml (v2 approach)
+          # Generates: text to stdout + checkstyle JSON for SonarQube
+          args: --issues-exit-code=0 -v ./...
+          skip-cache: false
+          skip-save-cache: ${{ github.event_name == 'pull_request' }}
+
+      - name: Trim Go build cache
+        if: ${{ !cancelled() && steps.golangci.conclusion != 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        run: find "$(go env GOCACHE)" -type f ! -newer "$RUNNER_TEMP/go-cache-restored" -delete
+
+      - name: Save Go build cache
+        if: ${{ !cancelled() && steps.golangci.conclusion != 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.buildcache }}
+          key: go-build-lint-${{ runner.os }}-go${{ steps.setup-go.outputs.go-version }}-${{ github.sha }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: golangcilint
+          retention-days: 1
+          path: |
+            golangci-lint-report.json
+
   test:
     name: Go ${{ matrix.go-version }} Redis ${{ matrix.redis-version }}
-    runs-on: ubuntu-latest
+    if: ${{ !github.event.pull_request.draft }}
+    needs: [dep-guard]
+    # Runs on is pinned to a version that provides python 3.10.
+    # See: https://github.com/actions/runner-images?tab=readme-ov-file#available-images
+    # Avoid using ubuntu-latest as it would upgrade python unattended.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        redis-version: [5, 7]
-        python-version: ["3.11"]
-        go-version: [1.21.x]
+        redis-version: [7]
+        go-version: [1.27.x]
+
+    env:
+      REDIS_IMAGE: redis:${{ matrix.redis-version }}
 
     steps:
       - name: Checkout Tyk
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: "Get base ref"
+        run: |
+          git fetch origin ${{ env.BRANCH_NAME }}
+          git rev-parse origin/${{ env.BRANCH_NAME }}
+
+      # Regardless that the base image provides a python release, we need
+      # setup-python so it properly configures the python3-venv.
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Print runtime python version
+        run: python3 -c 'import sys; print("%d.%d" % (sys.version_info[0], sys.version_info[1]))'
+
+      - name: Print runtime pip version
+        run: pip -V && pip3 -V
+
+      - name: Setup CI Tooling
+        uses: shrink/actions-docker-extract@f1ef61065b78731fe3310b4e84e511f6a927a77e  # v4
+        with:
+          image: tykio/ci-tools@sha256:1796c0938247f42c580c501f7cd04e1144a59a62c6d8ba743572ff40371e1306  # latest
+          path: /usr/local/bin/.
+          destination: /usr/local/bin
 
       - name: Setup Golang
-        uses: actions/setup-go@v2
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version-file: go.mod
+          cache: false
 
-      - name: Setup Python
-        uses: actions/setup-python@v4
+      # Pull requests only restore the Go caches and pushes to master save
+      # them, so per-PR entries don't fill the 10 GB repo cache and evict
+      # master's. Go refreshes the mtime of build cache entries it uses (when
+      # older than an hour), so entries older than the marker are unused and
+      # are trimmed before saving.
+      - name: Resolve Go cache paths
+        id: go-env
+        run: |
+          echo "modcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "buildcache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          touch -d '1 hour ago' "$RUNNER_TEMP/go-cache-restored"
+
+      - name: Restore Go module cache
+        id: go-mod
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          python-version: ${{ matrix.python-version }}
+          path: ${{ steps.go-env.outputs.modcache }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
 
-      - name: Install Dependencies and basic hygiene test
-        id: hygiene
+      - name: Restore Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.buildcache }}
+          key: go-build-test-${{ runner.os }}-go${{ steps.setup-go.outputs.go-version }}-${{ github.sha }}
+          restore-keys: go-build-test-${{ runner.os }}-go${{ steps.setup-go.outputs.go-version }}-
+
+      - name: Install Dependencies
+        id: dependencies
         run: |
           sudo apt-get install libluajit-5.1-dev
 
           python -m pip install --upgrade pip
-          pip install setuptools
-          pip install google
-          pip install 'protobuf==4.24.4'
+          pip install --no-deps setuptools
+          pip install --no-deps google
+          pip install --no-deps 'protobuf==4.24.4'
 
-          make lint
+      - name: Bring up test services
+        run: task services:up
 
-          git add --all
-
-          git diff HEAD > git-state.log
-
-          git_state_count=$(wc -l < git-state.log)
-
-          if [[ $git_state_count -ne 0 ]]
-          then
-            echo "git-state<<EOF" >> $GITHUB_OUTPUT
-            cat git-state.log >> $GITHUB_OUTPUT
-            echo "EOF" >> $GITHUB_OUTPUT
-
-            echo "make lint made git state dirty, please run make lint locally and update PR"
-            exit 1
-          fi
-
-      - name: Fetch base branch
-        if: ${{ github.event_name == 'pull_request' }}
-        run: git fetch origin ${{ github.base_ref }}
-      - name: Start Redis
-        uses: supercharge/redis-github-action@1.2.0
-        with:
-          redis-version: ${{ matrix.redis-version }}
-
-      - name: Cache
-        uses: actions/cache@v2
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+      - name: Preflight Python tests
+        if: runner.debug == '1'
+        run: TYK_LOGLEVEL=debug go test -p 1 -parallel 1 -race -v ./dlpython ./coprocess/...
 
       - name: Run Gateway Tests
         id: ci-tests
         run: |
-          ./bin/ci-tests.sh 2>&1
+          task test:e2e-combined args="-race -timeout=15m"
+          task test:coverage
 
-      - name: Notify status
-        if: ${{ failure() && github.event.pull_request.number && !github.event.pull_request.draft }}
-        uses: peter-evans/create-or-update-comment@v1
+      - name: Trim Go build cache
+        if: ${{ !cancelled() && steps.ci-tests.conclusion != 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        run: find "$(go env GOCACHE)" -type f ! -newer "$RUNNER_TEMP/go-cache-restored" -delete
+
+      - name: Save Go build cache
+        if: ${{ !cancelled() && steps.ci-tests.conclusion != 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          issue-number: ${{ github.event.pull_request.number }}
-          body: |
-            # :boom: CI tests failed :see_no_evil:
+          path: ${{ steps.go-env.outputs.buildcache }}
+          key: go-build-test-${{ runner.os }}-go${{ steps.setup-go.outputs.go-version }}-${{ github.sha }}
 
-            ## git-state
-            ```shellsession
-            ${{ steps.hygiene.outputs.git-state || 'all ok' }}
-            ```
-
-            Please look at [the run](https://github.com/TykTechnologies/tyk/pull/${{ github.event.pull_request.number }}/checks?check_run_id=${{ github.run_id }}) or in the _Checks_ tab.
-
-      - name: Download golangci-lint
-        run: curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin
-
-      - name: golangci-lint
-        if: ${{ github.event_name == 'pull_request' }}
-        run: |
-          $(go env GOPATH)/bin/golangci-lint run --out-format checkstyle --issues-exit-code=0 --new-from-rev=origin/${{ github.base_ref }} ./... > golanglint.xml
-      - name: golangci-lint-on-push
-        if: ${{ github.event_name == 'push' }}
-        run: |
-          $(go env GOPATH)/bin/golangci-lint run --out-format checkstyle --issues-exit-code=0 ./... > golanglint.xml
-      - name: SonarCloud Scan
-        uses: sonarsource/sonarcloud-github-action@master
+      - name: Save Go module cache
+        if: ${{ !cancelled() && steps.ci-tests.conclusion != 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.go-mod.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          args: >
-            -Dsonar.organization=tyktechnologies
-            -Dsonar.projectKey=TykTechnologies_tyk
-            -Dsonar.sources=.
-            -Dsonar.exclusions=coprocess/**/*,ci/**,smoke-tests/**,apidef/oas/schema/schema.gen.go
-            -Dsonar.coverage.exclusions=**/*_test.go,**/mock/*
-            -Dsonar.test.inclusions=**/*_test.go
-            -Dsonar.tests=.
-            -Dsonar.go.coverage.reportPaths=*.cov
-            -Dsonar.go.golangci-lint.reportPaths=golanglint.xml
+          path: ${{ steps.go-env.outputs.modcache }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: coverage
+          retention-days: 1
+          path: coverage/gateway-all.cov
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: testjson
+          retention-days: 1
+          path: coverage/gateway-all.json
+
+  sonar-cloud-analysis:
+    runs-on: ubuntu-latest
+    if: ${{ !github.event.pull_request.draft }}
+    needs: [test, lint]
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0 # zizmor: ignore[github-app] owner-wide token, scoping tracked separately
+        with:
+          app-id: ${{ secrets.PROBE_APP_ID }}
+          private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
+          owner: TykTechnologies
+
+      - name: "Checkout repository"
+        uses: TykTechnologies/github-actions/.github/actions/checkout-pr@production
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: coverage
+
+      - name: Download golangcilint artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: golangcilint
+
+      - name: Check reports existence
+        id: check_files
+        uses: andstor/file-existence-action@558493d6c74bf472d87c84eab196434afc2fa029  # v3.1.0
+        with:
+          files: 'gateway-all.cov, golangci-lint-report.json'
+          fail: true
+
+      - name: Set SonarCloud parameters
+        id: sonar_params
+        run: |
+          # Common parameters for both PR and push
+          SONAR_ARGS="-Dsonar.organization=tyktechnologies \
+          -Dsonar.projectKey=TykTechnologies_tyk \
+          -Dsonar.sources=. \
+          -Dsonar.exclusions=**/testdata/*,test/**,tests/**,coprocess/**/*,ci/**,templates/**,**/*.pb.go,internal/graphengine/gomock_reflect_3503306920/*,**/*.gen.go \
+          -Dsonar.coverage.exclusions=**/*_test.go,**/*_mock.go,**/mock/*,tests/**,swagger*.yml,**/*.pb.go,internal/graphengine/gomock_reflect_3503306920/* \
+          -Dsonar.test.inclusions=**/*_test.go,tests/** \
+          -Dsonar.tests=. \
+          -Dsonar.go.coverage.reportPaths=gateway-all.cov \
+          -Dsonar.go.golangci-lint.reportPaths=golangci-lint-report.json"
+          
+          # Add PR-specific parameters if this is a pull request
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            SONAR_ARGS="$SONAR_ARGS \
+            -Dsonar.pullrequest.key=${{ github.event.pull_request.number }} \
+            -Dsonar.pullrequest.branch=${{ github.head_ref }} \
+            -Dsonar.pullrequest.base=${{ github.base_ref }}"
+            echo "Running SonarCloud in pull request mode"
+          else
+            echo "Running SonarCloud in full analysis mode"
+          fi
+          
+          echo "sonar_args=$SONAR_ARGS" >> $GITHUB_OUTPUT
+
+      - name: Scan
+        if: always()
+        uses: sonarsource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16  # v8.5.1
+        with:
+          args: ${{ steps.sonar_params.outputs.sonar_args }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+
+  aggregator-ci-test:
+    name: Unit Tests & Linting
+    runs-on: ubuntu-latest
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: [ dep-guard, lint, test ]
+    steps:
+      - name: Aggregate results
+        run: |
+          failed=()
+          # Get the needs context as JSON once
+          needs_json='${{ toJSON(needs) }}'
+          
+          # Loop through all jobs in the needs context
+          for job in $(echo "$needs_json" | jq -r 'keys[]'); do
+            job_result=$(echo "$needs_json" | jq -r --arg job "$job" '.[$job].result')
+          
+            if [[ "$job_result" != "success" ]]; then
+              failed+=("$job")
+            fi
+          done
+          
+          if (( ${#failed[@]} )); then
+            # Join the failed job names with commas
+            failed_jobs=$(IFS=", "; echo "${failed[*]}")
+            echo "❌ Failed jobs ----- : $failed_jobs"
+            exit 1
+          fi
+          
+          echo "✅ All required jobs succeeded"

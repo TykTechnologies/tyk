@@ -6,6 +6,8 @@ import (
 	"os"
 	"testing"
 
+	"go.opentelemetry.io/otel/trace/embedded"
+
 	log "github.com/sirupsen/logrus"
 
 	semconv "github.com/TykTechnologies/opentelemetry/semconv/v1.0.0"
@@ -50,10 +52,12 @@ var schema *graphql.Schema
 
 func TestMain(m *testing.M) {
 	//use noop tracer exporter
-	tracerProvider = otel.InitOpenTelemetry(context.Background(), logger.GetLogger(), &otel.OpenTelemetry{
-		Enabled:  true,
-		Exporter: "invalid",
-	}, "test", "test", false, "", false, []string{})
+	tracerProvider = otel.InitOpenTelemetry(context.Background(), logger.GetLogger(), &otel.OpenTelemetry{BaseOpenTelemetry: otel.BaseOpenTelemetry{
+		Enabled: true,
+		ExporterConfig: otel.ExporterConfig{
+			Exporter: "invalid",
+		},
+	}}, "test", "test", false, "", false, []string{})
 	var err error
 	schema, err = graphql.NewSchemaFromString(testSchema)
 	if err != nil {
@@ -418,6 +422,7 @@ func (t *tracerProviderWrapper) Type() string {
 var _ tyktrace.Provider = (*tracerProviderWrapper)(nil)
 
 type tracerWrapper struct {
+	embedded.Tracer
 	tracer         tyktrace.Tracer
 	spanAttributes map[string][]attribute.KeyValue
 }
@@ -434,11 +439,15 @@ func (t *tracerWrapper) Start(ctx context.Context, spanName string, opts ...trac
 var _ tyktrace.Tracer = (*tracerWrapper)(nil)
 
 type spanWrapper struct {
+	embedded.Span
 	name       string
 	span       trace.Span
 	attributes map[string][]attribute.KeyValue
 }
 
+func (s *spanWrapper) AddLink(link trace.Link) {
+	s.span.AddLink(link)
+}
 func (s *spanWrapper) End(options ...trace.SpanEndOption) {
 	s.span.End(options...)
 }

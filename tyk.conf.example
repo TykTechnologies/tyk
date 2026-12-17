@@ -1,7 +1,7 @@
 {
   "listen_address": "",
   "listen_port": 8080,
-  "secret": "352d20ee67be67f6340b4c0605b044b7",
+  "secret": "",
   "template_path": "/opt/tyk-gateway/templates",
   "use_db_app_configs": false,
   "app_path": "/opt/tyk-gateway/apps",
@@ -28,7 +28,14 @@
   },
   "allow_master_keys": false,
   "policies": {
-    "policy_source": "file"
+    "policy_source": "file",
+    "allow_explicit_policy_id": true
+  },
+  "http_server_options": {
+    "xff_depth": 1,
+    "enable_strict_routes": true,
+    "enable_path_prefix_matching": true,
+    "enable_path_suffix_matching": true
   },
   "hash_keys": true,
   "hash_key_function": "murmur64",

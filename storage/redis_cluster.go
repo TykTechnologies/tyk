@@ -33,6 +33,10 @@ var (
 	ErrStorageConn = fmt.Errorf("Error trying to get singleton instance: %w", ErrRedisIsDown)
 )
 
+var (
+	_ Handler = (*RedisCluster)(nil)
+)
+
 // RedisCluster is a storage manager that uses the redis database.
 type RedisCluster struct {
 	KeyPrefix   string
@@ -51,6 +55,23 @@ type RedisCluster struct {
 	listStorage      model.List
 	setStorage       model.Set
 	sortedSetStorage model.SortedSet
+}
+
+// SetKeyEx will update a key value in the store if value already exist.
+func (r *RedisCluster) SetKeyEx(keyName, session string, timeout int64) error {
+	return r.SetRawKeyEx(r.fixKey(keyName), session, timeout)
+}
+
+// SetRawKeyEx will update a raw key value in the store if value already exist.
+func (r *RedisCluster) SetRawKeyEx(keyName, session string, timeout int64) error {
+	storage, err := r.kv()
+
+	if err != nil {
+		return err
+	}
+
+	_, err = storage.SetIfExist(context.Background(), keyName, session, time.Duration(timeout)*time.Second)
+	return err
 }
 
 func (r *RedisCluster) getConnectionHandler() *ConnectionHandler {
@@ -274,7 +295,9 @@ func (r *RedisCluster) GetKey(keyName string) (string, error) {
 
 	value, err := storage.Get(context.Background(), r.fixKey(keyName))
 	if err != nil {
-		log.Debug("Error trying to get value:", err)
+		if !errors.Is(err, redis.Nil) {
+			log.Debug("Error trying to get value:", err)
+		}
 		return "", ErrKeyNotFound
 	}
 
@@ -337,7 +360,9 @@ func (r *RedisCluster) GetRawKey(keyName string) (string, error) {
 
 	value, err := storage.Get(context.Background(), keyName)
 	if err != nil {
-		log.Debug("Error trying to get value:", err)
+		if !errors.Is(err, redis.Nil) {
+			log.Debug("Error trying to get value:", err)
+		}
 		return "", ErrKeyNotFound
 	}
 
@@ -558,6 +583,21 @@ func (r *RedisCluster) DeleteScanMatch(pattern string) bool {
 		return false
 	}
 	return true
+}
+
+func (r *RedisCluster) DeleteRawKeys(keys []string) bool {
+	storage, err := r.kv()
+	if err != nil {
+		log.Error(err)
+		return false
+	}
+
+	deleted, err := storage.DeleteKeys(context.Background(), keys)
+	if err != nil {
+		log.WithError(err).Error("Error trying to delete keys ")
+		return false
+	}
+	return deleted > 0
 }
 
 // DeleteKeys will remove a group of keys in bulk

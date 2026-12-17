@@ -4,10 +4,11 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/TykTechnologies/tyk/config"
-	"github.com/TykTechnologies/tyk/internal/otel"
-
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/ctx"
+	tykerrors "github.com/TykTechnologies/tyk/internal/errors"
+	"github.com/TykTechnologies/tyk/internal/otel"
 )
 
 const (
@@ -76,13 +77,13 @@ func (k *Oauth2KeyExists) ProcessRequest(w http.ResponseWriter, r *http.Request,
 
 	if len(parts) < 2 {
 		logger.Info("Attempted access with malformed header, no auth header found.")
-
+		ctx.SetErrorClassification(r, tykerrors.ClassifyAuthError(tykerrors.ErrOAuthAuthorizationFieldMissing, k.Name()))
 		return errorAndStatusCode(ErrOAuthAuthorizationFieldMissing)
 	}
 
 	if strings.ToLower(parts[0]) != "bearer" {
 		logger.Info("Bearer token malformed")
-
+		ctx.SetErrorClassification(r, tykerrors.ClassifyAuthError(tykerrors.ErrOAuthAuthorizationFieldMalformed, k.Name()))
 		return errorAndStatusCode(ErrOAuthAuthorizationFieldMalformed)
 	}
 
@@ -95,6 +96,7 @@ func (k *Oauth2KeyExists) ProcessRequest(w http.ResponseWriter, r *http.Request,
 
 	if !keyExists {
 		logger.Warning("Attempted access with non-existent key.")
+		ctx.SetErrorClassification(r, tykerrors.ClassifyAuthError(tykerrors.ErrOAuthKeyNotFound, k.Name()))
 
 		// Fire Authfailed Event
 		AuthFailed(k, r, accessToken)
@@ -112,7 +114,7 @@ func (k *Oauth2KeyExists) ProcessRequest(w http.ResponseWriter, r *http.Request,
 		oauthClientDeleted = val.(bool)
 	} else {
 		// if not cached in memory then hit Redis to get oauth-client from there
-		if _, err := k.Spec.OAuthManager.OsinServer.Storage.GetClient(session.OauthClientID); err != nil {
+		if _, err := k.Spec.OAuthManager.Storage().GetClient(session.OauthClientID); err != nil {
 			// set this oauth client as deleted in memory cache for the next N sec
 			k.Gw.UtilCache.Set(oauthClientDeletedKey, true, checkOAuthClientDeletedInterval)
 			oauthClientDeleted = true
@@ -123,14 +125,18 @@ func (k *Oauth2KeyExists) ProcessRequest(w http.ResponseWriter, r *http.Request,
 	}
 	if oauthClientDeleted {
 		logger.WithField("oauthClientID", session.OauthClientID).Warning("Attempted access for deleted OAuth client.")
+		ctx.SetErrorClassification(r, tykerrors.ClassifyAuthError(tykerrors.ErrOAuthClientDeleted, k.Name()))
 		return errorAndStatusCode(ErrOAuthClientDeleted)
 	}
 
 	// Set session state on context, we will need it later
 	switch k.Spec.BaseIdentityProvidedBy {
 	case apidef.OAuthKey, apidef.UnsetAuth:
-		ctxSetSession(r, &session, false, k.Gw.GetConfig().HashKeys)
-		ctxSetSpanAttributes(r, k.Name(), otel.OAuthClientIDAttribute(session.OauthClientID))
+		hashKeys := k.Gw.GetConfig().HashKeys
+		ctxSetSession(r, &session, false, hashKeys)
+		if hashKeys {
+			ctxSetSpanAttributes(r, k.Name(), otel.OAuthClientIDAttribute(session.KeyHash()))
+		}
 	}
 
 	// Request is valid, carry on

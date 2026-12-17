@@ -22,8 +22,8 @@ import (
 	"io/ioutil"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,9 +39,17 @@ import (
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/ctx"
 	"github.com/TykTechnologies/tyk/header"
+	"github.com/TykTechnologies/tyk/internal/certcheck"
+	"github.com/TykTechnologies/tyk/internal/crypto"
+	tykerrors "github.com/TykTechnologies/tyk/internal/errors"
 	"github.com/TykTechnologies/tyk/internal/graphengine"
+	"github.com/TykTechnologies/tyk/internal/httputil"
+	"github.com/TykTechnologies/tyk/internal/mcp"
 	"github.com/TykTechnologies/tyk/internal/otel"
+	"github.com/TykTechnologies/tyk/internal/roundtrippers"
+	"github.com/TykTechnologies/tyk/internal/service/core"
 	"github.com/TykTechnologies/tyk/regexp"
+	"github.com/TykTechnologies/tyk/storage"
 	"github.com/TykTechnologies/tyk/trace"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -65,7 +73,7 @@ func urlFromService(spec *APISpec, gw *Gateway) (*apidef.HostList, error) {
 		spec.ServiceRefreshInProgress = true
 		defer func() { spec.ServiceRefreshInProgress = false }()
 		sd := ServiceDiscovery{}
-		sd.Init(&spec.Proxy.ServiceDiscovery)
+		sd.Init(&spec.Proxy.ServiceDiscovery, gw)
 		data, err := sd.Target(spec.Proxy.ServiceDiscovery.QueryEndpoint)
 		if err != nil {
 			return nil, err
@@ -124,23 +132,56 @@ func urlFromService(spec *APISpec, gw *Gateway) (*apidef.HostList, error) {
 // httpScheme matches http://* and https://*, case insensitive
 var httpScheme = regexp.MustCompile(`^(?i)https?://`)
 
+// EnsureTransport sanitizes host/protocol pairs and returns a valid URL.
 func EnsureTransport(host, protocol string) string {
 	host = strings.TrimSpace(host)
 	protocol = strings.TrimSpace(protocol)
+
+	// sanitize protocol
+	if protocol == "" {
+		protocol = "http"
+	}
+
+	// Only an inherited h2c is coalesced to http; an explicit h2c:// target survives.
+	if !strings.Contains(host, "://") {
+		host = protocol + "://" + host
+		host = strings.Replace(host, "h2c://", "http://", 1)
+	}
+
 	u, err := url.Parse(host)
 	if err != nil {
 		return host
 	}
-	switch u.Scheme {
-	case "":
-		if protocol == "" {
-			protocol = "http"
-		}
-		u.Scheme = protocol
-	case "h2c":
-		u.Scheme = "http"
-	}
 	return u.String()
+}
+
+func isH2CTarget(target string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(target)), "h2c://")
+}
+
+func upstreamSchemes(spec *APISpec) (hasH2C, hasOther bool) {
+	if spec == nil {
+		return false, false
+	}
+
+	classify := func(target string) {
+		switch {
+		case target == "":
+		case isH2CTarget(target):
+			hasH2C = true
+		default:
+			hasOther = true
+		}
+	}
+
+	classify(spec.Proxy.TargetURL)
+	if spec.Proxy.EnableLoadBalancing {
+		for _, target := range spec.Proxy.Targets {
+			classify(target)
+		}
+	}
+
+	return hasH2C, hasOther
 }
 
 func (gw *Gateway) nextTarget(targetData *apidef.HostList, spec *APISpec) (string, error) {
@@ -159,10 +200,13 @@ func (gw *Gateway) nextTarget(targetData *apidef.HostList, spec *APISpec) (strin
 			if !spec.Proxy.CheckHostAgainstUptimeTests {
 				return host, nil // we don't care if it's up
 			}
-			// As checked by HostCheckerManager.AmIPolling
-			if gw.GlobalHostChecker.store == nil {
-				return host, nil
+
+			// GlobalHostCheck has not been initialized, return the host picked
+			// by round-robin algorithm.
+			if gw.GlobalHostChecker == nil {
+				return host, nil // we don't care if it's up
 			}
+			// As checked by HostCheckerManager.AmIPolling
 			if !gw.GlobalHostChecker.HostDown(host) {
 				return host, nil // we do care and it's up
 			}
@@ -182,6 +226,76 @@ func (gw *Gateway) nextTarget(targetData *apidef.HostList, spec *APISpec) (strin
 		return "", err
 	}
 	return EnsureTransport(gotHost, spec.Protocol), nil
+}
+
+type upstreamRoute struct {
+	target        *url.URL
+	query         string
+	authorityHost string
+	discovered    bool
+	selection     upstreamSelection
+}
+
+func (gw *Gateway) upstreamTargetList(spec *APISpec, logger *logrus.Entry) (*apidef.HostList, upstreamSelection) {
+	switch {
+	case spec.Proxy.ServiceDiscovery.UseDiscoveryService:
+		list, err := urlFromService(spec, gw)
+		if err != nil {
+			logger.Error("[PROXY] [SERVICE DISCOVERY] Failed target lookup: ", err)
+			return nil, upstreamSelection{}
+		}
+		if list == nil {
+			logger.Warning("[PROXY] [SERVICE DISCOVERY] No host list yet, refusing rather than using target_url")
+			return apidef.NewHostList(), upstreamSelection{}
+		}
+		return list, upstreamSelection{}
+
+	case upstreamDNSDiscoveryEnabled(spec):
+		return gw.urlFromDNS(spec)
+
+	default:
+		list := spec.Proxy.StructuredTargetList
+		if spec.Proxy.DNSDiscovery.Enabled && (list == nil || list.Len() == 0) {
+			return nil, upstreamSelection{}
+		}
+		return list, upstreamSelection{}
+	}
+}
+
+func (gw *Gateway) resolveUpstreamTarget(req *http.Request, spec *APISpec, logger *logrus.Entry, target *url.URL, targetQuery string) upstreamRoute {
+	route := upstreamRoute{target: target, query: targetQuery}
+
+	hostList, sel := gw.upstreamTargetList(spec, logger)
+	if hostList == nil || (!spec.Proxy.EnableLoadBalancing && !spec.Proxy.ServiceDiscovery.UseDiscoveryService) {
+		return route
+	}
+
+	var host string
+	var err error
+	if hostList.Len() == 0 {
+		logger.Debug("[PROXY] [LOAD BALANCING] No targets to choose from")
+		host = allHostsDownURL
+		ctx.SetErrorClassification(req, tykerrors.ClassifyNoHealthyUpstreamsError(target.Host))
+	} else if host, err = gw.nextTarget(hostList, spec); err != nil {
+		logger.Error("[PROXY] [LOAD BALANCING] ", err)
+		host = allHostsDownURL
+		ctx.SetErrorClassification(req, tykerrors.ClassifyNoHealthyUpstreamsError(target.Host))
+	}
+
+	lbRemote, err := url.Parse(host)
+	if err != nil {
+		logger.Error("[PROXY] [LOAD BALANCING] Couldn't parse target URL:", err)
+		return route
+	}
+
+	route.target = lbRemote
+	route.query = lbRemote.RawQuery
+	if plan := spec.dnsDiscovery.Load(); plan != nil && host != allHostsDownURL {
+		route.authorityHost = plan.target.Host
+		route.discovered = true
+		route.selection = sel
+	}
+	return route
 }
 
 var (
@@ -218,7 +332,7 @@ func (gw *Gateway) TykNewSingleHostReverseProxy(target *url.URL, spec *APISpec, 
 	})
 
 	if logger == nil {
-		logger = logrus.NewEntry(log)
+		logger = log.NewEntry()
 	}
 
 	logger = logger.WithField("mw", "ReverseProxy")
@@ -230,31 +344,8 @@ func (gw *Gateway) TykNewSingleHostReverseProxy(target *url.URL, spec *APISpec, 
 		target := target
 		gw := gw
 
-		hostList := spec.Proxy.StructuredTargetList
-		switch {
-		case spec.Proxy.ServiceDiscovery.UseDiscoveryService:
-			var err error
-			hostList, err = urlFromService(spec, gw)
-			if err != nil {
-				logger.Error("[PROXY] [SERVICE DISCOVERY] Failed target lookup: ", err)
-				break
-			}
-			fallthrough // implies load balancing, with replaced host list
-		case spec.Proxy.EnableLoadBalancing:
-			host, err := gw.nextTarget(hostList, spec)
-			if err != nil {
-				logger.Error("[PROXY] [LOAD BALANCING] ", err)
-				host = allHostsDownURL
-			}
-			lbRemote, err := url.Parse(host)
-			if err != nil {
-				logger.Error("[PROXY] [LOAD BALANCING] Couldn't parse target URL:", err)
-			} else {
-				// Only replace target if everything is OK
-				target = lbRemote
-				targetQuery = target.RawQuery
-			}
-		}
+		route := gw.resolveUpstreamTarget(req, spec, logger, target, targetQuery)
+		target, targetQuery, authorityHost := route.target, route.query, route.authorityHost
 
 		targetToUse := target
 
@@ -277,14 +368,40 @@ func (gw *Gateway) TykNewSingleHostReverseProxy(target *url.URL, spec *APISpec, 
 		if targetToUse == target {
 			req.URL.Scheme = targetToUse.Scheme
 			req.URL.Host = targetToUse.Host
-			req.URL.Path = singleJoiningSlash(targetToUse.Path, req.URL.Path, spec.Proxy.DisableStripSlash)
-			if req.URL.RawPath != "" {
-				req.URL.RawPath = singleJoiningSlash(targetToUse.Path, req.URL.RawPath, spec.Proxy.DisableStripSlash)
+
+			// MCP/OAuth discovery probes (RFC 9728, RFC 8414) live at the
+			// upstream host root, never under the resource path. When the
+			// configured upstream URL embeds a path (e.g. https://x/v1/mcp),
+			// joining it with /.well-known/... would route discovery to the
+			// wrong location and break the OAuth dance for remote MCP
+			// upstreams. For MCP APIs only, route those probes to the host
+			// root.
+			joinPath := targetToUse.Path
+			if spec.IsMCP() && joinPath != "" && joinPath != "/" && mcp.IsHostRootDiscoveryPath(req.URL.Path) {
+				logger.Debug("MCP discovery path detected; routing to upstream host root")
+				joinPath = ""
 			}
+
+			req.URL.Path = singleJoiningSlash(joinPath, req.URL.Path, spec.Proxy.DisableStripSlash)
+			if req.URL.RawPath != "" {
+				req.URL.RawPath = singleJoiningSlash(joinPath, req.URL.RawPath, spec.Proxy.DisableStripSlash)
+			}
+		}
+
+		if route.discovered {
+			markUpstream(req, upstreamMark{
+				h2c:        strings.EqualFold(req.URL.Scheme, "h2c"),
+				discovered: targetToUse == target,
+				selection:  route.selection,
+			})
 		}
 
 		if !spec.Proxy.PreserveHostHeader {
 			req.Host = targetToUse.Host
+
+			if authorityHost != "" && targetToUse == target {
+				req.Host = authorityHost
+			}
 		}
 
 		if targetQuery == "" || req.URL.RawQuery == "" {
@@ -322,13 +439,10 @@ func (gw *Gateway) TykNewSingleHostReverseProxy(target *url.URL, spec *APISpec, 
 		TykAPISpec:    spec,
 		FlushInterval: time.Duration(spec.GlobalConfig.HttpServerOptions.FlushInterval) * time.Millisecond,
 		logger:        logger,
-		wsUpgrader: websocket.Upgrader{
-			// CheckOrigin is not needed for the upgrader as tyk already provides
-			// its own middlewares for that.
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
-		},
+		// CheckOrigin is set for each handshake in handleGraphQL, because it
+		// must check the inbound request, not the request rewritten for the
+		// upstream.
+		wsUpgrader: websocket.Upgrader{},
 		sp: sync.Pool{
 			New: func() interface{} {
 				buffer := make([]byte, 32*1024)
@@ -379,15 +493,15 @@ type ReverseProxy struct {
 
 var idleConnTimeout = 90
 
-func (p *ReverseProxy) defaultTransport(dialerTimeout float64) *http.Transport {
-	timeout := 30.0
-	if dialerTimeout > 0 {
-		log.Debug("Setting timeout for outbound request to: ", dialerTimeout)
-		timeout = dialerTimeout
+func (p *ReverseProxy) defaultTransport(dialTimeout float64) *http.Transport {
+	if dialTimeout == 0 {
+		dialTimeout = 30.0
 	}
 
+	log.Debug("Setting timeout for outbound request to: ", dialTimeout)
+
 	dialer := &net.Dialer{
-		Timeout:   time.Duration(float64(timeout) * float64(time.Second)),
+		Timeout:   time.Duration(dialTimeout * float64(time.Second)),
 		KeepAlive: 30 * time.Second,
 		DualStack: true,
 	}
@@ -401,15 +515,84 @@ func (p *ReverseProxy) defaultTransport(dialerTimeout float64) *http.Transport {
 	}
 
 	transport := &http.Transport{
-		DialContext:           dialContextFunc,
-		MaxIdleConns:          p.Gw.GetConfig().MaxIdleConns,
-		MaxIdleConnsPerHost:   p.Gw.GetConfig().MaxIdleConnsPerHost, // default is 100
-		IdleConnTimeout:       time.Duration(idleConnTimeout) * time.Second,
-		ResponseHeaderTimeout: time.Duration(dialerTimeout) * time.Second,
+		DialContext:         dialContextFunc,
+		MaxIdleConns:        p.Gw.GetConfig().MaxIdleConns,
+		MaxIdleConnsPerHost: p.Gw.GetConfig().MaxIdleConnsPerHost, // default is 100
+		IdleConnTimeout:     time.Duration(idleConnTimeout) * time.Second,
+
+		// ResponseHeaderTimeout logic moved to roundtrippers.HeadersTimeout decorator.
+		// It was colliding with the enforced (endpoint-level/api-level) timeout.
+		// @see https://tyktech.atlassian.net/browse/TT-17873
+		ResponseHeaderTimeout: time.Duration(0),
 		TLSHandshakeTimeout:   10 * time.Second,
 	}
 
 	return transport
+}
+
+// augmentMCPWWWAuthenticate rewrites the upstream's `WWW-Authenticate`
+// header so its `resource_metadata=` parameter points at the gateway-
+// served PRM URL instead of the upstream's. MCP clients (mcp-remote,
+// Claude Desktop) follow that URL to learn which authorization server
+// protects the resource — and validate the doc's `resource` field
+// against the URL the client actually connected to (RFC 9728 §3.3).
+// Pointing them at the upstream's PRM (the default for spec-compliant
+// upstreams like Notion) makes that origin check fail, so we substitute
+// the gateway URL whenever PRM mirror mode is active for the API.
+//
+// If the upstream's challenge has no `resource_metadata=` at all (e.g.
+// Atlassian Rovo as of 2026-Q2), we append one. Either way the client
+// ends up pointed at our PRM endpoint.
+//
+// `inboundReq` must be the original inbound request (pre-director), so we
+// can build the metadata URL from the gateway's scheme/host — not the
+// upstream's, which is what `res.Request` carries after the proxy
+// director rewrites the URL.
+//
+// No-op for non-MCP-managed APIs, non-401 responses, or APIs without PRM
+// configured.
+func augmentMCPWWWAuthenticate(res *http.Response, inboundReq *http.Request, spec *APISpec) {
+	if res == nil || res.StatusCode != http.StatusUnauthorized {
+		return
+	}
+	if spec == nil || !spec.IsMCPManaged() {
+		return
+	}
+	prm := spec.GetPRMConfig()
+	if prm == nil {
+		return
+	}
+	existing := res.Header.Get(header.WWWAuthenticate)
+	if existing == "" {
+		return
+	}
+	if inboundReq == nil {
+		return
+	}
+
+	var origin string
+	if inboundReq.Host != "" {
+		origin = advertisedOriginForSpec(inboundReq, spec)
+	} else if inboundReq.URL != nil {
+		origin = httputil.ForwardedScheme(inboundReq) + "://" + inboundReq.URL.Host
+	}
+	listen := strings.TrimRight(spec.Proxy.ListenPath, "/")
+	prmURL := origin + "/.well-known/oauth-protected-resource" + listen
+
+	res.Header.Set(header.WWWAuthenticate, replaceOrAppendResourceMetadata(existing, prmURL))
+}
+
+// replaceOrAppendResourceMetadata returns a `WWW-Authenticate` value with
+// its `resource_metadata="…"` parameter set to `prmURL`. If the parameter
+// is already present (regardless of value), it's substituted in place;
+// otherwise the parameter is appended.
+func replaceOrAppendResourceMetadata(headerValue, prmURL string) string {
+	rxResourceMetadata := regexp.MustCompile(`(?i)resource_metadata="[^"]*"`)
+	replacement := fmt.Sprintf(`resource_metadata="%s"`, prmURL)
+	if rxResourceMetadata.MatchString(headerValue) {
+		return rxResourceMetadata.ReplaceAllString(headerValue, replacement)
+	}
+	return headerValue + ", " + replacement
 }
 
 func singleJoiningSlash(targetPath, subPath string, disableStripSlash bool) string {
@@ -507,12 +690,8 @@ var hopHeaders = []string{
 func (p *ReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) ProxyResponse {
 	startTime := time.Now()
 	p.logger.WithField("ts", startTime.UnixNano()).Debug("Started")
-	var resp ProxyResponse
-	if IsGrpcStreaming(req) {
-		resp = p.WrappedServeHTTP(rw, req, false)
-	} else {
-		resp = p.WrappedServeHTTP(rw, req, true)
-	}
+
+	resp := p.WrappedServeHTTP(rw, req, recordDetail(req, p.TykAPISpec))
 
 	finishTime := time.Since(startTime)
 	p.logger.WithField("ns", finishTime.Nanoseconds()).Debug("Finished")
@@ -535,35 +714,38 @@ func (p *ReverseProxy) ServeHTTPForCache(rw http.ResponseWriter, req *http.Reque
 	return resp
 }
 
-const defaultProxyTimeout float64 = 30
-
 func proxyTimeout(spec *APISpec) float64 {
+	const defaultProxyTimeout float64 = 30
 	if spec.GlobalConfig.ProxyDefaultTimeout > 0 {
 		return spec.GlobalConfig.ProxyDefaultTimeout
 	}
 	return defaultProxyTimeout
 }
 
-// CheckHardTimeoutEnforced checks APISpec versions for a fine grained timeout
-// value. The value is defined in seconds, but we're using float64 to enable
-// sub-second durations for tests. Changing to int would break that behaviour.
-func (p *ReverseProxy) CheckHardTimeoutEnforced(spec *APISpec, req *http.Request) (bool, float64) {
+// GetEnforcedTimeoutSettings returns the enforced timeout for the current request by checking
+// timeouts in priority order: endpoint-level timeout first, then API-level timeout, returning
+// 0 and false if neither is configured or enabled.
+func (p *ReverseProxy) GetEnforcedTimeoutSettings(spec *APISpec, req *http.Request) (time.Duration, bool) {
 	if !spec.EnforcedTimeoutEnabled {
-		return false, 0
+		return 0, false
 	}
 
 	vInfo, _ := spec.Version(req)
 	versionPaths := spec.RxPaths[vInfo.Name]
-	found, meta := spec.CheckSpecMatchesStatus(req, versionPaths, HardTimeout)
+	urlSpec, found := spec.FindSpecMatchesStatus(req, versionPaths, HardTimeout)
 	if found {
-		intMeta, ok := meta.(*int)
-		if ok && *intMeta > 0 {
-			p.logger.Debug("HARD TIMEOUT ENFORCED: ", *intMeta)
-			return true, float64(*intMeta)
+		if urlSpec.HardTimeout.TimeoutDuration > 0 {
+			return time.Duration(urlSpec.HardTimeout.TimeoutDuration), true
+		} else if urlSpec.HardTimeout.TimeOut > 0 {
+			return time.Duration(urlSpec.HardTimeout.TimeOut) * time.Second, true
 		}
 	}
 
-	return false, 0
+	if !vInfo.GlobalEnforceTimeoutDisabled && vInfo.GlobalEnforceTimeout != 0 {
+		return time.Duration(vInfo.GlobalEnforceTimeout), true
+	}
+
+	return 0, false
 }
 
 func (p *ReverseProxy) CheckHeaderInRemoveList(hdr string, spec *APISpec, req *http.Request) bool {
@@ -615,7 +797,8 @@ func proxyFromAPI(api *APISpec) func(*http.Request) (*url.URL, error) {
 }
 
 func tlsClientConfig(s *APISpec, gw *Gateway) *tls.Config {
-	config := &tls.Config{}
+	// Explicit cipher settings below overwrite the legacy defaults.
+	config := crypto.ClientTLSDefaults(&tls.Config{})
 
 	if s.Protocol == "tls" || s.Protocol == "tcp" {
 		targetURL, err := url.Parse(s.Proxy.TargetURL)
@@ -676,10 +859,11 @@ func tlsClientConfig(s *APISpec, gw *Gateway) *tls.Config {
 	return config
 }
 
-func (p *ReverseProxy) httpTransport(timeOut float64, rw http.ResponseWriter, req *http.Request, outReq *http.Request) *TykRoundTripper {
+func (p *ReverseProxy) httpTransport(dialTimeout float64, req *http.Request, outReq *http.Request) *TykRoundTripper {
 	p.logger.Debug("Creating new transport")
-	transport := p.defaultTransport(timeOut) // modifies a newly created transport
-	transport.TLSClientConfig = &tls.Config{}
+	transport := p.defaultTransport(dialTimeout) // modifies a newly created transport
+	// Explicit cipher settings below overwrite the legacy defaults.
+	transport.TLSClientConfig = crypto.ClientTLSDefaults(&tls.Config{})
 	transport.Proxy = proxyFromAPI(p.TykAPISpec)
 
 	if p.Gw.GetConfig().ProxySSLInsecureSkipVerify {
@@ -739,19 +923,28 @@ func (p *ReverseProxy) httpTransport(timeOut float64, rw http.ResponseWriter, re
 
 	p.logger.Debug("Out request url: ", outReq.URL.String())
 
-	if outReq.URL.Scheme == "h2c" {
-		p.logger.Info("Enabling h2c mode")
-		h2t := &http2.Transport{
-			// kind of a hack, but for plaintext/H2C requests, pretend to dial TLS
-			DialTLS: func(network, addr string, _ *tls.Config) (net.Conn, error) {
-				return net.Dial(network, addr)
-			},
-			AllowHTTP: true,
-		}
-		return &TykRoundTripper{transport, h2t, p.logger, p.Gw}
+	if rt := p.h2cRoundTripper(outReq, transport); rt != nil {
+		return rt
 	}
 
-	return &TykRoundTripper{transport, nil, p.logger, p.Gw}
+	return &TykRoundTripper{transport: transport}
+}
+
+func (p *ReverseProxy) h2cRoundTripper(outReq *http.Request, transport *http.Transport) *TykRoundTripper {
+	hasH2C, hasOther := upstreamSchemes(p.TykAPISpec)
+	if outReq.URL.Scheme != "h2c" && !hasH2C {
+		return nil
+	}
+
+	if hasH2C && hasOther {
+		p.logger.Warning("[PROXY] Target list mixes h2c:// with another scheme; each target keeps the protocol it was declared with")
+	}
+
+	p.logger.Info("Enabling h2c mode")
+	var dialer net.Dialer
+	rt := newH2CRoundTripper(p.TykAPISpec, transport, dialer.DialContext)
+	rt.h2cOnly = hasH2C && !hasOther
+	return rt
 }
 
 func (p *ReverseProxy) setCommonNameVerifyPeerCertificate(tlsConfig *tls.Config, hostName string) {
@@ -803,44 +996,137 @@ func (p *ReverseProxy) setCommonNameVerifyPeerCertificate(tlsConfig *tls.Config,
 	}
 }
 
-type TykRoundTripper struct {
-	transport    *http.Transport
-	h2ctransport *http2.Transport
-	logger       *logrus.Entry
-	Gw           *Gateway `json:"-"`
-}
-
-func (rt *TykRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+func isInternalLoop(r *http.Request) bool {
+	if r.URL == nil {
+		return false
+	}
 
 	hasInternalHeader := r.Header.Get(apidef.TykInternalApiHeader) != ""
 
-	if r.URL.Scheme == "tyk" || hasInternalHeader {
-		if hasInternalHeader {
+	return r.URL.Scheme == "tyk" || r.URL.Scheme == "tyk-internal" || hasInternalHeader
+}
+
+func internalLoopRoundTripperMiddleware(gw *Gateway, logger *logrus.Entry) roundtrippers.Middleware {
+	return func(next roundtrippers.RoundTripper) roundtrippers.RoundTripper {
+		return roundtrippers.RoundTripperFn(func(r *http.Request) (*http.Response, error) {
+			if !isInternalLoop(r) {
+				return next.RoundTrip(r)
+			}
+
 			r.Header.Del(apidef.TykInternalApiHeader)
+
+			handler, _, found := gw.findInternalHTTPHandlerForLoop(r.Host, nil, r)
+
+			if !found {
+				logger.WithField("looping_url", "tyk://"+r.Host).Error("Couldn't detect target")
+				return nil, errors.New("handler could")
+			}
+
+			logger.WithField("looping_url", "tyk://"+r.Host).Debug("Executing request on internal route")
+
+			return handleInMemoryLoop(handler, r)
+		})
+	}
+}
+
+type TykRoundTripper struct {
+	transport    *http.Transport
+	h2ctransport *http2.Transport
+	h2cUnowned   *http2.Transport
+	h2cOnly      bool
+}
+
+const defaultH2CIdleConnTimeout = 90 * time.Second
+
+func newH2CRoundTripper(spec *APISpec, transport *http.Transport, dial func(dialCtx context.Context, network, addr string) (net.Conn, error)) *TykRoundTripper {
+	rt := &TykRoundTripper{transport: transport}
+
+	rt.h2ctransport = newH2CTransport(func(dialCtx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+		conn, err := dial(dialCtx, network, addr)
+		if err != nil {
+			return nil, err
 		}
+		mark, _ := upstreamMarkFrom(dialCtx)
+		return upstreamDrainRegistry(spec).track(addr, conn, mark.selection)
+	})
+	rt.h2cUnowned = newH2CTransport(func(dialCtx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+		return dial(dialCtx, network, addr)
+	})
 
-		handler, _, found := rt.Gw.findInternalHttpHandlerByNameOrID(r.Host)
-		if !found {
-			rt.logger.WithField("looping_url", "tyk://"+r.Host).Error("Couldn't detect target")
-			return nil, errors.New("handler could")
-		}
+	return rt
+}
 
-		rt.logger.WithField("looping_url", "tyk://"+r.Host).Debug("Executing request on internal route")
+func newH2CTransport(dial func(context.Context, string, string, *tls.Config) (net.Conn, error)) *http2.Transport {
+	return &http2.Transport{
+		DialTLSContext:  dial,
+		AllowHTTP:       true,
+		IdleConnTimeout: defaultH2CIdleConnTimeout,
+	}
+}
 
-		return handleInMemoryLoop(handler, r)
+func (rt *TykRoundTripper) h2cFor(mark upstreamMark, marked bool) *http2.Transport {
+	if marked && !mark.discovered && rt.h2cUnowned != nil {
+		return rt.h2cUnowned
+	}
+	return rt.h2ctransport
+}
+
+func (rt *TykRoundTripper) Retire() {
+	if rt == nil {
+		return
 	}
 
-	if rt.Gw.GetConfig().OpenTelemetry.Enabled {
-		var baseRoundTripper http.RoundTripper = rt.transport
-		if rt.h2ctransport != nil {
-			baseRoundTripper = rt.h2ctransport
-		}
-
-		tr := otel.HTTPRoundTripper(baseRoundTripper)
-		return tr.RoundTrip(r)
+	if rt.transport != nil {
+		rt.transport.DisableKeepAlives = true
+		rt.transport.CloseIdleConnections()
 	}
 	if rt.h2ctransport != nil {
-		return rt.h2ctransport.RoundTrip(r)
+		rt.h2ctransport.CloseIdleConnections()
+	}
+	if rt.h2cUnowned != nil {
+		rt.h2cUnowned.CloseIdleConnections()
+	}
+}
+
+type upstreamMarkKey struct{}
+
+type upstreamMark struct {
+	h2c        bool
+	discovered bool
+	selection  upstreamSelection
+}
+
+func markUpstream(r *http.Request, mark upstreamMark) {
+	core.SetContext(r, context.WithValue(r.Context(), upstreamMarkKey{}, mark))
+}
+
+func markFinalScheme(r *http.Request) {
+	h2c := strings.EqualFold(r.URL.Scheme, "h2c")
+	mark, marked := upstreamMarkOf(r)
+	if marked && mark.h2c == h2c {
+		return
+	}
+	mark.h2c = h2c
+	markUpstream(r, mark)
+}
+
+func upstreamMarkOf(r *http.Request) (upstreamMark, bool) {
+	return upstreamMarkFrom(r.Context())
+}
+
+func upstreamMarkFrom(reqCtx context.Context) (upstreamMark, bool) {
+	mark, marked := reqCtx.Value(upstreamMarkKey{}).(upstreamMark)
+	return mark, marked
+}
+
+func (rt *TykRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	if rt.h2ctransport == nil {
+		return rt.transport.RoundTrip(r)
+	}
+
+	mark, marked := upstreamMarkOf(r)
+	if mark.h2c || (!marked && rt.h2cOnly) {
+		return rt.h2cFor(mark, marked).RoundTrip(r)
 	}
 
 	return rt.transport.RoundTrip(r)
@@ -976,20 +1262,19 @@ func handleInMemoryLoop(handler http.Handler, r *http.Request) (resp *http.Respo
 	return memConnClient.Do(r)
 }
 
-func (p *ReverseProxy) handleOutboundRequest(roundTripper *TykRoundTripper, outreq *http.Request, w http.ResponseWriter) (res *http.Response, hijacked bool, latency time.Duration, err error) {
+func (p *ReverseProxy) handleOutboundRequest(
+	roundTripper http.RoundTripper,
+	inreq, outreq *http.Request,
+	w http.ResponseWriter,
+) (res *http.Response, hijacked bool, latency time.Duration, err error) {
+
 	begin := time.Now()
 	defer func() {
 		latency = time.Since(begin)
 	}()
 
-	if p.TykAPISpec.HasMock {
-		if res, err = p.mockResponse(outreq); res != nil {
-			return
-		}
-	}
-
 	if p.TykAPISpec.GraphQL.Enabled {
-		res, hijacked, err = p.handleGraphQL(roundTripper, outreq, w)
+		res, hijacked, err = p.handleGraphQL(roundTripper, inreq, outreq, w)
 		return
 	}
 
@@ -1001,18 +1286,54 @@ func isCORSPreflight(r *http.Request) bool {
 	return r.Method == http.MethodOptions
 }
 
-func (p *ReverseProxy) handleGraphQL(roundTripper *TykRoundTripper, outreq *http.Request, w http.ResponseWriter) (res *http.Response, hijacked bool, err error) {
+// handleGraphQL serves a GraphQL request. inreq is the request as the Gateway
+// received it, and outreq is the same request rewritten for the upstream.
+func (p *ReverseProxy) handleGraphQL(roundTripper http.RoundTripper, inreq, outreq *http.Request, w http.ResponseWriter) (res *http.Response, hijacked bool, err error) {
 	isWebSocketUpgrade := ctxGetGraphQLIsWebSocketUpgrade(outreq)
 	needsEngine := needsGraphQLExecutionEngine(p.TykAPISpec)
+
+	requestHeadersRewrite := make(map[string]apidef.RequestHeadersRewriteConfig)
+	for key, value := range p.TykAPISpec.GraphQL.Proxy.RequestHeadersRewrite {
+		// Resolved here, once, because these are the only header values the graph engine
+		// adds that no header modifier sees: the transport applies them itself, after the
+		// engine has already finalised the fetch headers.
+		//
+		// Nothing else on this path resolves variables any more. Upstream headers of the
+		// engine, global and per data source alike, are resolved by the header modifier
+		// while the fetch input is built, which is what the subscription connection key is
+		// computed from (TT-17921). A round tripper that walked the outgoing headers
+		// instead used to sit here, and it ran too late for that key, collapsed multi
+		// value headers and expanded variables inside header values the caller had sent.
+		value.Value = p.Gw.ReplaceTykVariables(outreq, value.Value, false)
+		// Use the canonical format of the MIME header key.
+		requestHeadersRewrite[textproto.CanonicalMIMEHeaderKey(key)] = value
+	}
+	wsUpgrader := &p.wsUpgrader
+	if isWebSocketUpgrade {
+		// Browsers don't apply CORS to WebSocket handshakes, so Tyk's CORS
+		// middleware doesn't protect them. Check the inbound request's Origin:
+		// the outbound request carries the upstream's Host.
+		upgrader := p.wsUpgrader
+		upgrader.CheckOrigin = func(*http.Request) bool {
+			return p.TykAPISpec.webSocketOriginAllowed(inreq)
+		}
+		wsUpgrader = &upgrader
+	}
 
 	res, hijacked, err = p.TykAPISpec.GraphEngine.HandleReverseProxy(graphengine.ReverseProxyParams{
 		RoundTripper:       roundTripper,
 		ResponseWriter:     w,
 		OutRequest:         outreq,
-		WebSocketUpgrader:  &p.wsUpgrader,
+		WebSocketUpgrader:  wsUpgrader,
 		NeedsEngine:        needsEngine,
 		IsCORSPreflight:    isCORSPreflight(outreq),
 		IsWebSocketUpgrade: isWebSocketUpgrade,
+		HeadersConfig: graphengine.ReverseProxyHeadersConfig{
+			ProxyOnly: graphengine.ProxyOnlyHeadersConfig{
+				UseImmutableHeaders:   p.TykAPISpec.GraphQL.Proxy.Features.UseImmutableHeaders,
+				RequestHeadersRewrite: requestHeadersRewrite,
+			},
+		},
 	})
 	if err != nil {
 		return nil, hijacked, err
@@ -1028,7 +1349,7 @@ func (p *ReverseProxy) handleGraphQL(roundTripper *TykRoundTripper, outreq *http
 	return res, hijacked, err
 }
 
-func (p *ReverseProxy) sendRequestToUpstream(roundTripper *TykRoundTripper, outreq *http.Request) (res *http.Response, err error) {
+func (p *ReverseProxy) sendRequestToUpstream(roundTripper http.RoundTripper, outreq *http.Request) (res *http.Response, err error) {
 	return roundTripper.RoundTrip(outreq)
 }
 
@@ -1064,6 +1385,15 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 
 	*outreq = *req // includes shallow copies of maps, but okay
 	*logreq = *req
+
+	deepCopyErr := deepCopyBody(req, outreq)
+	if deepCopyErr != nil {
+		p.logger.Debug("Unable to create deep copy of request, err: ", deepCopyErr)
+		p.ErrorHandler.HandleError(rw, logreq, "There was a problem with reading Body of the Request.",
+			http.StatusInternalServerError, true)
+		return ProxyResponse{}
+	}
+
 	// remove context data from the copies
 	setContext(outreq, context.Background())
 	setContext(logreq, context.Background())
@@ -1092,7 +1422,7 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 
 	p.logger.Debug("Outbound request URL: ", outreq.URL.String())
 
-	outReqUpgrade, reqUpType := p.IsUpgrade(req)
+	reqUpType, outReqUpgrade := p.IsUpgrade(req)
 
 	// See RFC 2616, section 14.10.
 	if c := outreq.Header.Get("Connection"); c != "" {
@@ -1133,23 +1463,18 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 	breakerEnforced, breakerConf := p.CheckCircuitBreakerEnforced(p.TykAPISpec, req)
 
 	// set up TLS certificates for upstream if needed
-	var tlsCertificates []tls.Certificate
-	if cert := p.Gw.getUpstreamCertificate(outreq.URL.Host, p.TykAPISpec); cert != nil {
+	cert := p.Gw.getUpstreamCertificate(outreq.URL.Host, p.TykAPISpec)
+	if cert != nil {
 		p.logger.Debug("Found upstream mutual TLS certificate")
-		tlsCertificates = []tls.Certificate{*cert}
+		// Check upstream certificate expiry
+		p.checkUpstreamCertificateExpiry(cert)
 	}
 
 	p.TykAPISpec.Lock()
+	dialOrHeadersTimeout := proxyTimeout(p.TykAPISpec)
+	fallbackHeadersTimeout := time.Duration(dialOrHeadersTimeout) * time.Second
 
-	isTimeoutEnforced, enforcedTimeout := p.CheckHardTimeoutEnforced(p.TykAPISpec, outreq)
-
-	// limit request time with context timeout
-	if isTimeoutEnforced {
-		timeoutContext, cancel := context.WithTimeout(outreq.Context(), time.Duration(enforcedTimeout)*time.Second)
-		defer cancel()
-
-		outreq = outreq.WithContext(timeoutContext)
-	}
+	requestTimeout, isRequestTimeoutEnforced := p.GetEnforcedTimeoutSettings(p.TykAPISpec, outreq)
 
 	// create HTTP transport
 	createTransport := p.TykAPISpec.HTTPTransport == nil
@@ -1160,31 +1485,31 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 	}
 
 	if createTransport {
-		var oldTransport *http.Transport
+		var oldTransport *TykRoundTripper
 
 		if p.TykAPISpec.HTTPTransport != nil {
-			oldTransport = p.TykAPISpec.HTTPTransport.transport
-			// Prevent new idle connections to be generated.
-			oldTransport.DisableKeepAlives = true
+			oldTransport = p.TykAPISpec.HTTPTransport
 		}
 
-		timeout := proxyTimeout(p.TykAPISpec)
-
-		p.TykAPISpec.HTTPTransport = p.httpTransport(timeout, rw, req, outreq)
+		p.TykAPISpec.HTTPTransport = p.httpTransport(dialOrHeadersTimeout, req, outreq)
 		p.TykAPISpec.HTTPTransportCreated = time.Now()
 
-		if oldTransport != nil {
-			oldTransport.CloseIdleConnections()
-		}
+		oldTransport.Retire()
 	}
 
 	roundTripper = p.TykAPISpec.HTTPTransport
 
-	if roundTripper.transport != nil {
-		roundTripper.transport.TLSClientConfig.Certificates = tlsCertificates
+	if roundTripper.transport != nil && cert != nil {
+		roundTripper.transport.TLSClientConfig.Certificates = []tls.Certificate{*cert}
+		roundTripper.transport.TLSClientConfig.GetClientCertificate = func(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return cert, nil
+		}
 	}
 	p.TykAPISpec.Unlock()
 
+	if roundTripper.h2ctransport != nil {
+		markFinalScheme(outreq)
+	}
 	if outreq.URL.Scheme == "h2c" {
 		outreq.URL.Scheme = "http"
 	}
@@ -1205,6 +1530,12 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 
 	}
 
+	if p.TykAPISpec.IsMCP() && mcpResponseMayBeEdited(req) {
+		restrictMCPAcceptEncoding(outreq.Header)
+	}
+
+	p.addAuthInfo(outreq, req)
+
 	// do request round trip
 	var (
 		res             *http.Response
@@ -1213,25 +1544,42 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 		err             error
 	)
 
+	var decoratedRoundTripper = roundtrippers.Combine(
+		roundTripper,
+		internalLoopRoundTripperMiddleware(p.Gw, p.logger),
+		roundtrippers.SkipIf(otel.HTTPRoundTripper, !p.Gw.GetConfig().OpenTelemetry.TracesEnabled()),
+		roundtrippers.Timeout(requestTimeout),
+		roundtrippers.SkipIf(
+			roundtrippers.HeadersTimeout(fallbackHeadersTimeout),
+			isRequestTimeoutEnforced,
+		),
+	)
+
 	if breakerEnforced {
 		if !breakerConf.CB.Ready() {
 			p.logger.Debug("ON REQUEST: Circuit Breaker is in OPEN state")
+			errClass := tykerrors.ClassifyCircuitBreakerError(outreq.URL.Host+outreq.URL.Path, "OPEN")
+			ctx.SetErrorClassification(logreq, errClass)
 			p.ErrorHandler.HandleError(rw, logreq, "Service temporarily unavailable.", 503, true)
 			return ProxyResponse{}
 		}
 		p.logger.Debug("ON REQUEST: Circuit Breaker is in CLOSED or HALF-OPEN state")
 
-		res, isHijacked, upstreamLatency, err = p.handleOutboundRequest(roundTripper, outreq, rw)
+		res, isHijacked, upstreamLatency, err = p.handleOutboundRequest(decoratedRoundTripper, req, outreq, rw)
 		if err != nil || res.StatusCode/100 == 5 {
 			breakerConf.CB.Fail()
 		} else {
 			breakerConf.CB.Success()
 		}
 	} else {
-		res, isHijacked, upstreamLatency, err = p.handleOutboundRequest(roundTripper, outreq, rw)
+		res, isHijacked, upstreamLatency, err = p.handleOutboundRequest(decoratedRoundTripper, req, outreq, rw)
 	}
 
 	if err != nil {
+		// Classify the upstream error for structured access logs
+		errClass := tykerrors.ClassifyUpstreamError(err, outreq.URL.Host+outreq.URL.Path)
+		ctx.SetErrorClassification(logreq, errClass)
+
 		token := ctxGetAuthToken(req)
 
 		var alias string
@@ -1278,11 +1626,15 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 
 	}
 
+	// Note: 5XX classification is handled in SuccessHandler.ServeHTTP() where it
+	// has access to the original request context. Setting classification here
+	// on logreq would be ineffective since access logs read from the original request.
+
 	if isHijacked {
 		return ProxyResponse{UpstreamLatency: upstreamLatency}
 	}
 
-	upgrade, _ := p.IsUpgrade(req)
+	_, upgrade := p.IsUpgrade(req)
 	// Deal with 101 Switching Protocols responses: (WebSocket, h2c, etc)
 	if upgrade && res.StatusCode == 101 {
 		if err := p.handleUpgradeResponse(rw, outreq, res); err != nil {
@@ -1310,6 +1662,34 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 	}
 
 	inres := new(http.Response)
+
+	if httputil.IsStreamingRequest(req) || httputil.IsStreamingResponse(res) {
+		withCache = false
+	}
+
+	// Wrap the response body with an SSE tap for MCP Proxies so that hooks
+	// can inspect and filter individual SSE events before they reach the
+	// client. The tap is transparent to CopyResponse/copyBuffer.
+	if httputil.IsStreamingResponse(res) && p.TykAPISpec.IsMCP() {
+		var hooks []SSEHook
+		if p.logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			hooks = append(hooks, NewLoggingSSEHook(p.logger))
+		}
+		if filterHook := NewMCPListFilterSSEHook(p.TykAPISpec, ses, req); filterHook != nil {
+			hooks = append(hooks, filterHook)
+			// The filter edits events, so a compressed stream is decoded
+			// first. The debug logging hook alone never changes the stream.
+			decodeMCPEventStream(p.TykAPISpec, res, p.logger)
+		}
+		res.Body = NewSSETap(res.Body, hooks...)
+		// Hooks may modify event data, changing the body length. Remove
+		// Content-Length so the client doesn't expect the original size.
+		if len(hooks) > 0 {
+			res.Header.Del("Content-Length")
+			res.ContentLength = -1
+		}
+	}
+
 	if withCache {
 		*inres = *res // includes shallow copies of maps, but okay
 
@@ -1320,7 +1700,7 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 			var bodyBuffer bytes.Buffer
 			bodyBuffer2 := new(bytes.Buffer)
 
-			p.CopyResponse(&bodyBuffer, res.Body, p.flushInterval(res))
+			_ = p.CopyResponse(&bodyBuffer, res.Body, p.flushInterval(res))
 			*bodyBuffer2 = bodyBuffer
 
 			// Create new ReadClosers so we can split output
@@ -1332,6 +1712,13 @@ func (p *ReverseProxy) WrappedServeHTTP(rw http.ResponseWriter, req *http.Reques
 	// We should at least copy the status code in
 	inres.StatusCode = res.StatusCode
 	inres.ContentLength = res.ContentLength
+
+	// Augment the upstream's WWW-Authenticate (RFC 9728 hint for MCP
+	// clients) using the inbound request so we build the gateway URL,
+	// not the rewritten upstream one. Must run before HandleResponse,
+	// which copies res.Header into rw.Header.
+	augmentMCPWWWAuthenticate(res, logreq, p.TykAPISpec)
+
 	p.HandleResponse(rw, res, ses)
 	return ProxyResponse{UpstreamLatency: upstreamLatency, Response: inres}
 }
@@ -1357,14 +1744,7 @@ func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response
 		res.Header.Set(header.Connection, "close")
 	}
 
-	// Add resource headers
-	if ses != nil {
-		// We have found a session, lets report back
-		quotaMax, quotaRemaining, _, quotaRenews := ses.GetQuotaLimitByAPIID(p.TykAPISpec.APIID)
-		res.Header.Set(header.XRateLimitLimit, strconv.Itoa(int(quotaMax)))
-		res.Header.Set(header.XRateLimitRemaining, strconv.Itoa(int(quotaRemaining)))
-		res.Header.Set(header.XRateLimitReset, strconv.Itoa(int(quotaRenews)))
-	}
+	p.Gw.limitHeaderFactory(res.Header).SendQuotas(ses, p.TykAPISpec.APIID)
 
 	copyHeader(rw.Header(), res.Header, p.Gw.GetConfig().IgnoreCanonicalMIMEHeaderKey)
 
@@ -1391,7 +1771,17 @@ func (p *ReverseProxy) HandleResponse(rw http.ResponseWriter, res *http.Response
 		}
 	}
 
-	p.CopyResponse(rw, res.Body, p.flushInterval(res))
+	isStreaming := httputil.IsStreamingResponse(res)
+	copyDst := io.Writer(rw)
+	if isStreaming {
+		if w, cleanup := p.prepareSSEStreaming(rw, res.Body); w != nil {
+			copyDst = w
+			defer cleanup()
+		}
+	}
+	if err := p.CopyResponse(copyDst, res.Body, p.flushInterval(res)); err != nil {
+		p.handleCopyError(rw, err, isStreaming)
+	}
 
 	if len(res.Trailer) == announcedTrailers {
 		copyHeader(rw.Header(), res.Trailer, p.Gw.GetConfig().IgnoreCanonicalMIMEHeaderKey)
@@ -1414,7 +1804,7 @@ func (p *ReverseProxy) flushInterval(res *http.Response) time.Duration {
 
 	// For Server-Sent Events responses, flush immediately.
 	// The MIME type is defined in https://www.w3.org/TR/eventsource/#text-event-stream
-	if resCT == "text/event-stream" {
+	if httputil.IsSSEContentType(resCT) {
 		return -1 // negative means immediately
 	}
 
@@ -1426,7 +1816,7 @@ func (p *ReverseProxy) flushInterval(res *http.Response) time.Duration {
 	return p.FlushInterval
 }
 
-func (p *ReverseProxy) CopyResponse(dst io.Writer, src io.Reader, flushInterval time.Duration) {
+func (p *ReverseProxy) CopyResponse(dst io.Writer, src io.Reader, flushInterval time.Duration) error {
 
 	if flushInterval != 0 {
 		if wf, ok := dst.(writeFlusher); ok {
@@ -1444,7 +1834,11 @@ func (p *ReverseProxy) CopyResponse(dst io.Writer, src io.Reader, flushInterval 
 		}
 	}
 
-	p.copyBuffer(dst, src)
+	_, err := p.copyBuffer(dst, src)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return err
 }
 
 func (p *ReverseProxy) copyBuffer(dst io.Writer, src io.Reader) (int64, error) {
@@ -1455,7 +1849,7 @@ func (p *ReverseProxy) copyBuffer(dst io.Writer, src io.Reader) (int64, error) {
 	var written int64
 	for {
 		nr, rerr := src.Read(*buf)
-		if rerr != nil && rerr != io.EOF && rerr != context.Canceled {
+		if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, context.Canceled) {
 			p.logger.WithFields(logrus.Fields{
 				"prefix": "proxy",
 				"org_id": p.TykAPISpec.OrgID,
@@ -1512,15 +1906,15 @@ func (p *ReverseProxy) handleUpgradeResponse(rw http.ResponseWriter, req *http.R
 	defer close(backConnCloseCh)
 	conn, brw, err := hj.Hijack()
 	if err != nil {
-		return fmt.Errorf("Hijack failed on protocol switch: %v", err)
+		return fmt.Errorf("hijack failed on protocol switch: %w", err)
 	}
 	defer conn.Close()
 	res.Body = nil // so res.Write only writes the headers; we have res.Body in backConn above
 	if err := res.Write(brw); err != nil {
-		return fmt.Errorf("response write: %v", err)
+		return fmt.Errorf("response write: %w", err)
 	}
 	if err := brw.Flush(); err != nil {
-		return fmt.Errorf("response flush: %v", err)
+		return fmt.Errorf("response flush: %w", err)
 	}
 	errc := make(chan error, 1)
 	spc := switchProtocolCopier{user: conn, backend: backConn}
@@ -1626,7 +2020,7 @@ type nopCloser struct {
 // to have it ready for next read-cycle
 func (n nopCloser) Read(p []byte) (int, error) {
 	num, err := n.ReadSeeker.Read(p)
-	if err == io.EOF { // move to start to have it ready for next read cycle
+	if errors.Is(err, io.EOF) { // move to start to have it ready for next read cycle
 		_, seekErr := n.Seek(0, io.SeekStart)
 		if seekErr != nil {
 			log.WithError(seekErr).Error("can't rewind nopCloser")
@@ -1685,7 +2079,7 @@ func (n *nopCloserBuffer) Read(p []byte) (int, error) {
 	}
 
 	// move to start to have it ready for next read cycle
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		_, seekErr := n.Seek(0, io.SeekStart)
 		if seekErr != nil {
 			log.WithError(seekErr).Error("can't rewind nopCloserBuffer")
@@ -1817,25 +2211,140 @@ func nopCloseResponseBody(r *http.Response) {
 	copyResponse(r)
 }
 
-func (p *ReverseProxy) IsUpgrade(req *http.Request) (bool, string) {
-	if !p.Gw.GetConfig().HttpServerOptions.EnableWebSockets {
-		return false, ""
+// Creates a deep copy of source request.Body and replaces target request.Body with it.
+func deepCopyBody(source *http.Request, target *http.Request) error {
+	if source == nil || target == nil || source.Body == nil || httputil.IsStreamingRequest(source) {
+		return nil
 	}
 
-	connection := strings.ToLower(strings.TrimSpace(req.Header.Get(header.Connection)))
-	if connection != "upgrade" {
-		return false, ""
+	bodyBytes, err := io.ReadAll(source.Body)
+	defer func() {
+		source.Body.Close()
+		source.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+		nopCloseRequestBody(source)
+	}()
+	if err != nil {
+		return err
 	}
 
-	upgrade := strings.ToLower(strings.TrimSpace(req.Header.Get("Upgrade")))
-	if upgrade != "" {
-		return true, upgrade
-	}
+	target.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+	nopCloseRequestBody(target)
 
-	return false, ""
+	return nil
 }
 
-// IsGrpcStreaming  determines wether a request represents a grpc streaming req
-func IsGrpcStreaming(r *http.Request) bool {
-	return r.ContentLength == -1 && r.Header.Get(header.ContentType) == "application/grpc"
+// IsUpgrade will return the upgrade header value and true if present for the request.
+// It requires EnableWebSockets to be enabled in the gateway HTTP server config.
+func (p *ReverseProxy) IsUpgrade(req *http.Request) (string, bool) {
+	if !p.Gw.GetConfig().HttpServerOptions.EnableWebSockets {
+		return "", false
+	}
+
+	return httputil.IsUpgrade(req)
+}
+
+func (p *ReverseProxy) addAuthInfo(outReq, req *http.Request) {
+	brokerEnabled := p.TykAPISpec.MCP != nil && p.TykAPISpec.MCP.OAuthBroker != nil && p.TykAPISpec.MCP.OAuthBroker.Enabled
+	if !p.TykAPISpec.UpstreamAuth.IsEnabled() && !brokerEnabled {
+		return
+	}
+
+	if authProvider := core.GetUpstreamAuth(req); authProvider != nil {
+		authProvider.Fill(outReq)
+	}
+}
+
+// initUpstreamCertBatcher initializes the upstream certificate expiry batcher (called lazily via sync.Once)
+func (p *ReverseProxy) initUpstreamCertBatcher() {
+	// Skip if upstream certificates are disabled
+	if p.TykAPISpec.UpstreamCertificatesDisabled {
+		return
+	}
+
+	// Check if there are any upstream certificates configured
+	hasUpstreamCerts := len(p.TykAPISpec.UpstreamCertificates) > 0 ||
+		len(p.TykAPISpec.GlobalConfig.Security.Certificates.Upstream) > 0
+	if !hasUpstreamCerts {
+		return
+	}
+
+	p.logger.
+		WithField("api_id", p.TykAPISpec.APIID).
+		WithField("api_name", p.TykAPISpec.Name).
+		Debug("Initializing upstream certificate expiry check batcher")
+
+	// Initialize Redis store for cooldowns
+	store := &storage.RedisCluster{
+		KeyPrefix:         certcheck.CertCooldownKeyPrefix,
+		ConnectionHandler: p.Gw.StorageConnectionHandler,
+	}
+	store.Connect()
+
+	apiData := certcheck.APIMetaData{
+		APIID:   p.TykAPISpec.APIID,
+		APIName: p.TykAPISpec.Name,
+	}
+
+	var err error
+	cfg := p.Gw.GetConfig()
+	p.TykAPISpec.UpstreamCertExpiryBatcher, err = certcheck.NewCertificateExpiryCheckBatcherWithRole(
+		p.logger,
+		apiData,
+		cfg.Security.CertificateExpiryMonitor,
+		store,
+		p.TykAPISpec.FireEvent,
+		certcheck.CertRoleUpstream,
+		nil, // Upstream certs don't use selective sync
+		nil,
+	)
+
+	if err != nil {
+		p.logger.
+			WithField("api_id", p.TykAPISpec.APIID).
+			WithField("api_name", p.TykAPISpec.Name).
+			Error("Failed to initialize upstream certificate expiry check batcher")
+		return
+	}
+
+	p.TykAPISpec.upstreamCertExpiryCheckContext, p.TykAPISpec.upstreamCertExpiryCancelFunc = context.WithCancel(context.Background())
+	go p.TykAPISpec.UpstreamCertExpiryBatcher.RunInBackground(p.TykAPISpec.upstreamCertExpiryCheckContext)
+}
+
+// checkUpstreamCertificateExpiry checks the expiry of an upstream certificate using the APISpec's batcher
+func (p *ReverseProxy) checkUpstreamCertificateExpiry(cert *tls.Certificate) {
+	// Lazy initialization - only create batcher when first certificate is used
+	p.TykAPISpec.upstreamCertExpiryInitOnce.Do(p.initUpstreamCertBatcher)
+
+	if p.TykAPISpec.UpstreamCertExpiryBatcher == nil {
+		return
+	}
+
+	// Check if the API is being unloaded - if context is cancelled, don't add new certificates
+	if p.TykAPISpec.upstreamCertExpiryCheckContext != nil && p.TykAPISpec.upstreamCertExpiryCheckContext.Err() != nil {
+		return
+	}
+
+	if cert == nil || cert.Leaf == nil {
+		p.logger.Warning("Skipping upstream certificate expiry check: invalid certificate")
+		return
+	}
+
+	certID := crypto.HexSHA256(cert.Leaf.Raw)
+	if certID == "" {
+		p.logger.Warning("Skipping upstream certificate expiry check: empty certificate ID")
+		return
+	}
+
+	certInfo := certcheck.CertInfo{
+		ID:          certID,
+		CommonName:  cert.Leaf.Subject.CommonName,
+		NotAfter:    cert.Leaf.NotAfter,
+		UntilExpiry: time.Until(cert.Leaf.NotAfter),
+	}
+
+	if err := p.TykAPISpec.UpstreamCertExpiryBatcher.Add(certInfo); err != nil {
+		p.logger.
+			WithError(err).
+			Warning("Failed to add upstream certificate to expiry check batch")
+	}
 }

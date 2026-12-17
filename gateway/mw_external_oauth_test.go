@@ -9,10 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/header"
 	"github.com/TykTechnologies/tyk/test"
 )
 
@@ -217,18 +222,13 @@ func TestExternalOAuth_JWT(t *testing.T) {
 		})
 
 		authHeaders := map[string]string{"authorization": jwtToken}
-		flush := func() {
-			if externalOAuthJWKCache != nil {
-				externalOAuthJWKCache.Flush()
-			}
-		}
 
 		t.Run("Direct JWK URL", func(t *testing.T) {
 			t.Run("valid jwk url", func(t *testing.T) {
 				spec.ExternalOAuth.Providers[0].JWT.Source = testHttpJWK
 				_ = ts.Gw.LoadAPI(spec)
 				t.Run("empty cache", func(t *testing.T) {
-					flush()
+					ts.Gw.jwkCache.Flush()
 					_, _ = ts.Run(t, test.TestCase{
 						Headers: authHeaders, Code: http.StatusOK,
 					})
@@ -367,6 +367,8 @@ func TestExternalOAuthMiddleware_introspection(t *testing.T) {
 	}...)
 
 	t.Run("cache", func(t *testing.T) {
+		t.Skip() // DeleteAllKeys interferes with other tests.
+
 		api.ExternalOAuth.Providers[0].Introspection.Cache.Enabled = true
 		api.ExternalOAuth.Providers[0].Introspection.Cache.Timeout = 0
 		ts.Gw.LoadAPI(api)
@@ -382,13 +384,13 @@ func TestExternalOAuthMiddleware_introspection(t *testing.T) {
 		}...)
 
 		// invalidate cache
-		externalOAuthIntrospectionCache.DeleteAllKeys()
+		externalOAuthIntrospectionCache.DeleteAllKeys() // exclusive
 		_, _ = ts.Run(t, []test.TestCase{
 			{Path: "/get", Headers: headers, BodyMatch: "access token is not valid", Code: http.StatusUnauthorized},
 		}...)
 
 		t.Run("expired", func(t *testing.T) {
-			externalOAuthIntrospectionCache.DeleteAllKeys()
+			externalOAuthIntrospectionCache.DeleteAllKeys() // exclusive
 
 			// normally for expired token, the introspection returns active false
 			// this is to get rid of putting delay to wait until expiration
@@ -399,6 +401,138 @@ func TestExternalOAuthMiddleware_introspection(t *testing.T) {
 				{Path: "/get", Headers: headers, BodyMatch: jwt.ErrTokenExpired.Error(), Code: http.StatusUnauthorized},
 			}...)
 		})
+	})
+}
+
+// TestExternalOAuthMiddleware_MissingAuth_NoPRM_KeepsLegacy400 is a
+// backward-compatibility regression guard. The external-OAuth
+// missing-auth status changed from 400 to 401 only when PRM is enabled; an
+// external-OAuth API without PRM must keep returning the historic 400 (and no
+// WWW-Authenticate challenge), so existing consumers are not broken.
+func TestExternalOAuthMiddleware_MissingAuth_NoPRM_KeepsLegacy400(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	const (
+		testClientID     = "test-client-id"
+		testClientSecret = "test-client-secret"
+	)
+
+	introspectionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, err := w.Write([]byte(`{"active": true, "username": "u"}`))
+		assert.NoError(t, err)
+	}))
+	defer introspectionServer.Close()
+
+	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.Proxy.ListenPath = "/ext-oauth-no-prm/"
+		spec.UseKeylessAccess = false
+		spec.ExternalOAuth.Enabled = true
+		spec.ExternalOAuth.Providers = []apidef.Provider{
+			{
+				Introspection: apidef.Introspection{
+					Enabled:           true,
+					URL:               introspectionServer.URL,
+					ClientID:          testClientID,
+					ClientSecret:      testClientSecret,
+					IdentityBaseField: "username",
+				},
+			},
+		}
+	})
+
+	// No Authorization header, no PRM configured -> legacy 400, no challenge.
+	resp, _ := ts.Run(t, test.TestCase{
+		Method:    http.MethodGet,
+		Path:      "/ext-oauth-no-prm/get",
+		BodyMatch: "authorization field missing",
+		Code:      http.StatusBadRequest,
+	})
+	assert.Empty(t, resp.Header.Get("WWW-Authenticate"),
+		"no PRM configured means the legacy 400 is preserved with no WWW-Authenticate challenge")
+}
+
+// TestExternalOAuthMiddleware_PRM_MissingAuth_Returns401 covers the external-OAuth
+// side of the 401 challenge. The middleware is a distinct code path from JWT, and
+// the same PRM-gated 400 -> 401 change applies to it: a missing (or empty)
+// credential on a PRM-enabled external-OAuth API must return 401 with the RFC 9728
+// WWW-Authenticate challenge so an MCP client begins PRM discovery.
+func TestExternalOAuthMiddleware_PRM_MissingAuth_Returns401(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	introspectionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, err := w.Write([]byte(`{"active": true, "username": "u"}`))
+		assert.NoError(t, err)
+	}))
+	defer introspectionServer.Close()
+
+	oasDoc := oas.OAS{
+		T: openapi3.T{
+			OpenAPI: "3.0.3",
+			Info:    &openapi3.Info{Title: "Ext-OAuth PRM 401", Version: "1.0"},
+			Paths:   openapi3.NewPaths(),
+		},
+	}
+	oasDoc.SetTykExtension(&oas.XTykAPIGateway{
+		Info:     oas.Info{Name: "ext-oauth-prm-401", State: oas.State{Active: true}},
+		Upstream: oas.Upstream{URL: "http://httpbin.org"},
+		Server: oas.Server{
+			ListenPath: oas.ListenPath{Value: "/ext-oauth-prm/", Strip: true},
+			Authentication: &oas.Authentication{
+				ProtectedResourceMetadata: &oas.ProtectedResourceMetadata{
+					Enabled:              true,
+					Resource:             "https://api.example.com",
+					AuthorizationServers: []string{"https://auth.example.com"},
+				},
+			},
+		},
+	})
+
+	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.Proxy.ListenPath = "/ext-oauth-prm/"
+		spec.UseKeylessAccess = false
+		spec.IsOAS = true
+		spec.OAS = oasDoc
+		spec.ExternalOAuth.Enabled = true
+		spec.ExternalOAuth.Providers = []apidef.Provider{
+			{
+				Introspection: apidef.Introspection{
+					Enabled:           true,
+					URL:               introspectionServer.URL,
+					ClientID:          "test-client-id",
+					ClientSecret:      "test-client-secret",
+					IdentityBaseField: "username",
+				},
+			},
+		}
+	})
+
+	assertChallenge := func(t *testing.T, resp *http.Response) {
+		t.Helper()
+		wwwAuth := resp.Header.Get(header.WWWAuthenticate)
+		assert.Contains(t, wwwAuth, `Bearer realm="tyk"`)
+		assert.Contains(t, wwwAuth, `resource_metadata=`)
+		assert.Contains(t, wwwAuth, `.well-known/oauth-protected-resource`)
+	}
+
+	t.Run("missing Authorization header", func(t *testing.T) {
+		resp, _ := ts.Run(t, test.TestCase{
+			Method: http.MethodGet,
+			Path:   "/ext-oauth-prm/get",
+			Code:   http.StatusUnauthorized,
+		})
+		assertChallenge(t, resp)
+	})
+
+	t.Run("empty Authorization header", func(t *testing.T) {
+		resp, _ := ts.Run(t, test.TestCase{
+			Method:  http.MethodGet,
+			Path:    "/ext-oauth-prm/get",
+			Headers: map[string]string{"Authorization": ""},
+			Code:    http.StatusUnauthorized,
+		})
+		assertChallenge(t, resp)
 	})
 }
 
@@ -415,4 +549,51 @@ func Test_isExpired(t *testing.T) {
 
 	assert.False(t, isExpired(claimsBuilder(10*time.Minute)))
 	assert.True(t, isExpired(claimsBuilder(-10*time.Minute)))
+}
+
+func TestGetSecretFromJWKURL_FetchError_LogsError(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	ts.Gw.jwkCache.Flush()
+
+	logger, hook := logrustest.NewNullLogger()
+
+	tsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, err := w.Write([]byte("invalid-json-content"))
+		assert.NoError(t, err)
+	}))
+	defer tsServer.Close()
+
+	spec := BuildAPI(func(spec *APISpec) {
+		spec.ExternalOAuth = apidef.ExternalOAuth{
+			Enabled: true,
+			Providers: []apidef.Provider{
+				{
+					JWT: apidef.JWTValidation{
+						Enabled:           true,
+						IdentityBaseField: "user_id",
+						SigningMethod:     RSASign,
+						Source:            tsServer.URL,
+					},
+				},
+			},
+		}
+	})[0]
+
+	baseMw := &BaseMiddleware{Gw: ts.Gw, Spec: spec}
+	baseMw.logger = logger.WithField("mw", "ExternalOAuthMiddleware")
+	k := ExternalOAuthMiddleware{BaseMiddleware: baseMw}
+
+	t.Run("Standard fetch failure triggers logJWKError", func(t *testing.T) {
+		_, err := k.getSecretFromJWKOrConfig("any-kid", spec.ExternalOAuth.Providers[0].JWT)
+		assert.Error(t, err)
+
+		assert.NotEmpty(t, hook.Entries, "Expected a log entry but found none")
+		lastLog := hook.LastEntry()
+		assert.Equal(t, logrus.ErrorLevel, lastLog.Level)
+		assert.Contains(t, lastLog.Message, "Invalid JWKS retrieved from endpoint")
+		assert.Contains(t, lastLog.Message, tsServer.URL)
+	})
 }

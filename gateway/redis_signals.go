@@ -5,20 +5,26 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/TykTechnologies/storage/temporal/model"
+	"github.com/TykTechnologies/storage/kv"
+	"github.com/TykTechnologies/storage/kv/resolver"
+	temporalmodel "github.com/TykTechnologies/storage/temporal/model"
 
-	"github.com/TykTechnologies/goverify"
 	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/storage"
 )
 
 type NotificationCommand string
+
+func (n NotificationCommand) String() string {
+	return string(n)
+}
 
 const (
 	RedisPubSubChannel = "tyk.cluster.notifications"
@@ -35,6 +41,11 @@ const (
 	NoticeGatewayDRLNotification NotificationCommand = "NoticeGatewayDRLNotification"
 	KeySpaceUpdateNotification   NotificationCommand = "KeySpaceUpdateNotification"
 	OAuthPurgeLapsedTokens       NotificationCommand = "OAuthPurgeLapsedTokens"
+	// NoticeDeleteAPICache is the command with which event is emitted from dashboard to invalidate cache for an API.
+	NoticeDeleteAPICache            NotificationCommand = "DeleteAPICache"
+	NoticeUserKeyReset              NotificationCommand = "UserKeyReset"
+	NoticeInvalidateJWKSCacheForAPI NotificationCommand = "InvalidateJWKSCacheForAPI"
+	NoticeClientIdPChanged          NotificationCommand = "ClientIdPChanged"
 )
 
 // Notification is a type that encodes a message published to a pub sub channel (shared between implementations)
@@ -90,12 +101,12 @@ func (gw *Gateway) logPubSubError(err error, message string) bool {
 }
 
 func (gw *Gateway) handleRedisEvent(v interface{}, handled func(NotificationCommand), reloaded func()) {
-	message, ok := v.(model.Message)
+	message, ok := v.(temporalmodel.Message)
 	if !ok {
 		return
 	}
 
-	if message.Type() != model.MessageTypeMessage {
+	if message.Type() != temporalmodel.MessageTypeMessage {
 		return
 	}
 
@@ -131,10 +142,8 @@ func (gw *Gateway) handleRedisEvent(v interface{}, handled func(NotificationComm
 	case NoticeDashboardConfigRequest:
 		gw.handleSendMiniConfig(notif.Payload)
 	case NoticeGatewayDRLNotification:
-		if gw.GetConfig().ManagementNode {
-			// DRL is not initialized, going through would
-			// be mostly harmless but would flood the log
-			// with warnings since DRLManager.Ready == false
+		if gw.isDRLDisabled() {
+			// DRL is disabled - other Rate Limiter is being used or this is a Management Node.
 			return
 		}
 		gw.onServerStatusReceivedHandler(notif.Payload)
@@ -147,6 +156,20 @@ func (gw *Gateway) handleRedisEvent(v interface{}, handled func(NotificationComm
 		if err := gw.purgeLapsedOAuthTokens(); err != nil {
 			log.WithError(err).Errorf("error while purging tokens for event %s", OAuthPurgeLapsedTokens)
 		}
+	case NoticeDeleteAPICache:
+		if ok := gw.invalidateAPICache(notif.Payload); !ok {
+			log.WithError(err).Errorf("cache invalidation failed for: %s", notif.Payload)
+		}
+	case NoticeInvalidateJWKSCacheForAPI:
+		gw.invalidateJWKSCacheByAPIID(notif.Payload)
+	case NoticeClientIdPChanged:
+		// Refresh only the registry — deliberately NOT bundled with NoticeApi*/
+		// NoticePolicyChanged: no router rebuild, no APISpec reload. Debounced,
+		// so a burst of signals coalesces into one rebuild. Direct-Dashboard
+		// mode only; RPC-mode edges refresh on their existing poll/reload tick.
+		gw.refreshIdPRegistry()
+	case NoticeUserKeyReset:
+		gw.handleUserKeyReset(notif.Payload)
 	default:
 		pubSubLog.Warnf("Unknown notification command: %q", notif.Command)
 		return
@@ -168,7 +191,7 @@ func (gw *Gateway) handleKeySpaceEventCacheFlush(payload string) {
 		}
 
 		gw.RPCGlobalCache.Delete("apikey-" + key)
-		gw.SessionCache.Delete(key)
+		gw.evictCachedSession(key)
 	}
 }
 
@@ -191,30 +214,21 @@ func isPayloadSignatureValid(notification Notification) bool {
 			return false
 		}
 	default:
-		if notification.Gw.GetConfig().PublicKeyPath != "" && notification.Gw.NotificationVerifier == nil {
-			var err error
-
-			notification.Gw.NotificationVerifier, err = goverify.LoadPublicKeyFromFile(notification.Gw.GetConfig().PublicKeyPath)
-			if err != nil {
-
-				pubSubLog.Error("Notification signer: Failed loading public key from path: ", err)
-				return false
-			}
+		verifier, err := notification.Gw.SignatureVerifier()
+		if err != nil {
+			pubSubLog.Error("Notification signer: Failed loading public key from path: ", err)
+			return false
 		}
 
-		if notification.Gw.NotificationVerifier != nil {
-
+		if verifier != nil {
 			signed, err := base64.StdEncoding.DecodeString(notification.Signature)
 			if err != nil {
-
 				pubSubLog.Error("Failed to decode signature: ", err)
 				return false
 			}
 
-			if err := notification.Gw.NotificationVerifier.Verify([]byte(notification.Payload), signed); err != nil {
-
+			if err := verifier.Verify([]byte(notification.Payload), signed); err != nil {
 				pubSubLog.Error("Could not verify notification: ", err, ": ", notification)
-
 				return false
 			}
 
@@ -250,7 +264,7 @@ func (r *RedisNotifier) Notify(notif interface{}) bool {
 	// pubSubLog.Debug("Sending notification", notif)
 
 	if err := r.store.Publish(r.channel, string(toSend)); err != nil {
-		if err != storage.ErrRedisIsDown {
+		if !errors.Is(err, storage.ErrRedisIsDown) {
 			pubSubLog.Error("Could not send notification: ", err)
 		}
 		return false
@@ -319,5 +333,90 @@ func (gw *Gateway) handleDashboardZeroConfMessage(payload string) {
 	if setHostname {
 		gw.SetConfig(globalConf)
 		pubSubLog.Info("Hostname set with dashboard zeroconf signal")
+	}
+}
+
+// updateKeyInStore updates the API key in the specified KV store
+func (gw *Gateway) updateKeyInStore(keyPath, newKey string) {
+	if keyPath == "" {
+		return
+	}
+
+	canonical, ok := legacyWriteRefToKV(keyPath)
+	if !ok {
+		return
+	}
+
+	ref, _, err := resolver.ParseReference(canonical)
+	if err != nil {
+		log.WithError(err).Warn("Cannot persist rotated API key: malformed KV reference")
+		return
+	}
+
+	// ref.Store is always present otherwise the reference is malformed
+	store, err := gw.kvRegistry.GetStore(ref.Store)
+	if err != nil {
+		log.WithError(err).Warnf("Cannot persist rotated API key: KV store %q not found", ref.Store)
+		return
+	}
+
+	setter, ok := kv.AsSetter(store)
+	if !ok {
+		log.Warnf("Cannot persist rotated API key: KV store %q is not writable", ref.Store)
+		return
+	}
+
+	value := newKey
+	if ref.Field != "" {
+		b, err := json.Marshal(map[string]string{ref.Field: newKey})
+		if err != nil {
+			log.WithError(err).Error("Failed to encode rotated API key")
+			return
+		}
+
+		value = string(b)
+	}
+
+	if err := setter.Set(gw.ctx, ref.Path, value); err != nil {
+		log.WithError(err).Errorf("Failed to update API key in KV store: %q", ref.Store)
+		return
+	}
+
+	log.Infof("Successfully updated API key in KV store %q", ref.Store)
+}
+
+// handleUserKeyReset processes a user key reset notification
+func (gw *Gateway) handleUserKeyReset(payload string) {
+	keys := strings.Split(payload, ":")
+	if len(keys) != 2 {
+		log.Error("Invalid user key reset payload")
+		return
+	}
+
+	keys = strings.Split(keys[0], ".")
+	if len(keys) != 2 {
+		log.Error("Invalid user key reset payload")
+		return
+	}
+
+	oldKey := keys[0]
+	newKey := keys[1]
+
+	config := gw.GetConfig()
+
+	if oldKey == config.SlaveOptions.APIKey {
+		config.SlaveOptions.APIKey = newKey
+		gw.SetConfig(config)
+
+		// If we're using a KV store, update the API key there as well
+		gw.updateKeyInStore(config.Private.EdgeOriginalAPIKeyPath, newKey)
+
+		if gw.isRPCMode() {
+			ok := gw.RPCListener.Connect()
+			if !ok {
+				log.Error("Failed to establish RPC connection")
+			}
+
+		}
 	}
 }

@@ -1,17 +1,15 @@
 package gateway
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	cryptoRand "crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"strings"
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/TykTechnologies/tyk/internal/compression"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/storage"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -19,6 +17,17 @@ import (
 const RPCKeyPrefix = "rpc:"
 const BackupApiKeyBase = "node-definition-backup:"
 const BackupPolicyKeyBase = "node-policy-backup:"
+const BackupClientIdPKeyBase = "node-clientidp-backup:"
+
+// backupKind identifies the type of data being compressed or decompressed,
+// used for log and error messages. Defining it as a named type lets the
+// compiler catch mismatched or missing kind arguments at the call sites.
+type backupKind string
+
+const (
+	backupKindAPIDefinitions backupKind = "API Definitions"
+	backupKindPolicies       backupKind = "Policies"
+)
 
 func getTagListAsString(tags []string) string {
 	tagList := ""
@@ -33,24 +42,30 @@ func (gw *Gateway) LoadDefinitionsFromRPCBackup() ([]*APISpec, error) {
 	tagList := getTagListAsString(gw.GetConfig().DBAppConfOptions.Tags)
 	checkKey := BackupApiKeyBase + tagList
 
-	store := storage.RedisCluster{KeyPrefix: RPCKeyPrefix, ConnectionHandler: gw.StorageConnectionHandler}
+	store := &storage.RedisCluster{KeyPrefix: RPCKeyPrefix, ConnectionHandler: gw.StorageConnectionHandler}
 	connected := store.Connect()
+
 	log.Info("[RPC] --> Loading API definitions from backup")
 
 	if !connected {
 		return nil, errors.New("[RPC] --> RPC Backup recovery failed: redis connection failed")
 	}
 
-	secret := rightPad2Len(gw.GetConfig().Secret, "=", 32)
+	secret := crypto.GetPaddedString(gw.GetConfig().Secret)
 	cryptoText, err := store.GetKey(checkKey)
 	if err != nil {
 		return nil, errors.New("[RPC] --> Failed to get node backup (" + checkKey + "): " + err.Error())
 	}
 
-	apiListAsString := decrypt([]byte(secret), cryptoText)
+	decrypted := crypto.Decrypt(secret, cryptoText)
+
+	apiList, err := gw.decompressAPIBackup(decrypted)
+	if err != nil {
+		return nil, err
+	}
 
 	a := APIDefinitionLoader{Gw: gw}
-	return a.processRPCDefinitions(apiListAsString, gw)
+	return a.processRPCDefinitions(apiList, gw)
 }
 
 func (gw *Gateway) saveRPCDefinitionsBackup(list string) error {
@@ -63,7 +78,7 @@ func (gw *Gateway) saveRPCDefinitionsBackup(list string) error {
 
 	log.Info("--> Connecting to DB")
 
-	store := storage.RedisCluster{KeyPrefix: RPCKeyPrefix, ConnectionHandler: gw.StorageConnectionHandler}
+	store := &storage.RedisCluster{KeyPrefix: RPCKeyPrefix, ConnectionHandler: gw.StorageConnectionHandler}
 	connected := store.Connect()
 
 	log.Info("--> Connected to DB")
@@ -72,38 +87,158 @@ func (gw *Gateway) saveRPCDefinitionsBackup(list string) error {
 		return errors.New("--> RPC Backup save failed: redis connection failed")
 	}
 
-	secret := rightPad2Len(gw.GetConfig().Secret, "=", 32)
-	cryptoText := encrypt([]byte(secret), list)
-	err := store.SetKey(BackupApiKeyBase+tagList, cryptoText, -1)
-	if err != nil {
+	secret := crypto.GetPaddedString(gw.GetConfig().Secret)
+	dataToEncrypt := gw.compressAPIBackup(list)
+
+	cryptoText := crypto.Encrypt(secret, dataToEncrypt)
+	if err := store.SetKey(BackupApiKeyBase+tagList, cryptoText, -1); err != nil {
 		return errors.New("Failed to store node backup: " + err.Error())
 	}
 
 	return nil
 }
 
-func (gw *Gateway) LoadPoliciesFromRPCBackup() (map[string]user.Policy, error) {
+// compressBackup compresses backup data using Zstd if enabled, logging with the
+// provided kind label. Returns the original data unchanged if compression is
+// disabled or fails.
+func (gw *Gateway) compressBackup(list string, enabled bool, kind backupKind) string {
+	if !enabled {
+		log.Debugf("[RPC] --> %s compression disabled", kind)
+		return list
+	}
+
+	compressed, err := compression.CompressZstd([]byte(list))
+	if err != nil {
+		log.WithError(err).Errorf("[RPC] --> Failed to compress %s, storing uncompressed", kind)
+		return list
+	}
+	log.Debugf("[RPC] --> %s compressed with Zstd", kind)
+	return string(compressed)
+}
+
+// decompressBackup decompresses Zstd-compressed backup data if the magic bytes
+// are present, logging with the provided kind label. The max decompressed size
+// is enforced by DecompressZstd via the decoder pool. Uncompressed data is
+// returned as-is; the size limit does not apply because there is no expansion.
+func (gw *Gateway) decompressBackup(decrypted string, kind backupKind) (string, error) {
+	data := []byte(decrypted)
+
+	if compression.IsZstdCompressed(data) {
+		decompressed, err := compression.DecompressZstd(data)
+		if err != nil {
+			return "", fmt.Errorf("[RPC] --> Failed to decompress %s backup: %w", kind, err)
+		}
+
+		log.Debugf("[RPC] --> Loaded compressed %s from backup", kind)
+		return string(decompressed), nil
+	}
+
+	log.Debugf("[RPC] --> Loaded uncompressed %s from backup", kind)
+	return decrypted, nil
+}
+
+func (gw *Gateway) compressAPIBackup(list string) string {
+	return gw.compressBackup(list, gw.GetConfig().Storage.CompressAPIDefinitions, backupKindAPIDefinitions)
+}
+
+func (gw *Gateway) decompressAPIBackup(decrypted string) (string, error) {
+	return gw.decompressBackup(decrypted, backupKindAPIDefinitions)
+}
+
+func (gw *Gateway) compressPolicyBackup(list string) string {
+	return gw.compressBackup(list, gw.GetConfig().Storage.CompressPolicies, backupKindPolicies)
+}
+
+func (gw *Gateway) decompressPolicyBackup(decrypted string) (string, error) {
+	return gw.decompressBackup(decrypted, backupKindPolicies)
+}
+
+// LoadIdPsFromRPCBackup restores the client-IdP registry payload saved on the
+// last successful RPC sync, used when the edge gateway is in emergency mode and
+// MDCB is unreachable — the sibling of LoadDefinitionsFromRPCBackup.
+func (gw *Gateway) LoadIdPsFromRPCBackup() ([]IdP, error) {
+	if gw.StorageConnectionHandler == nil {
+		return nil, errors.New("[RPC] --> RPC Client-IdP Backup recovery failed: no storage connection handler")
+	}
+
+	tagList := getTagListAsString(gw.GetConfig().DBAppConfOptions.Tags)
+	checkKey := BackupClientIdPKeyBase + tagList
+
+	store := &storage.RedisCluster{KeyPrefix: RPCKeyPrefix, ConnectionHandler: gw.StorageConnectionHandler}
+	connected := store.Connect()
+
+	log.Info("[RPC] --> Loading client IdPs from backup")
+
+	if !connected {
+		return nil, errors.New("[RPC] --> RPC Client-IdP Backup recovery failed: redis connection failed")
+	}
+
+	secret := crypto.GetPaddedString(gw.GetConfig().Secret)
+	cryptoText, err := store.GetKey(checkKey)
+	if err != nil {
+		return nil, errors.New("[RPC] --> Failed to get node client-idp backup (" + checkKey + "): " + err.Error())
+	}
+
+	// The payload is small, so it is stored raw (encrypted only, no compression).
+	decrypted := crypto.Decrypt(secret, cryptoText)
+	return unmarshalIdPs([]byte(decrypted))
+}
+
+// saveRPCIdPsBackup stores the raw GetClientIdPs payload (a JSON array) to Redis
+// so emergency mode can restore the registry — the sibling of
+// saveRPCDefinitionsBackup.
+func (gw *Gateway) saveRPCIdPsBackup(list string) error {
+	if !json.Valid([]byte(list)) {
+		return errors.New("--> RPC Client-IdP Backup save failure: wrong format, skipping")
+	}
+	if gw.StorageConnectionHandler == nil {
+		return errors.New("--> RPC Client-IdP Backup save failed: no storage connection handler")
+	}
+
+	tagList := getTagListAsString(gw.GetConfig().DBAppConfOptions.Tags)
+
+	store := storage.RedisCluster{KeyPrefix: RPCKeyPrefix, ConnectionHandler: gw.StorageConnectionHandler}
+	connected := store.Connect()
+	if !connected {
+		return errors.New("--> RPC Client-IdP Backup save failed: redis connection failed")
+	}
+
+	secret := crypto.GetPaddedString(gw.GetConfig().Secret)
+	cryptoText := crypto.Encrypt(secret, list) // stored raw (small payload, no compression)
+	if err := store.SetKey(BackupClientIdPKeyBase+tagList, cryptoText, -1); err != nil {
+		return errors.New("failed to store node client-idp backup: " + err.Error())
+	}
+
+	return nil
+}
+
+func (gw *Gateway) LoadPoliciesFromRPCBackup() ([]user.Policy, error) {
 	tagList := getTagListAsString(gw.GetConfig().DBAppConfOptions.Tags)
 	checkKey := BackupPolicyKeyBase + tagList
 
-	store := storage.RedisCluster{KeyPrefix: RPCKeyPrefix, ConnectionHandler: gw.StorageConnectionHandler}
-
+	store := &storage.RedisCluster{KeyPrefix: RPCKeyPrefix, ConnectionHandler: gw.StorageConnectionHandler}
 	connected := store.Connect()
+
 	log.Info("[RPC] Loading Policies from backup")
 
 	if !connected {
 		return nil, errors.New("[RPC] --> RPC Policy Backup recovery failed: redis connection failed")
 	}
 
-	secret := rightPad2Len(gw.GetConfig().Secret, "=", 32)
+	secret := crypto.GetPaddedString(gw.GetConfig().Secret)
 	cryptoText, err := store.GetKey(checkKey)
-	listAsString := decrypt([]byte(secret), cryptoText)
-
 	if err != nil {
 		return nil, errors.New("[RPC] --> Failed to get node policy backup (" + checkKey + "): " + err.Error())
 	}
 
-	if policies, err := parsePoliciesFromRPC(listAsString, gw.GetConfig().Policies.AllowExplicitPolicyID); err != nil {
+	decrypted := crypto.Decrypt(secret, cryptoText)
+
+	listAsString, err := gw.decompressPolicyBackup(decrypted)
+	if err != nil {
+		return nil, err
+	}
+
+	if policies, err := parsePoliciesFromRPC(listAsString); err != nil {
 		log.WithFields(logrus.Fields{
 			"prefix": "policy",
 		}).Error("Failed decode: ", err)
@@ -132,71 +267,13 @@ func (gw *Gateway) saveRPCPoliciesBackup(list string) error {
 		return errors.New("--> RPC Backup save failed: redis connection failed")
 	}
 
-	secret := rightPad2Len(gw.GetConfig().Secret, "=", 32)
-	cryptoText := encrypt([]byte(secret), list)
+	secret := crypto.GetPaddedString(gw.GetConfig().Secret)
+	dataToEncrypt := gw.compressPolicyBackup(list)
+	cryptoText := crypto.Encrypt(secret, dataToEncrypt)
 	err := store.SetKey(BackupPolicyKeyBase+tagList, cryptoText, -1)
 	if err != nil {
 		return errors.New("Failed to store node backup: " + err.Error())
 	}
 
 	return nil
-}
-
-// encrypt string to base64 crypto using AES
-func encrypt(key []byte, text string) string {
-	plaintext := []byte(text)
-
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		log.Error(err)
-		return ""
-	}
-
-	// The IV needs to be unique, but not secure. Therefore it's common to
-	// include it at the beginning of the ciphertext.
-	ciphertext := make([]byte, aes.BlockSize+len(plaintext))
-	iv := ciphertext[:aes.BlockSize]
-	if _, err := io.ReadFull(cryptoRand.Reader, iv); err != nil {
-		log.Error(err)
-		return ""
-	}
-
-	stream := cipher.NewCFBEncrypter(block, iv)
-	stream.XORKeyStream(ciphertext[aes.BlockSize:], plaintext)
-
-	// convert to base64
-	return base64.URLEncoding.EncodeToString(ciphertext)
-}
-
-// decrypt from base64 to decrypted string
-func decrypt(key []byte, cryptoText string) string {
-	ciphertext, _ := base64.URLEncoding.DecodeString(cryptoText)
-
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		log.Error(err)
-		return ""
-	}
-
-	// The IV needs to be unique, but not secure. Therefore it's common to
-	// include it at the beginning of the ciphertext.
-	if len(ciphertext) < aes.BlockSize {
-		log.Error("ciphertext too short")
-		return ""
-	}
-	iv := ciphertext[:aes.BlockSize]
-	ciphertext = ciphertext[aes.BlockSize:]
-
-	stream := cipher.NewCFBDecrypter(block, iv)
-
-	// XORKeyStream can work in-place if the two arguments are the same.
-	stream.XORKeyStream(ciphertext, ciphertext)
-
-	return string(ciphertext)
-}
-
-func rightPad2Len(s, padStr string, overallLen int) string {
-	padCountInt := 1 + (overallLen-len(padStr))/len(padStr)
-	retStr := s + strings.Repeat(padStr, padCountInt)
-	return retStr[:overallLen]
 }

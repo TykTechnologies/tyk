@@ -71,9 +71,58 @@ To build and test Tyk use built-in `go` commands: `go build` and `go test -v`. I
 
 Currently, in order for tests to pass, a **Redis host is required**. We know, this is terrible and should be handled with an interface, and it is, however in the current version there is a hard requirement for the application to have its default memory setup to use Redis as part of a deployment, this is to make it easier to install the application for the end-user. Future versions will work around this, or we may drop the memory requirement. The simplest way to run Redis is to use official Docker image [https://hub.docker.com/_/redis/](https://hub.docker.com/_/redis/)
 
-### Adding dependencies
+#### Using Task Commands
 
-If your patch depends on new packages, ensure that they will be put in `/vendor` folder. Here at Tyk we use `govendor` for managing our dependencies. Adding new dependencies can be done using following command: `govendor fetch github.com/alicebob/miniredis`.
+In addition to the standard Go commands, we also provide [Task](https://taskfile.dev/) commands to simplify the setup and local dev process.
+If you haven't installed Task yet, please follow the [installation instructions](https://taskfile.dev/installation).
+
+Once Task is installed, you can use the following commands:
+
+```shell
+task setup   # Sets up the project dependencies, including pre-commit hooks
+task test:integration    # Runs the tests
+task lint    # Runs linting checks
+```
+
+#### Running the CI tests locally
+
+`task test:local` runs the same Go tests as the CI `test` job, with the same tags and flags, but it does not start any services. Redis must already run on `localhost:6379` and the test httpbin on `127.0.0.1:3123` (or `HTTPBIN_IMAGE`); `task services:up` starts both.
+
+Before it builds anything, the task runs `task test:preflight`. It checks:
+
+- `go` with cgo and a C compiler (the test plugins need them), and its install directory (`go env GOPATH`/bin or `GOBIN`) on `PATH`
+- `jq`
+- Python 3.11 or older with its `python3.X-config` on `PATH`, and the `setuptools` and `protobuf==4.24.4` packages
+- Redis and httpbin
+- the fixed ports the tests listen on, which must be free
+- that `TMPDIR` is not a symlinked path (on macOS it is, under `/var`)
+
+If something is missing, it prints the command that fixes it on your OS and stops. It installs nothing itself. The one Go tool the task needs, `gotestsum`, is installed once with `go install`.
+
+```shell
+task test:local                        # The full suite, as CI runs it
+task test:local -- -race -run TestKey  # Extra go test flags go after --
+```
+
+The JSON output goes to `coverage/gateway-all.json`, and a summary with the slowest tests is printed at the end.
+
+#### BASE_BRANCH Configuration
+
+The linting and code generation tasks automatically detect the appropriate base branch for comparison:
+
+- **Default behavior**: Compares against `master` branch
+- **Merge/release branches**: If your branch name follows the pattern `merge/release-X.X/*` (e.g., `merge/release-5.8/feature-name`), tasks will automatically compare against `release-X.X`
+- **Manual override**: Set the `BASE_BRANCH` environment variable to specify a custom base branch
+
+```shell
+# Automatic detection (default)
+task lint              # Uses master for regular branches, release-X.X for merge/release-* branches
+
+# Manual override
+BASE_BRANCH=release-5.8 task lint    # Explicitly compare against release-5.8
+```
+
+This automatic base branch detection ensures that linting and code generation only run on files that have changed compared to the appropriate base branch, and git hooks (pre-commit, pre-push) validate changes against the correct baseline.
 
 ### Geo IP features
 This product utilises GeoLite2 data created by MaxMind, available from [http://www.maxmind.com](http://www.maxmind.com).

@@ -6,41 +6,9 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	otelconfig "github.com/TykTechnologies/opentelemetry/config"
 	semconv "github.com/TykTechnologies/opentelemetry/semconv/v1.0.0"
 	tyktrace "github.com/TykTechnologies/opentelemetry/trace"
 	"github.com/TykTechnologies/tyk/apidef"
-)
-
-// general type aliases
-type (
-	TracerProvider = tyktrace.Provider
-
-	OpenTelemetry = otelconfig.OpenTelemetry
-
-	Sampling = otelconfig.Sampling
-
-	SpanAttribute = tyktrace.Attribute
-
-	Span = tyktrace.Span
-)
-
-// HTTP Handlers
-var (
-	HTTPHandler = tyktrace.NewHTTPHandler
-
-	HTTPRoundTripper = tyktrace.NewHTTPTransport
-)
-
-// span const
-const (
-	SPAN_STATUS_OK    = tyktrace.SPAN_STATUS_OK
-	SPAN_STATUS_ERROR = tyktrace.SPAN_STATUS_ERROR
-	SPAN_STATUS_UNSET = tyktrace.SPAN_STATUS_UNSET
-)
-
-const (
-	NON_VERSIONED = "Non Versioned"
 )
 
 func ContextWithSpan(ctx context.Context, span tyktrace.Span) context.Context {
@@ -53,15 +21,20 @@ func ContextWithSpan(ctx context.Context, span tyktrace.Span) context.Context {
 func InitOpenTelemetry(ctx context.Context, logger *logrus.Logger, gwConfig *OpenTelemetry, id string, version string,
 	useRPC bool, groupID string, isSegmented bool, segmentTags []string) TracerProvider {
 
+	libCfg := gwConfig.LibraryConfig()
 	traceLogger := logger.WithFields(logrus.Fields{
-		"exporter":           gwConfig.Exporter,
-		"endpoint":           gwConfig.Endpoint,
-		"connection_timeout": gwConfig.ConnectionTimeout,
+		"exporter":              libCfg.Exporter,
+		"endpoint":              libCfg.Endpoint,
+		"connection_timeout":    libCfg.ConnectionTimeout,
+		"span_processor_type":   libCfg.SpanProcessorType,
+		"max_queue_size":        libCfg.SpanBatchConfig.MaxQueueSize,
+		"max_export_batch_size": libCfg.SpanBatchConfig.MaxExportBatchSize,
+		"batch_timeout":         libCfg.SpanBatchConfig.BatchTimeout,
 	})
 
 	provider, errOtel := tyktrace.NewProvider(
 		tyktrace.WithContext(ctx),
-		tyktrace.WithConfig(gwConfig),
+		tyktrace.WithConfig(gwConfig.LibraryConfig()),
 		tyktrace.WithLogger(traceLogger),
 		tyktrace.WithServiceID(id),
 		tyktrace.WithServiceVersion(version),
@@ -127,19 +100,57 @@ func APIVersionAttribute(version string) SpanAttribute {
 	return semconv.TykAPIVersion(version)
 }
 
+// OriginalPathSpanAttribute creates a span attribute for the original client
+// request path before any middleware transformations (e.g., listen path stripping).
+func OriginalPathSpanAttribute(path string) SpanAttribute {
+	return tyktrace.NewAttribute("tyk.original_path", path)
+}
+
 var APIKeyAttribute = semconv.TykAPIKey
 
 var APIKeyAliasAttribute = semconv.TykAPIKeyAlias
 
 var OAuthClientIDAttribute = semconv.TykOauthID
 
+const (
+	TykTraceIDHeader = "X-Tyk-Trace-Id"
+)
+
 func SpanFromContext(ctx context.Context) tyktrace.Span {
 	return tyktrace.SpanFromContext(ctx)
 }
 
-func AddTraceID(ctx context.Context, w http.ResponseWriter) {
+func ExtractTraceID(ctx context.Context) string {
 	span := SpanFromContext(ctx)
 	if span.SpanContext().HasTraceID() {
-		w.Header().Set("X-Tyk-Trace-Id", span.SpanContext().TraceID().String())
+		return span.SpanContext().TraceID().String()
 	}
+	return ""
+}
+
+// ExtractTraceAndSpanID extracts both trace ID and span ID from the context.
+// Returns empty strings if no valid span context exists.
+func ExtractTraceAndSpanID(ctx context.Context) (traceID, spanID string) {
+	span := SpanFromContext(ctx)
+	spanCtx := span.SpanContext()
+
+	if spanCtx.IsValid() {
+		traceID = spanCtx.TraceID().String()
+		spanID = spanCtx.SpanID().String()
+	}
+
+	return traceID, spanID
+}
+
+func addTraceIDToResponseHeader(w http.ResponseWriter, traceID string) {
+	w.Header().Set(TykTraceIDHeader, traceID)
+}
+
+func AddTraceID(ctx context.Context, w http.ResponseWriter) {
+	traceID := ExtractTraceID(ctx)
+	if traceID == "" {
+		return
+	}
+
+	addTraceIDToResponseHeader(w, traceID)
 }

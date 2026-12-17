@@ -12,6 +12,7 @@ import (
 	"github.com/TykTechnologies/storage/temporal/model"
 
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 )
 
 // ConnectionHandler is a wrapper around the storage connection.
@@ -275,8 +276,23 @@ func NewConnector(connType string, conf config.Config) (model.Connector, error) 
 			KeyFile:            cfg.KeyFile,
 			MinVersion:         cfg.TLSMinVersion,
 			MaxVersion:         cfg.TLSMaxVersion,
+			// The storage settings have no cipher list, so legacy_tls_defaults
+			// applies when it is on.
+			CipherSuites: legacyCipherSuites(),
 		}
 		opts = append(opts, model.WithTLS(&tls))
+	}
+
+	if cfg.IAMAuth.Enabled {
+		iamOpt, err := buildIAMAuthOption(context.Background(), cfg.IAMAuth)
+		if err != nil {
+			return nil, err
+		}
+		if !cfg.UseSSL {
+			log.Warning("IAM auth is enabled without TLS (use_ssl=false); " +
+				"in-transit encryption is strongly recommended for cloud-managed Redis/Valkey")
+		}
+		opts = append(opts, iamOpt)
 	}
 
 	return connector.NewConnector(model.RedisV9Type, opts...)
@@ -293,4 +309,14 @@ func getExponentialBackoff() *backoff.ExponentialBackOff {
 	exponentialBackoff.MaxElapsedTime = 0
 
 	return exponentialBackoff
+}
+
+// legacyCipherSuites returns the cipher suites of legacy_tls_defaults when it is
+// on, and nil otherwise, which keeps Go's default list.
+func legacyCipherSuites() []uint16 {
+	if !crypto.LegacyTLSDefaults() {
+		return nil
+	}
+
+	return crypto.LegacyCipherSuites()
 }

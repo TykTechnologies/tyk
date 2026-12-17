@@ -7,7 +7,7 @@ import (
 	"github.com/TykTechnologies/exp/pkg/limiters"
 )
 
-func (l *Limiter) TokenBucket(ctx context.Context, key string, rate float64, per float64) error {
+func (l *Limiter) TokenBucket(ctx context.Context, key string, rate float64, per float64) (time.Duration, error) {
 	var (
 		storage limiters.TokenBucketStateBackend
 		locker  limiters.DistLocker
@@ -17,19 +17,15 @@ func (l *Limiter) TokenBucket(ctx context.Context, key string, rate float64, per
 		raceCheck = false
 	)
 
-	rateLimitPrefix := Prefix(l.prefix, key)
-
+	locker = l.Locker(key)
 	if l.redis != nil {
-		locker = l.redisLock(l.prefix)
-		storage = limiters.NewTokenBucketRedis(l.redis, rateLimitPrefix, ttl, raceCheck)
+		storage = limiters.NewTokenBucketRedis(l.redis, key, ttl, raceCheck)
 	} else {
-		locker = l.lock
-		storage = limiters.LocalTokenBucket(rateLimitPrefix)
+		storage = limiters.LocalTokenBucket(key)
 	}
 
 	limiter := limiters.NewTokenBucket(capacity, ttl, locker, storage, l.clock, l.logger)
 
 	// Rate limiter returns a zero duration and a possible ErrLimitExhausted when no tokens are available.
-	_, err := limiter.Limit(ctx)
-	return err
+	return limiter.Limit(ctx)
 }

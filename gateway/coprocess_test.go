@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"errors"
+	"net/http"
 	"reflect"
 	"testing"
 
@@ -214,6 +216,60 @@ func TestSyncHeadersAndMultiValueHeaders(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "keeping multivalue headers",
+			headers: map[string]string{
+				"Header": "newValue1",
+			},
+			initialMultiValueHeaders: []*coprocess.Header{
+				{
+					Key:    "Header",
+					Values: []string{"oldValue1", "value2"},
+				},
+			},
+			expectedMultiValueHeaders: []*coprocess.Header{
+				{
+					Key:    "Header",
+					Values: []string{"newValue1", "value2"},
+				},
+			},
+		},
+		{
+			name: "empty multi value headers",
+			headers: map[string]string{
+				"Header": "newValue1",
+			},
+			initialMultiValueHeaders: []*coprocess.Header{},
+			expectedMultiValueHeaders: []*coprocess.Header{
+				{Key: "Header", Values: []string{"newValue1"}},
+			},
+		},
+		{
+			name: "multiple Set-Cookie headers",
+			headers: map[string]string{
+				"Set-Cookie": "session=abc123; Path=/",
+			},
+			initialMultiValueHeaders: []*coprocess.Header{
+				{
+					Key: "Set-Cookie",
+					Values: []string{
+						"session=dce123; Path=/",
+						"user=john; Path=/",
+						"theme=dark; Path=/",
+					},
+				},
+			},
+			expectedMultiValueHeaders: []*coprocess.Header{
+				{
+					Key: "Set-Cookie",
+					Values: []string{
+						"session=abc123; Path=/",
+						"user=john; Path=/",
+						"theme=dark; Path=/",
+					},
+				},
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -244,12 +300,103 @@ func equalHeaders(h1, h2 []*coprocess.Header) bool {
 }
 
 func TestCoProcessMiddlewareName(t *testing.T) {
-	// Initialize the CoProcessMiddleware
-	m := &CoProcessMiddleware{BaseMiddleware: &BaseMiddleware{}}
+	m := &CoProcessMiddleware{}
 
-	// Get the name using the method
-	name := m.Name()
+	require.Equal(t, "CoProcessMiddleware", m.Name(), "Name method did not return the expected value")
+}
 
-	// Check that the returned name is "CoProcessMiddleware"
-	require.Equal(t, "CoProcessMiddleware", name, "Name method did not return the expected value")
+func TestValidateDriver(t *testing.T) {
+	testSupportedDrivers := []apidef.MiddlewareDriver{apidef.PythonDriver, apidef.LuaDriver, apidef.GrpcDriver}
+	testLoadedDrivers := map[apidef.MiddlewareDriver]coprocess.Dispatcher{apidef.GrpcDriver: &GRPCDispatcher{}}
+
+	tests := []struct {
+		name           string
+		driver         apidef.MiddlewareDriver
+		expectedStatus int
+		expectedErr    error
+	}{
+		{
+			name:           "Valid driver - supported and loaded",
+			driver:         apidef.GrpcDriver,
+			expectedStatus: http.StatusOK,
+			expectedErr:    nil,
+		},
+		{
+			name:           "Invalid driver - not supported",
+			driver:         "unsupportedDriver",
+			expectedStatus: http.StatusInternalServerError,
+			expectedErr:    errors.New(http.StatusText(http.StatusInternalServerError)),
+		},
+		{
+			name:           "Invalid driver - supported but not loaded",
+			driver:         apidef.PythonDriver,
+			expectedStatus: http.StatusInternalServerError,
+			expectedErr:    errors.New(http.StatusText(http.StatusInternalServerError)),
+		},
+	}
+
+	originalSupportedDrivers := supportedDrivers
+	originalLoadedDrivers := loadedDrivers
+
+	supportedDrivers = testSupportedDrivers
+	loadedDrivers = testLoadedDrivers
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mw := &CoProcessMiddleware{
+				BaseMiddleware: &BaseMiddleware{
+					Spec: &APISpec{
+						APIDefinition: &apidef.APIDefinition{
+							CustomMiddleware: apidef.MiddlewareSection{
+								Driver: tt.driver,
+							},
+						},
+					},
+				},
+			}
+
+			status, err := mw.validateDriver()
+
+			assert.Equal(t, tt.expectedStatus, status)
+			if tt.expectedErr == nil {
+				assert.Nil(t, err)
+			} else {
+				assert.Equal(t, tt.expectedErr.Error(), err.Error())
+			}
+		})
+	}
+
+	supportedDrivers = originalSupportedDrivers
+	loadedDrivers = originalLoadedDrivers
+}
+
+// TestCustomMiddlewareResponseHook_Init_WiresLogger verifies that
+// CustomMiddlewareResponseHook.Init wires the BaseMiddleware logger
+// before any request handling can race against it. Production panics
+// were caused by Copy() running before this wiring; the fix is the
+// SetName("CoProcessMiddleware") call inside Init.
+func TestCustomMiddlewareResponseHook_Init_WiresLogger(t *testing.T) {
+	spec := &APISpec{APIDefinition: &apidef.APIDefinition{}}
+	gw := &Gateway{}
+	h := &CustomMiddlewareResponseHook{
+		BaseTykResponseHandler: BaseTykResponseHandler{Spec: spec, Gw: gw},
+	}
+
+	err := h.Init(apidef.MiddlewareDefinition{Name: "test"}, spec)
+	require.NoError(t, err)
+
+	require.NotNil(t, h.mw, "Init should populate the embedded CoProcessMiddleware")
+	require.NotNil(t, h.mw.BaseMiddleware, "Init should populate BaseMiddleware")
+
+	logger := h.mw.Logger()
+	require.NotNil(t, logger, "Init must wire the logger before any request path runs")
+	assert.Equal(t, "CoProcessMiddleware", logger.Data["mw"],
+		"SetName(\"CoProcessMiddleware\") must have run inside Init")
+
+	// Copy() — the original panic site — must now produce a non-nil logger
+	// with the same mw tag.
+	copied := h.mw.Copy()
+	require.NotNil(t, copied)
+	require.NotNil(t, copied.logger, "Copy() output must inherit the wired logger")
+	assert.Equal(t, "CoProcessMiddleware", copied.logger.Data["mw"])
 }

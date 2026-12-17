@@ -21,6 +21,7 @@ import (
 	"github.com/TykTechnologies/tyk/user"
 
 	gql "github.com/TykTechnologies/graphql-go-tools/pkg/graphql"
+	gqlv2 "github.com/TykTechnologies/graphql-go-tools/v2/pkg/graphql"
 )
 
 var (
@@ -67,7 +68,7 @@ func (m *GraphQLMiddleware) Init() {
 
 		log.Info("GraphQL Config Version 1 is deprecated - Please consider migrating to version 2 or higher")
 		m.Spec.GraphEngine, err = graphengine.NewEngineV1(graphengine.EngineV1Options{
-			Logger:        log,
+			Logger:        log.AsLogrus(),
 			ApiDefinition: m.Spec.APIDefinition,
 			Schema:        schema,
 			HttpClient: &http.Client{
@@ -82,19 +83,17 @@ func (m *GraphQLMiddleware) Init() {
 			},
 		})
 	} else if m.Spec.GraphQL.Version == apidef.GraphQLConfigVersion2 {
+		httpClient := &http.Client{
+			Transport: &http.Transport{TLSClientConfig: tlsClientConfig(m.Spec, nil)},
+		}
 		m.Spec.GraphEngine, err = graphengine.NewEngineV2(graphengine.EngineV2Options{
-			Logger:        log,
-			Schema:        schema,
-			ApiDefinition: m.Spec.APIDefinition,
-			HttpClient: &http.Client{
-				Transport: &http.Transport{TLSClientConfig: tlsClientConfig(m.Spec, nil)},
-			},
-			StreamingClient: &http.Client{
-				Timeout:   0,
-				Transport: &http.Transport{TLSClientConfig: tlsClientConfig(m.Spec, nil)},
-			},
+			Logger:          log.AsLogrus(),
+			Schema:          schema,
+			ApiDefinition:   m.Spec.APIDefinition,
+			HttpClient:      httpClient,
+			StreamingClient: httpClient,
 			OpenTelemetry: graphengine.EngineV2OTelConfig{
-				Enabled:        m.Gw.GetConfig().OpenTelemetry.Enabled,
+				Enabled:        m.Gw.GetConfig().OpenTelemetry.TracesEnabled(),
 				TracerProvider: m.Gw.TracerProvider,
 			},
 			Injections: graphengine.EngineV2Injections{
@@ -115,9 +114,51 @@ func (m *GraphQLMiddleware) Init() {
 					}
 					return body, nil
 				},
-				TykVariableReplacer: m.Gw.replaceTykVariables,
+				TykVariableReplacer: m.Gw.ReplaceTykVariables,
 			},
 		})
+	} else if m.Spec.GraphQL.Version == apidef.GraphQLConfigVersion3Preview {
+		v2Schema, err := gqlv2.NewSchemaFromString(m.Spec.GraphQL.Schema)
+		if err != nil {
+			log.Errorf("Error while creating schema from API definition: %v", err)
+			return
+		}
+		engine, err := graphengine.NewEngineV3(graphengine.EngineV3Options{
+			Logger:        log.AsLogrus(),
+			Schema:        v2Schema,
+			ApiDefinition: m.Spec.APIDefinition,
+			OpenTelemetry: graphengine.EngineV2OTelConfig{
+				Enabled:        m.Gw.GetConfig().OpenTelemetry.TracesEnabled(),
+				TracerProvider: m.Gw.TracerProvider,
+			},
+			HttpClient: &http.Client{
+				Transport: &http.Transport{TLSClientConfig: tlsClientConfig(m.Spec, nil)},
+			},
+			Injections: graphengine.EngineV3Injections{
+				ContextRetrieveRequest: ctxGetGraphQLRequestV2,
+				ContextStoreRequest:    ctxSetGraphQLRequestV2,
+				// TODO use proper version or request for this
+				//WebsocketOnBeforeStart:    m,
+				NewReusableBodyReadCloser: reusableBodyReadCloser,
+				SeekReadCloser: func(readCloser io.ReadCloser) (io.ReadCloser, error) {
+					body, ok := readCloser.(*nopCloserBuffer)
+					if !ok {
+						return nil, nil
+					}
+					_, err := body.Seek(0, io.SeekStart)
+					if err != nil {
+						return nil, err
+					}
+					return body, nil
+				},
+				TykVariableReplacer: m.Gw.ReplaceTykVariables,
+			},
+		})
+		if err != nil {
+			log.Errorf("Error creating enginev3: %v", err)
+			return
+		}
+		m.Spec.GraphEngine = engine
 	} else {
 		log.Errorf("Could not init GraphQL middleware: invalid config version provided: %s", m.Spec.GraphQL.Version)
 	}
@@ -278,7 +319,7 @@ func needsGraphQLExecutionEngine(apiSpec *APISpec) bool {
 	case apidef.GraphQLExecutionModeSubgraph:
 		return true
 	case apidef.GraphQLExecutionModeProxyOnly:
-		if apiSpec.GraphQL.Version == apidef.GraphQLConfigVersion2 {
+		if apiSpec.GraphQL.Version == apidef.GraphQLConfigVersion2 || apiSpec.GraphQL.Version == apidef.GraphQLConfigVersion3Preview {
 			return true
 		}
 	}

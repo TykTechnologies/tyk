@@ -2,10 +2,9 @@ package gateway
 
 import (
 	"bytes"
-	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/ioutil"
 	"net/http"
 	"net/url"
@@ -15,14 +14,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TykTechnologies/tyk/apidef"
-
 	"github.com/robertkrimen/otto"
-	_ "github.com/robertkrimen/otto/underscore"
+	"github.com/sirupsen/logrus"
 
+	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/internal/httpctx"
+	"github.com/TykTechnologies/tyk/internal/middleware"
 	"github.com/TykTechnologies/tyk/user"
 
-	"github.com/sirupsen/logrus"
+	_ "github.com/robertkrimen/otto/underscore"
 )
 
 // Lets the user override and return a response from middleware
@@ -115,6 +115,16 @@ func specToJson(spec *APISpec) string {
 
 // ProcessRequest will run any checks on the request on the way through the system, return an error to have the chain fail
 func (d *DynamicMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Request, _ interface{}) (error, int) {
+	// Skip post-phase JS plugins on self-looped requests (internal redirects).
+	// This prevents the plugin from executing multiple times during internal routing
+	// (e.g., VEM chain traversal, URL rewrites with tyk://self).
+	// Pre-phase plugins run before auth and should execute on every request.
+	// Similar to auth middleware behavior (see mw_auth_key.go:124).
+	// Only applies to MCP proxies.
+	if d.Spec.IsMCP() && !d.Pre && httpctx.IsSelfLooping(r) {
+		return nil, http.StatusOK
+	}
+
 	t1 := time.Now().UnixNano()
 	logger := d.Logger()
 
@@ -166,7 +176,7 @@ func (d *DynamicMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Reques
 
 	specAsJson := specToJson(d.Spec)
 
-	session := new(user.SessionState)
+	session := &user.SessionState{}
 
 	// Encode the session object (if not a pre-process)
 	if !d.Pre && d.UseSession {
@@ -181,48 +191,19 @@ func (d *DynamicMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Reques
 
 	// Run the middleware
 	middlewareClassname := d.MiddlewareClassName
-	if d.Spec.JSVM.VM == nil {
-		logger.WithError(err).Error("JSVM isn't enabled, check your gateway settings")
-		return errors.New("Middleware error"), 500
-	}
-	vm := d.Spec.JSVM.VM.Copy()
-	vm.Interrupt = make(chan func(), 1)
+	expr := middlewareClassname + `.DoProcessRequest(` + string(requestAsJson) + `, ` + string(sessionAsJson) + `, ` + specAsJson + `);`
 	logger.Debug("Running: ", middlewareClassname)
-	// buffered, leaving no chance of a goroutine leak since the
-	// spawned goroutine will send 0 or 1 values.
-	ret := make(chan otto.Value, 1)
-	errRet := make(chan error, 1)
-	go func() {
-		defer func() {
-			// the VM executes the panic func that gets it
-			// to stop, so we must recover here to not crash
-			// the whole Go program.
-			recover()
-		}()
-		returnRaw, err := vm.Run(middlewareClassname + `.DoProcessRequest(` + string(requestAsJson) + `, ` + string(sessionAsJson) + `, ` + specAsJson + `);`)
-		ret <- returnRaw
-		errRet <- err
-	}()
-	var returnRaw otto.Value
-	t := time.NewTimer(d.Spec.JSVM.Timeout)
-	select {
-	case returnRaw = <-ret:
-		if err := <-errRet; err != nil {
-			logger.WithError(err).Error("Failed to run JS middleware")
-			return errors.New(http.StatusText(http.StatusInternalServerError)), http.StatusInternalServerError
-		}
-		t.Stop()
-	case <-t.C:
-		t.Stop()
-		logger.Error("JS middleware timed out after ", d.Spec.JSVM.Timeout)
-		vm.Interrupt <- func() {
-			// only way to stop the VM is to send it a func
-			// that panics.
-			panic("stop")
-		}
+
+	runner := d.Spec.GetJSRunner()
+	if runner == nil {
+		logger.Error("JSVM isn't initialized, check your gateway settings")
+		return errors.New("middleware error"), http.StatusInternalServerError
+	}
+	returnDataStr, err := runner.Run(expr)
+	if err != nil {
+		logger.WithError(err).Error("Failed to run JS middleware")
 		return errors.New(http.StatusText(http.StatusInternalServerError)), http.StatusInternalServerError
 	}
-	returnDataStr, _ := returnRaw.ToString()
 
 	// Decode the return object
 	newRequestData := VMReturnObject{}
@@ -267,9 +248,9 @@ func (d *DynamicMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Reques
 	// Save the session data (if modified)
 	if !d.Pre && d.UseSession {
 		newMeta := mapStrsToIfaces(newRequestData.SessionMeta)
-		if !reflect.DeepEqual(session.MetaData, newMeta) {
+		if session != nil && !reflect.DeepEqual(session.MetaData, newMeta) {
 			session.MetaData = newMeta
-			ctxScheduleSessionUpdate(r)
+			session.Touch()
 		}
 	}
 
@@ -298,7 +279,7 @@ func (d *DynamicMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Reques
 		}
 
 		d.Gw.forceResponse(w, r, &responseObject, d.Spec, session, d.Pre, logger)
-		return nil, mwStatusRespond
+		return nil, middleware.StatusRespond
 	}
 
 	if d.Auth {
@@ -329,9 +310,8 @@ type JSVM struct {
 	Spec    *APISpec
 	VM      *otto.Otto `json:"-"`
 	Timeout time.Duration
-	Log     *logrus.Entry  `json:"-"` // logger used by the JS code
-	RawLog  *logrus.Logger `json:"-"` // logger used by `rawlog` func to avoid formatting
-	Gw      *Gateway       `json:"-"`
+	Log     *logrus.Entry `json:"-"` // logger used by the JS code
+	Gw      *Gateway      `json:"-"`
 }
 
 const defaultJSVMTimeout = 5
@@ -364,6 +344,7 @@ func (j *JSVM) Init(spec *APISpec, logger *logrus.Entry, gw *Gateway) {
 
 	j.VM = vm
 	j.Spec = spec
+	j.Log = logger // use the global logger by default
 
 	// Add environment API
 	j.LoadTykJSApi()
@@ -375,16 +356,57 @@ func (j *JSVM) Init(spec *APISpec, logger *logrus.Entry, gw *Gateway) {
 		j.Timeout = time.Duration(jsvmTimeout) * time.Second
 		logger.Debugf("Custom JSVM timeout: %v", j.Timeout)
 	}
-
-	j.Log = logger // use the global logger by default
-	j.RawLog = rawLog
 }
 
 func (j *JSVM) DeInit() {
 	j.Spec = nil
 	j.Log = nil
-	j.RawLog = nil
 	j.Gw = nil
+}
+
+// Ready implements JSRunner.
+func (j *JSVM) Ready() bool {
+	return j.VM != nil
+}
+
+// Run implements JSRunner. It copies the otto VM, executes the expression
+// in a goroutine with timeout handling and panic recovery, and returns the
+// stringified result.
+func (j *JSVM) Run(expr string) (string, error) {
+	if j.VM == nil {
+		return "", errors.New("JSVM isn't enabled, check your gateway settings")
+	}
+	vm := j.VM.Copy()
+	vm.Interrupt = make(chan func(), 1)
+	ret := make(chan otto.Value, 1)
+	errRet := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				j.Log.WithField("panic", r).Debug("Recovered from JS goroutine panic")
+			}
+		}()
+		returnRaw, err := vm.Run(expr)
+		ret <- returnRaw
+		errRet <- err
+	}()
+	t := time.NewTimer(j.Timeout)
+	select {
+	case returnRaw := <-ret:
+		t.Stop()
+		if err := <-errRet; err != nil {
+			return "", err
+		}
+		s, err := returnRaw.ToString()
+		if err != nil {
+			return "", err
+		}
+		return s, nil
+	case <-t.C:
+		t.Stop()
+		vm.Interrupt <- func() { panic("stop") }
+		return "", fmt.Errorf("JS middleware timed out after %v", j.Timeout)
+	}
 }
 
 // LoadJSPaths will load JS classes and functionality in to the VM by file
@@ -432,220 +454,67 @@ type TykJSHttpResponse struct {
 }
 
 func (j *JSVM) LoadTykJSApi() {
-	// Enable a log
+	h := &JSVMAPIHelper{Spec: j.Spec, Gw: j.Gw, Log: j.Log}
+
+	toValue := func(v interface{}) otto.Value {
+		val, err := j.VM.ToValue(v)
+		if err != nil {
+			h.Log.WithError(err).Error("Failed to convert value for JS")
+			return otto.Value{}
+		}
+		return val
+	}
+
 	j.VM.Set("log", func(call otto.FunctionCall) otto.Value {
-		j.Log.WithFields(logrus.Fields{
-			"type": "log-msg",
-		}).Info(call.Argument(0).String())
+		h.LogMessage(call.Argument(0).String())
 		return otto.Value{}
 	})
 	j.VM.Set("rawlog", func(call otto.FunctionCall) otto.Value {
-		j.RawLog.Print(call.Argument(0).String() + "\n")
+		h.RawLogMessage(call.Argument(0).String())
 		return otto.Value{}
 	})
-
-	// these two needed for non-utf8 bodies
 	j.VM.Set("b64dec", func(call otto.FunctionCall) otto.Value {
-		in := call.Argument(0).String()
-		out, err := base64.StdEncoding.DecodeString(in)
-
-		// Fallback to RawStdEncoding:
+		out, err := h.B64Decode(call.Argument(0).String())
 		if err != nil {
-			out, err = base64.RawStdEncoding.DecodeString(in)
-			if err != nil {
-				j.Log.WithError(err).Error("Failed to base64 decode")
-				return otto.Value{}
-			}
-		}
-		returnVal, err := j.VM.ToValue(string(out))
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to base64 decode")
 			return otto.Value{}
 		}
-		return returnVal
+		return toValue(out)
 	})
 	j.VM.Set("b64enc", func(call otto.FunctionCall) otto.Value {
-		in := []byte(call.Argument(0).String())
-		out := base64.StdEncoding.EncodeToString(in)
-		returnVal, err := j.VM.ToValue(out)
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to base64 encode")
-			return otto.Value{}
-		}
-		return returnVal
+		return toValue(h.B64Encode(call.Argument(0).String()))
 	})
-
 	j.VM.Set("rawb64dec", func(call otto.FunctionCall) otto.Value {
-		in := call.Argument(0).String()
-		out, err := base64.RawStdEncoding.DecodeString(in)
+		out, err := h.RawB64Decode(call.Argument(0).String())
 		if err != nil {
-			j.Log.WithError(err).Error("Failed to base64 decode")
 			return otto.Value{}
 		}
-		returnVal, err := j.VM.ToValue(string(out))
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to base64 decode")
-			return otto.Value{}
-		}
-		return returnVal
+		return toValue(out)
 	})
 	j.VM.Set("rawb64enc", func(call otto.FunctionCall) otto.Value {
-		in := []byte(call.Argument(0).String())
-		out := base64.RawStdEncoding.EncodeToString(in)
-		returnVal, err := j.VM.ToValue(out)
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to base64 encode")
-			return otto.Value{}
-		}
-		return returnVal
+		return toValue(h.RawB64Encode(call.Argument(0).String()))
 	})
-	ignoreCanonical := j.Gw.GetConfig().IgnoreCanonicalMIMEHeaderKey
-	// Enable the creation of HTTP Requsts
 	j.VM.Set("TykMakeHttpRequest", func(call otto.FunctionCall) otto.Value {
-		jsonHRO := call.Argument(0).String()
-		if jsonHRO == "undefined" {
-			// Nope, return nothing
+		result, err := h.MakeHTTPRequest(call.Argument(0).String())
+		if err != nil || result == "" {
 			return otto.Value{}
 		}
-		hro := TykJSHttpRequest{}
-		if err := json.Unmarshal([]byte(jsonHRO), &hro); err != nil {
-			j.Log.WithError(err).Error("JSVM: Failed to deserialise HTTP Request object")
-			return otto.Value{}
-		}
-
-		// Make the request
-		domain := hro.Domain
-		data := url.Values{}
-		for k, v := range hro.FormData {
-			data.Set(k, v)
-		}
-
-		u, _ := url.ParseRequestURI(domain + hro.Resource)
-		urlStr := u.String() // "https://api.com/user/"
-
-		var d string
-		if hro.Body != "" {
-			d = hro.Body
-		} else if len(hro.FormData) > 0 {
-			d = data.Encode()
-		}
-
-		r, _ := http.NewRequest(hro.Method, urlStr, nil)
-
-		if d != "" {
-			r, _ = http.NewRequest(hro.Method, urlStr, strings.NewReader(d))
-		}
-
-		for k, v := range hro.Headers {
-			setCustomHeader(r.Header, k, v, ignoreCanonical)
-		}
-		r.Close = true
-
-		maxSSLVersion := j.Gw.GetConfig().ProxySSLMaxVersion
-		if j.Spec.Proxy.Transport.SSLMaxVersion > 0 {
-			maxSSLVersion = j.Spec.Proxy.Transport.SSLMaxVersion
-		}
-
-		tr := &http.Transport{TLSClientConfig: &tls.Config{
-			MaxVersion: maxSSLVersion,
-		}}
-
-		if cert := j.Gw.getUpstreamCertificate(r.Host, j.Spec); cert != nil {
-			tr.TLSClientConfig.Certificates = []tls.Certificate{*cert}
-		}
-
-		if j.Gw.GetConfig().ProxySSLInsecureSkipVerify {
-			tr.TLSClientConfig.InsecureSkipVerify = true
-		}
-
-		if j.Spec.Proxy.Transport.SSLInsecureSkipVerify {
-			tr.TLSClientConfig.InsecureSkipVerify = true
-		}
-
-		tr.DialTLS = j.Gw.customDialTLSCheck(j.Spec, tr.TLSClientConfig)
-
-		tr.Proxy = proxyFromAPI(j.Spec)
-
-		// using new Client each time should be ok, since we closing connection every time
-		client := &http.Client{Transport: tr}
-		resp, err := client.Do(r)
-		if err != nil {
-			j.Log.WithError(err).Error("Request failed")
-			return otto.Value{}
-		}
-
-		body, _ := ioutil.ReadAll(resp.Body)
-		bodyStr := string(body)
-		tykResp := TykJSHttpResponse{
-			Code:        resp.StatusCode,
-			Body:        bodyStr,
-			Headers:     resp.Header,
-			CodeComp:    resp.StatusCode,
-			BodyComp:    bodyStr,
-			HeadersComp: resp.Header,
-		}
-
-		retAsStr, _ := json.Marshal(tykResp)
-		returnVal, err := j.VM.ToValue(string(retAsStr))
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to encode return value")
-			return otto.Value{}
-		}
-
-		return returnVal
+		return toValue(result)
 	})
-
-	// Expose Setters and Getters in the REST API for a key:
 	j.VM.Set("TykGetKeyData", func(call otto.FunctionCall) otto.Value {
-		apiKey := call.Argument(0).String()
-		apiId := call.Argument(1).String()
-
-		obj, _ := j.Gw.handleGetDetail(apiKey, apiId, "", false)
-		bs, _ := json.Marshal(obj)
-
-		returnVal, err := j.VM.ToValue(string(bs))
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to encode return value")
-			return otto.Value{}
-		}
-
-		return returnVal
+		return toValue(h.GetKeyData(call.Argument(0).String(), call.Argument(1).String()))
 	})
-
 	j.VM.Set("TykSetKeyData", func(call otto.FunctionCall) otto.Value {
-		apiKey := call.Argument(0).String()
-		encoddedSession := call.Argument(1).String()
-		suppressReset := call.Argument(2).String()
-
-		newSession := user.SessionState{}
-		err := json.Unmarshal([]byte(encoddedSession), &newSession)
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to decode the sesison data")
-			return otto.Value{}
+		if err := h.SetKeyData(call.Argument(0).String(), call.Argument(1).String(), call.Argument(2).String()); err != nil {
+			h.Log.WithError(err).Error("Failed to set key data from JS")
 		}
-
-		j.Gw.doAddOrUpdate(apiKey, &newSession, suppressReset == "1", false)
 		return otto.Value{}
 	})
-
-	// Batch request method
-	unsafeBatchHandler := BatchRequestHandler{Gw: j.Gw}
 	j.VM.Set("TykBatchRequest", func(call otto.FunctionCall) otto.Value {
-		requestSet := call.Argument(0).String()
-		j.Log.Debug("Batch input is: ", requestSet)
-		bs, err := unsafeBatchHandler.ManualBatchRequest([]byte(requestSet))
+		result, err := h.BatchRequest(call.Argument(0).String())
 		if err != nil {
-			j.Log.WithError(err).Error("Batch request error")
 			return otto.Value{}
 		}
-
-		returnVal, err := j.VM.ToValue(string(bs))
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to encode return value")
-			return otto.Value{}
-		}
-
-		return returnVal
+		return toValue(result)
 	})
 
 	j.VM.Run(`function TykJsResponse(response, session_meta) {
@@ -686,6 +555,22 @@ TykJS.TykMiddleware.MiddlewareComponentMeta.prototype.DoProcessRequest = functio
 	return JSON.stringify(processed_request)
 }
 
+TykJS.TykMiddleware.MiddlewareComponentMeta.prototype.ProcessResponse = function(response, request, session, config) {
+	log("Process Response Not Implemented")
+	return response
+}
+
+TykJS.TykMiddleware.MiddlewareComponentMeta.prototype.DoProcessResponse = function(response, request, session, config) {
+	var processed_response = this.ProcessResponse(response, request, session, config)
+
+	if (!processed_response) {
+		log("Middleware didn't return response object!")
+		return
+	}
+
+	return JSON.stringify(processed_response)
+}
+
 // The user-level middleware component
 TykJS.TykMiddleware.NewMiddleware = function(configuration) {
 	TykJS.TykMiddleware.MiddlewareComponentMeta.call(this, configuration)
@@ -699,8 +584,16 @@ TykJS.TykMiddleware.NewMiddleware.prototype.NewProcessRequest = function(callbac
 	this.ProcessRequest = callback
 }
 
+TykJS.TykMiddleware.NewMiddleware.prototype.NewProcessResponse = function(callback) {
+	this.ProcessResponse = callback
+}
+
 TykJS.TykMiddleware.NewMiddleware.prototype.ReturnData = function(request, session) {
 	return {Request: request, SessionMeta: session}
+}
+
+TykJS.TykMiddleware.NewMiddleware.prototype.ReturnResponseData = function(response, session) {
+	return {Response: response, SessionMeta: session}
 }
 
 TykJS.TykMiddleware.NewMiddleware.prototype.ReturnAuthData = function(request, session) {

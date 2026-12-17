@@ -1,19 +1,22 @@
+name: tyk-dev
+
+include:
+  - docker/services/redis.yml
+  - docker/services/httpbin.yml
+
 services:
   tyk:
     image: internal/tyk-gateway
     networks: [ proxy ]
     build: .
     ports:
-    - 9000:8080
+    - 127.0.0.1:9000:8080
     volumes:
     - ./tyk.conf.example:/opt/tyk-gateway/tyk.conf
-
-  redis:
-    image: redis:4.0-alpine
-    networks: [ proxy ]
-    ports:
-    - 6379:6379
-    command: redis-server --appendonly yes
+    environment:
+    # The example config ships without a secret and the Gateway will not start without one.
+    # The fallback is public, so the port is bound to localhost; set your own value for anything else.
+    - TYK_GW_SECRET=${TYK_GW_SECRET:-local-dev-only-gateway-secret}
 
 networks:
   proxy:

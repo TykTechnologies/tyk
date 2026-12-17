@@ -34,42 +34,55 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
-
-	"github.com/TykTechnologies/tyk/config"
-
-	"github.com/TykTechnologies/tyk/internal/otel"
-	"github.com/TykTechnologies/tyk/internal/uuid"
-
-	"github.com/TykTechnologies/tyk/apidef/oas"
-
 	"github.com/gorilla/mux"
 	"github.com/lonelycode/osin"
-
+	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/afero"
 	"golang.org/x/crypto/bcrypt"
-
-	"github.com/TykTechnologies/tyk/apidef"
-	"github.com/TykTechnologies/tyk/ctx"
-	"github.com/TykTechnologies/tyk/header"
-	"github.com/TykTechnologies/tyk/storage"
-	"github.com/TykTechnologies/tyk/user"
+	expmaps "golang.org/x/exp/maps"
 
 	gql "github.com/TykTechnologies/graphql-go-tools/pkg/graphql"
+	gqlv2 "github.com/TykTechnologies/graphql-go-tools/v2/pkg/graphql"
+
+	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/certs"
+	"github.com/TykTechnologies/tyk/ctx"
+	"github.com/TykTechnologies/tyk/header"
+	"github.com/TykTechnologies/tyk/internal/httpctx"
+	"github.com/TykTechnologies/tyk/internal/model"
+	"github.com/TykTechnologies/tyk/internal/otel"
+	"github.com/TykTechnologies/tyk/internal/redis"
+	"github.com/TykTechnologies/tyk/internal/sanitize"
+	"github.com/TykTechnologies/tyk/internal/uuid"
+	lib "github.com/TykTechnologies/tyk/lib/apidef"
+	"github.com/TykTechnologies/tyk/pkg/identifier"
+	"github.com/TykTechnologies/tyk/pkg/osutil"
+	"github.com/TykTechnologies/tyk/pkg/schema"
+	"github.com/TykTechnologies/tyk/storage"
+	"github.com/TykTechnologies/tyk/user"
 )
 
 const (
 	oAuthClientTokensKeyPattern = "oauth-data.*oauth-client-tokens.*"
+	// KeyListingWorkerCountCap 350 is based on the average of 10000 keys with minor contingency
+	KeyListingWorkerCountCap      = 350
+	KeyListingWorkerEntriesPerKey = 100
+	errInvalidAPIID               = "Invalid API ID"
+	errInvalidAPIIDFmt            = errInvalidAPIID + " %q: %v"
 )
 
 var (
@@ -104,6 +117,61 @@ func apiError(msg string) apiStatusMessage {
 	return apiStatusMessage{"error", msg}
 }
 
+// validateMtlsStaticCertificateBindings validates that all certificate IDs in the
+// mtls_static_certificate_bindings array exist in the certificate manager.
+// Returns an error with the specific certificate ID if validation fails.
+func (gw *Gateway) validateMtlsStaticCertificateBindings(certIDs []string, orgID string) error {
+	if len(certIDs) == 0 {
+		return nil
+	}
+
+	// Validate certificate IDs start with orgID prefix to prevent path traversal attacks
+	// Certificate IDs follow the pattern: orgID + sha256hash
+	for _, certID := range certIDs {
+		if orgID != "" && !strings.HasPrefix(certID, orgID) {
+			return fmt.Errorf("invalid certificate ID: %s", certID)
+		}
+	}
+
+	// Use List() for efficient batch validation - single storage operation
+	// Pattern from cert.go:594-595
+	certificates := gw.CertificateManager.List(certIDs, certs.CertificateAny)
+
+	// Check if any certificates were not found (List returns nil for missing certs)
+	// Pattern from cert.go:607-612
+	for i, cert := range certificates {
+		if cert == nil {
+			return fmt.Errorf("certificate not found: %s", certIDs[i])
+		}
+	}
+
+	return nil
+}
+
+// getNewCertIDs returns only the certificate IDs that are in newCerts but not in originalCerts.
+// Used for optimizing updates to only validate newly added certificates.
+func getNewCertIDs(originalCerts, newCerts []string) []string {
+	if len(originalCerts) == 0 {
+		return newCerts
+	}
+
+	// Build map of existing certificates for O(1) lookup
+	existingCerts := make(map[string]struct{}, len(originalCerts))
+	for _, certID := range originalCerts {
+		existingCerts[certID] = struct{}{}
+	}
+
+	// Filter to only NEW certificates
+	var newCertIDs []string
+	for _, certID := range newCerts {
+		if _, exists := existingCerts[certID]; !exists {
+			newCertIDs = append(newCertIDs, certID)
+		}
+	}
+
+	return newCertIDs
+}
+
 // paginationStatus provides more information about a paginated data set
 type paginationStatus struct {
 	PageNum   int `json:"page_num"`
@@ -133,7 +201,15 @@ type VersionMeta struct {
 func doJSONWrite(w http.ResponseWriter, code int, obj interface{}) {
 	w.Header().Set(header.ContentType, header.ApplicationJSON)
 	w.WriteHeader(code)
-	if err := json.NewEncoder(w).Encode(obj); err != nil {
+
+	var err error
+	if bodyBytes, ok := obj.([]byte); ok {
+		_, err = w.Write(bodyBytes)
+	} else {
+		err = json.NewEncoder(w).Encode(obj)
+	}
+
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 	if code != http.StatusOK {
@@ -233,12 +309,14 @@ func (gw *Gateway) getApisIdsForOrg(orgID string) []string {
 	return result
 }
 
-func (gw *Gateway) checkAndApplyTrialPeriod(keyName string, newSession *user.SessionState, isHashed bool) {
+func (gw *Gateway) checkAndApplyTrialPeriod(
+	keyName string,
+	newSession *user.SessionState,
+	isHashed bool,
+) {
 	// Check the policies to see if we are forcing an expiry on the key
 	for _, polID := range newSession.PolicyIDs() {
-		gw.policiesMu.RLock()
-		policy, ok := gw.policiesByID[polID]
-		gw.policiesMu.RUnlock()
+		policy, ok := gw.policies.PolicyByID(model.NewScopedCustomPolicyId(newSession.OrgID, polID))
 		if !ok {
 			continue
 		}
@@ -251,24 +329,45 @@ func (gw *Gateway) checkAndApplyTrialPeriod(keyName string, newSession *user.Ses
 				newSession.Expires = time.Now().Unix() + policy.KeyExpiresIn
 			}
 		}
+
+		if policy.PostExpiryAction != "" {
+			newSession.PostExpiryAction = policy.PostExpiryAction
+		}
+		if policy.PostExpiryGracePeriod != 0 {
+			newSession.PostExpiryGracePeriod = policy.PostExpiryGracePeriod
+		}
 	}
 }
 
-func (gw *Gateway) applyPoliciesAndSave(keyName string, session *user.SessionState, spec *APISpec, isHashed bool) error {
-	// use basic middleware to apply policies to key/session (it also saves it)
+func (gw *Gateway) resetQuotaNeeded(specs []*APISpec) bool {
+	return lo.SomeBy(specs, func(item *APISpec) bool {
+		return item == nil || !item.DontSetQuotasOnCreate
+	})
+}
+
+func (gw *Gateway) resetQuotaAndSaveSession(
+	keyName string,
+	session *user.SessionState,
+	specs []*APISpec,
+	isHashed, forceReset bool,
+) error {
+
+	if forceReset {
+		session.QuotaRenews = time.Now().Unix() + session.QuotaRenewalRate
+		gw.GlobalSessionManager.ResetQuota(keyName, session, isHashed) // io op
+	}
+
+	lifetime := gw.ApplyLifetime(session, specs...)
+	return gw.GlobalSessionManager.UpdateSession(keyName, session, lifetime, isHashed)
+}
+
+func (gw *Gateway) applyPolicy(session *user.SessionState, spec *APISpec) error {
 	mw := &BaseMiddleware{
 		Spec: spec,
 		Gw:   gw,
 	}
 
-	if err := mw.ApplyPolicies(session); err != nil {
-		return err
-	}
-
-	// calculate lifetime considering access rights
-	lifetime := gw.ApplyLifetime(session, spec)
-
-	return gw.GlobalSessionManager.UpdateSession(keyName, session, lifetime, isHashed)
+	return mw.ApplyPolicies(session)
 }
 
 // GetApiSpecsFromAccessRights from the session.AccessRights returns the collection of api specs
@@ -297,6 +396,10 @@ func (gw *Gateway) ApplyLifetime(sess *user.SessionState, specs ...*APISpec) int
 	for _, spec := range specs {
 		if spec != nil {
 			sessionLifeTime := sess.Lifetime(spec.GetSessionLifetimeRespectsKeyExpiration(), spec.SessionLifetime, gw.GetConfig().ForceGlobalSessionLifetime, gw.GetConfig().GlobalSessionLifetime)
+			// -1 means "never delete" (persist forever), which is the maximum possible lifetime
+			if sessionLifeTime == -1 {
+				return -1
+			}
 			// uses the greater lifetime
 			if sessionLifeTime > lifetime {
 				lifetime = sessionLifeTime
@@ -341,8 +444,10 @@ func (gw *Gateway) doAddOrUpdate(keyName string, newSession *user.SessionState, 
 		resetAPILimits(newSession.AccessRights)
 
 		// We have a specific list of access rules, only add / update those
+		apisSpecs := make([]*APISpec, 0, len(newSession.AccessRights))
 		for apiId := range newSession.AccessRights {
 			apiSpec := gw.getApiSpec(apiId)
+			apisSpecs = append(apisSpecs, apiSpec)
 			if apiSpec == nil {
 				logger.WithField("api_id", apiId).Warn("Can't find active API, storing anyway")
 			}
@@ -351,19 +456,14 @@ func (gw *Gateway) doAddOrUpdate(keyName string, newSession *user.SessionState, 
 				gw.checkAndApplyTrialPeriod(keyName, newSession, isHashed)
 			}
 
-			// Lets reset keys if they are edited by admin
-			if apiSpec == nil || !apiSpec.DontSetQuotasOnCreate {
-				// Reset quote by default
-				if !dontReset {
-					gw.GlobalSessionManager.ResetQuota(keyName, newSession, isHashed)
-					newSession.QuotaRenews = time.Now().Unix() + newSession.QuotaRenewalRate
-				}
-			}
-
-			// apply polices (if any) and save key
-			if err := gw.applyPoliciesAndSave(keyName, newSession, apiSpec, isHashed); err != nil {
+			if err := gw.applyPolicy(newSession, apiSpec); err != nil {
 				return err
 			}
+		}
+
+		forceReset := !dontReset && gw.resetQuotaNeeded(apisSpecs)
+		if err := gw.resetQuotaAndSaveSession(keyName, newSession, apisSpecs, isHashed, forceReset); err != nil {
+			return err
 		}
 	} else {
 		// nothing defined, add key to ALL
@@ -376,26 +476,21 @@ func (gw *Gateway) doAddOrUpdate(keyName string, newSession *user.SessionState, 
 		defer gw.apisMu.RUnlock()
 
 		for _, spec := range gw.apisByID {
-			if !dontReset {
-				gw.GlobalSessionManager.ResetQuota(keyName, newSession, isHashed)
-				newSession.QuotaRenews = time.Now().Unix() + newSession.QuotaRenewalRate
-			}
-			gw.checkAndApplyTrialPeriod(keyName, newSession, isHashed)
-			// apply polices (if any) and save key
-			if err := gw.applyPoliciesAndSave(keyName, newSession, spec, isHashed); err != nil {
+			if err := gw.applyPolicy(newSession, spec); err != nil {
 				return err
 			}
+		}
+
+		gw.checkAndApplyTrialPeriod(keyName, newSession, isHashed)
+		apisSpecs := expmaps.Values(gw.apisByID)
+		if err := gw.resetQuotaAndSaveSession(keyName, newSession, apisSpecs, isHashed, !dontReset); err != nil {
+			return err
 		}
 	}
 
 	logger.Info("Key added or updated.")
 	return nil
 }
-
-// ---- TODO: This changes the URL structure of the API completely ----
-// ISSUE: If Session stores are stored with API specs, then managing keys will need to be done per store, i.e. add to all stores,
-// remove from all stores, update to all stores, stores handle quotas separately though because they are localised! Keys will
-// need to be managed by API, but only for GetDetail, GetList, UpdateKey and DeleteKey
 
 func (gw *Gateway) setBasicAuthSessionPassword(session *user.SessionState) {
 	basicAuthHashAlgo := gw.basicAuthHashAlgo()
@@ -447,10 +542,23 @@ func (gw *Gateway) handleAddOrUpdate(keyName string, r *http.Request, isHashed b
 		return apiError("Request malformed"), http.StatusBadRequest
 	}
 
+	if err := gw.validateMCPFieldsInAccessRights(newSession.AccessRights); err != nil {
+		log.Error(err)
+		return apiError(err.Error()), http.StatusBadRequest
+	}
+
+	if err := gw.validateNonMCPFieldsOnMCPProxy(newSession.AccessRights); err != nil {
+		log.Error(err)
+		return apiError(err.Error()), http.StatusBadRequest
+	}
+
+	if err := validateAccessConditions(newSession.AccessRights); err != nil {
+		log.Error(err)
+		return apiError(err.Error()), http.StatusBadRequest
+	}
+
 	mw := &BaseMiddleware{Gw: gw}
-	// TODO: handle apply policies error
 	mw.ApplyPolicies(newSession)
-	// DO ADD OR UPDATE
 
 	// get original session in case of update and preserve fields that SHOULD NOT be updated
 	originalKey := user.SessionState{}
@@ -504,6 +612,21 @@ func (gw *Gateway) handleAddOrUpdate(keyName string, r *http.Request, isHashed b
 			}
 		}
 	} else {
+		// POST path (create). Reject a user-supplied custom key ID that would
+		// be unreachable at auth time: CheckSessionAndIdentityForValidKey uses
+		// `len(key) < MinTokenLength` (see middleware.go), so storing a key
+		// shorter than that length would succeed here but every subsequent
+		// auth attempt with the raw ID would silently 403 (AKI). Empty keyName
+		// is fine — generateToken below will produce a safe-length UUID envelope.
+		minLen := effectiveMinTokenLength(gw.GetConfig().MinTokenLength)
+		if keyName != "" && len(keyName) < minLen {
+			return apiError(fmt.Sprintf(
+				"custom key ID length %d is less than min_token_length (%d); "+
+					"the key would be unreachable at auth time. Use an ID of at least min_token_length characters, "+
+					"or lower min_token_length in the gateway configuration.",
+				len(keyName), minLen,
+			)), http.StatusBadRequest
+		}
 		newSession.DateCreated = time.Now()
 		keyName = gw.generateToken(newSession.OrgID, keyName)
 	}
@@ -511,6 +634,15 @@ func (gw *Gateway) handleAddOrUpdate(keyName string, r *http.Request, isHashed b
 	//set the original expiry if the content in payload is a past time
 	if time.Now().After(time.Unix(newSession.Expires, 0)) && newSession.Expires > 1 {
 		newSession.Expires = originalKey.Expires
+	}
+
+	// Validate mtls_static_certificate_bindings
+	// For POST: validates all certificates (originalKey is empty)
+	// For PUT: validates only NEW certificates (using originalKey data)
+	certsToValidate := getNewCertIDs(originalKey.MtlsStaticCertificateBindings, newSession.MtlsStaticCertificateBindings)
+	if err := gw.validateMtlsStaticCertificateBindings(certsToValidate, newSession.OrgID); err != nil {
+		log.Error("Invalid certificate in mtls_static_certificate_bindings: ", err)
+		return apiError(err.Error()), http.StatusBadRequest
 	}
 
 	// Update our session object (create it)
@@ -608,7 +740,6 @@ func (gw *Gateway) handleGetDetail(sessionKey, apiID, orgID string, byHash bool)
 	}
 
 	mw := &BaseMiddleware{Spec: spec, Gw: gw}
-	// TODO: handle apply policies error
 	mw.ApplyPolicies(&session)
 
 	if session.QuotaMax != -1 {
@@ -617,7 +748,7 @@ func (gw *Gateway) handleGetDetail(sessionKey, apiID, orgID string, byHash bool)
 			quotaKey = QuotaKeyPrefix + sessionKey
 		}
 
-		if usedQuota, err := gw.GlobalSessionManager.Store().GetRawKey(quotaKey); err == nil {
+		if usedQuota, err := gw.GlobalSessionManager.Store().GetRawKey(quotaKey); err == nil || errors.Is(err, redis.Nil) {
 			qInt, _ := strconv.Atoi(usedQuota)
 			remaining := session.QuotaMax - int64(qInt)
 
@@ -627,11 +758,10 @@ func (gw *Gateway) handleGetDetail(sessionKey, apiID, orgID string, byHash bool)
 				session.QuotaRemaining = remaining
 			}
 		} else {
-			log.WithFields(logrus.Fields{
-				"prefix":  "api",
-				"key":     gw.obfuscateKey(quotaKey),
-				"message": err,
-				"status":  "ok",
+			log.WithError(err).WithFields(logrus.Fields{
+				"prefix": "api",
+				"key":    gw.obfuscateKey(quotaKey),
+				"status": "ok",
 			}).Info("Can't retrieve key quota")
 		}
 	}
@@ -698,36 +828,142 @@ type apiAllKeys struct {
 	APIKeys []string `json:"keys"`
 }
 
-func (gw *Gateway) handleGetAllKeys(filter string) (interface{}, int) {
-	sessions := gw.GlobalSessionManager.Sessions(filter)
-	if filter != "" {
-		filterB64 := base64.StdEncoding.WithPadding(base64.NoPadding).EncodeToString([]byte(fmt.Sprintf(`{"org":"%s"`, filter)))
-		// Remove last 2 digits to look exact match
-		filterB64 = filterB64[0 : len(filterB64)-2]
-		orgIDB64Sessions := gw.GlobalSessionManager.Sessions(filterB64)
-		sessions = append(sessions, orgIDB64Sessions...)
-	}
+// handleGetAllKeys retrieves keys and filters them by API ID using a Worker Pool.
+func (gw *Gateway) handleGetAllKeys(c context.Context, filter string, apiID string, hashed bool) (interface{}, int) {
+	keys := gw.getAllSessionKeys(filter)
 
-	fixedSessions := make([]string, 0)
-	for _, s := range sessions {
-		if !strings.HasPrefix(s, QuotaKeyPrefix) && !strings.HasPrefix(s, RateLimitKeyPrefix) {
-			fixedSessions = append(fixedSessions, s)
+	if apiID == "" {
+		validSessions := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if !strings.HasPrefix(k, QuotaKeyPrefix) && !strings.HasPrefix(k, RateLimitKeyPrefix) {
+				validSessions = append(validSessions, k)
+			}
 		}
+		return apiAllKeys{validSessions}, http.StatusOK
 	}
 
-	sessionsObj := apiAllKeys{fixedSessions}
+	validSessions, err := gw.filterKeysByAPIID(c, keys, filter, apiID, hashed)
+	if err != nil {
+		log.WithError(err).Warn("Request timeout while processing keys")
+		return apiError("Request timeout while processing keys"), http.StatusGatewayTimeout
+	}
+
+	sort.Strings(validSessions)
 
 	log.WithFields(logrus.Fields{
 		"prefix": "api",
 		"status": "ok",
+		"count":  len(validSessions),
 	}).Info("Retrieved key list.")
 
-	return sessionsObj, http.StatusOK
+	return apiAllKeys{validSessions}, http.StatusOK
+}
+
+// filterKeysByAPIID handles the concurrent processing of key permissions
+func (gw *Gateway) filterKeysByAPIID(c context.Context, keys []string, filter, apiID string, hashed bool) ([]string, error) {
+	numKeys := len(keys)
+	// the values for keyListingWorkerCount and keyListingBufferSize were averaged through profiling and benchmarking
+	keyListingWorkerCount := min(int(4+math.Sqrt(float64(numKeys))), KeyListingWorkerCountCap)
+	keyListingBufferSize := keyListingWorkerCount * KeyListingWorkerEntriesPerKey
+
+	jobs := make(chan string, keyListingBufferSize)
+	validSessions := make([]string, 0)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+
+	wg.Add(keyListingWorkerCount)
+	for w := 0; w < keyListingWorkerCount; w++ {
+		go func() {
+			defer wg.Done()
+			localMatches := make([]string, 0)
+
+			for {
+				select {
+				case <-c.Done():
+					return
+				case keyName, ok := <-jobs:
+					if !ok {
+						if len(localMatches) > 0 {
+							mu.Lock()
+							validSessions = append(validSessions, localMatches...)
+							mu.Unlock()
+						}
+						return
+					}
+
+					if gw.keyHasAccess(filter, keyName, apiID, hashed) {
+						localMatches = append(localMatches, keyName)
+					}
+				}
+			}
+		}()
+	}
+
+	go gw.feedKeyListingWorkers(c, keys, jobs)
+
+	wg.Wait()
+
+	if c.Err() != nil {
+		return nil, c.Err()
+	}
+
+	return validSessions, nil
+}
+
+// getAllSessionKeys handles the retrieval of raw keys from the session manager,
+// including the legacy base64 filter logic.
+func (gw *Gateway) getAllSessionKeys(filter string) []string {
+	keys := gw.GlobalSessionManager.Sessions(filter)
+	if filter != "" {
+		filterB64 := base64.StdEncoding.WithPadding(base64.NoPadding).EncodeToString([]byte(fmt.Sprintf(`{"org":"%s"`, filter)))
+		filterB64 = filterB64[0 : len(filterB64)-2]
+		orgIDB64Sessions := gw.GlobalSessionManager.Sessions(filterB64)
+		keys = append(keys, orgIDB64Sessions...)
+	}
+	return keys
+}
+
+// keyHasAccess checks if a specific key has access to the requested API ID.
+func (gw *Gateway) keyHasAccess(filter, keyName, apiID string, hashed bool) bool {
+	session, found := gw.GlobalSessionManager.SessionDetail(filter, keyName, hashed)
+	if !found {
+		return false
+	}
+
+	if _, ok := session.AccessRights[apiID]; ok {
+		return true
+	}
+
+	if len(session.AccessRights) == 0 && gw.GetConfig().AllowMasterKeys {
+		return true
+	}
+
+	return false
+}
+
+// feedKeyListingWorkers pushes keys into the job channel while filtering out internal system keys.
+func (gw *Gateway) feedKeyListingWorkers(c context.Context, keys []string, jobs chan<- string) {
+	defer close(jobs)
+	for _, k := range keys {
+		if strings.HasPrefix(k, QuotaKeyPrefix) || strings.HasPrefix(k, RateLimitKeyPrefix) {
+			continue
+		}
+
+		select {
+		case <-c.Done():
+			return
+		case jobs <- k:
+		}
+	}
 }
 
 func (gw *Gateway) handleAddKey(keyName, sessionString, orgId string) {
 	sess := &user.SessionState{}
-	json.Unmarshal([]byte(sessionString), sess)
+	err := json.Unmarshal([]byte(sessionString), sess)
+	if err != nil {
+		log.WithError(err).WithField("keyName", keyName).Error("Failed to unmarshal session state during key update")
+		return
+	}
 	sess.LastUpdated = strconv.Itoa(int(time.Now().Unix()))
 
 	if sess.OrgID != orgId {
@@ -735,7 +971,7 @@ func (gw *Gateway) handleAddKey(keyName, sessionString, orgId string) {
 	}
 
 	lifetime := gw.ApplyLifetime(sess, nil)
-	err := gw.GlobalSessionManager.UpdateSession(keyName, sess, lifetime, gw.GetConfig().HashKeys)
+	err = gw.GlobalSessionManager.UpdateSession(keyName, sess, lifetime, gw.GetConfig().HashKeys)
 	if err != nil {
 		log.WithFields(logrus.Fields{
 			"prefix": "api",
@@ -890,7 +1126,7 @@ func (gw *Gateway) handleRemoveSortedSetRange(keyName, scoreFrom, scoreTo string
 }
 
 func (gw *Gateway) handleGetPolicy(polID string) (interface{}, int) {
-	if pol := gw.getPolicy(polID); pol.ID != "" {
+	if pol, ok := gw.policies.PolicyByID(model.NonScopedLastInsertedPolicyId(polID)); ok && pol.ID != "" {
 		return pol, http.StatusOK
 	}
 
@@ -902,15 +1138,17 @@ func (gw *Gateway) handleGetPolicy(polID string) (interface{}, int) {
 }
 
 func (gw *Gateway) handleGetPolicyList() (interface{}, int) {
-	gw.policiesMu.RLock()
-	defer gw.policiesMu.RUnlock()
-	polIDList := make([]user.Policy, len(gw.policiesByID))
-	c := 0
-	for _, pol := range gw.policiesByID {
-		polIDList[c] = pol
-		c++
+	return gw.policies.AsSlice(), http.StatusOK
+}
+
+func (gw *Gateway) newPolicyPathRoot() (*osutil.Root, error) {
+	policyPath := gw.GetConfig().Policies.PolicyPath
+
+	if policyPath == "" {
+		policyPath = "."
 	}
-	return polIDList, http.StatusOK
+
+	return osutil.NewRoot(policyPath)
 }
 
 func (gw *Gateway) handleAddOrUpdatePolicy(polID string, r *http.Request) (interface{}, int) {
@@ -925,13 +1163,42 @@ func (gw *Gateway) handleAddOrUpdatePolicy(polID string, r *http.Request) (inter
 		return apiError("Request malformed"), http.StatusBadRequest
 	}
 
+	if err := gw.validator.Validate(identifier.CustomPolicyId(newPol.ID)); err != nil {
+		log.WithField("id", newPol.ID).WithError(err).Error("Failed to validate policy ID")
+		return apiError(identifier.ErrInvalidCustomPolicyId.Error()), http.StatusBadRequest
+	}
+
 	if polID != "" && newPol.ID != polID && r.Method == http.MethodPut {
 		log.Error("PUT operation on different IDs")
 		return apiError("Request ID does not match that in policy! For Update operations these must match."), http.StatusBadRequest
 	}
 
-	// Create a filename
-	polFilePath := filepath.Join(gw.GetConfig().Policies.PolicyPath, newPol.ID+".json")
+	if !model.EnsurePolicyId(newPol) {
+		const errMsg = "Unable to create policy without id."
+		log.Error(errMsg)
+		return apiError(errMsg), http.StatusBadRequest
+	}
+
+	if err := gw.validateMCPFieldsInAccessRights(newPol.AccessRights); err != nil {
+		log.Error(err)
+		return apiError(err.Error()), http.StatusBadRequest
+	}
+
+	if err := gw.validateNonMCPFieldsOnMCPProxy(newPol.AccessRights); err != nil {
+		log.Error(err)
+		return apiError(err.Error()), http.StatusBadRequest
+	}
+
+	if err := validateAccessConditions(newPol.AccessRights); err != nil {
+		log.Error(err)
+		return apiError(err.Error()), http.StatusBadRequest
+	}
+
+	root, err := gw.newPolicyPathRoot()
+	if err != nil {
+		log.WithError(err).Error("Unable to access the policy storage root path.")
+		return apiError("Unable to access policy storage."), http.StatusInternalServerError
+	}
 
 	asByte, err := json.MarshalIndent(newPol, "", "  ")
 	if err != nil {
@@ -939,7 +1206,7 @@ func (gw *Gateway) handleAddOrUpdatePolicy(polID string, r *http.Request) (inter
 		return apiError("Marshalling failed"), http.StatusInternalServerError
 	}
 
-	if err := ioutil.WriteFile(polFilePath, asByte, 0644); err != nil {
+	if err := root.WriteFile(newPol.ID+".json", asByte, 0644); err != nil {
 		log.Error("Failed to create file! - ", err)
 		return apiError("Failed to create file!"), http.StatusInternalServerError
 	}
@@ -959,16 +1226,22 @@ func (gw *Gateway) handleAddOrUpdatePolicy(polID string, r *http.Request) (inter
 }
 
 func (gw *Gateway) handleDeletePolicy(polID string) (interface{}, int) {
-	// Generate a filename
-	defFilePath := filepath.Join(gw.GetConfig().Policies.PolicyPath, polID+".json")
+	root, err := gw.newPolicyPathRoot()
+
+	if err != nil {
+		log.WithError(err).Error("Unable to create policy root.")
+		return apiError("Delete failed"), http.StatusInternalServerError
+	}
+
+	defFilePath := polID + ".json"
 
 	// If it exists, delete it
-	if _, err := os.Stat(defFilePath); err != nil {
+	if _, err := root.Stat(defFilePath); err != nil {
 		log.Warningf("Error describing named file: %v ", err)
 		return apiError("Delete failed"), http.StatusInternalServerError
 	}
 
-	if err := os.Remove(defFilePath); err != nil {
+	if err := root.Remove(defFilePath); err != nil {
 		log.Warningf("Delete failed: %v", err)
 		return apiError("Delete failed"), http.StatusInternalServerError
 	}
@@ -982,35 +1255,37 @@ func (gw *Gateway) handleDeletePolicy(polID string) (interface{}, int) {
 	return response, http.StatusOK
 }
 
-func (gw *Gateway) handleGetAPIList() (interface{}, int) {
+func (gw *Gateway) handleGetAPIList(r *http.Request) (interface{}, int) {
+	includeTypes := r.URL.Query().Get("include_types")
+
 	gw.apisMu.RLock()
 	defer gw.apisMu.RUnlock()
-	apiIDList := make([]*apidef.APIDefinition, len(gw.apisByID))
-	c := 0
+	apiIDList := make([]*apidef.APIDefinition, 0, len(gw.apisByID))
+
 	for _, apiSpec := range gw.apisByID {
-		apiIDList[c] = apiSpec.APIDefinition
-		c++
+		if shouldIncludeAPI(apiSpec, includeTypes) {
+			apiIDList = append(apiIDList, apiSpec.APIDefinition)
+		}
 	}
 	return apiIDList, http.StatusOK
 }
 
-func (gw *Gateway) handleGetAPIListOAS(modePublic bool) (interface{}, int) {
-	gw.apisMu.RLock()
-	defer gw.apisMu.RUnlock()
-
-	apisList := []oas.OAS{}
-
-	for _, apiSpec := range gw.apisByID {
-		if apiSpec.IsOAS {
-			apiSpec.OAS.Fill(*apiSpec.APIDefinition)
-			if modePublic {
-				apiSpec.OAS.RemoveTykExtension()
-			}
-			apisList = append(apisList, apiSpec.OAS)
+// shouldIncludeAPI checks if an API should be included in the listing.
+// MCP APIs are only included if explicitly requested in includeTypes.
+func shouldIncludeAPI(apiSpec *APISpec, includeTypes string) bool {
+	if !apiSpec.IsMCP() {
+		return true
+	}
+	for _, t := range strings.Split(includeTypes, ",") {
+		if strings.TrimSpace(t) == apidef.AppProtocolMCP {
+			return true
 		}
 	}
+	return false
+}
 
-	return apisList, http.StatusOK
+func (gw *Gateway) handleGetAPIListOAS(modePublic bool) (interface{}, int) {
+	return gw.handleGetOASList(isOASNotMCP, modePublic)
 }
 
 func (gw *Gateway) handleGetAPI(apiID string, oasEndpoint bool) (interface{}, int) {
@@ -1038,22 +1313,50 @@ func (gw *Gateway) handleGetAPIOAS(apiID string, modePublic bool) (interface{}, 
 	defer gw.apisMu.RUnlock()
 
 	obj, code := gw.handleGetAPI(apiID, true)
-	if apiOAS, ok := obj.(*oas.OAS); ok && modePublic {
-		apiOAS.RemoveTykExtension()
-	}
-	return obj, code
+	if apiOAS, ok := obj.(*oas.OAS); ok {
+		// We have to operate on oas clone in order to preserve original state after any manipulations on schema.
+		oasClone, _ := apiOAS.Clone() // nolint:errcheck
+		if modePublic {
+			oasClone.RemoveTykExtension()
+		}
 
+		visitor := schema.NewVisitor()
+		visitor.AddSchemaManipulation(schema.RestoreUnicodeEscapesFromRE2Manipulation)
+		visitor.ProcessOAS(oasClone)
+
+		obj = oasClone
+	}
+
+	return obj, code
 }
 
 func (gw *Gateway) handleAddApi(r *http.Request, fs afero.Fs, oasEndpoint bool) (interface{}, int) {
 	var (
-		newDef             apidef.APIDefinition
-		oasObj             oas.OAS
-		baseAPIID          = r.FormValue("base_api_id")
-		baseAPIVersionName = r.FormValue("base_api_version_name")
-		newVersionName     = r.FormValue("new_version_name")
-		setDefault         = r.FormValue("set_default") == "true"
+		newDef apidef.APIDefinition
+		oasObj oas.OAS
 	)
+
+	versionParams := lib.NewVersionQueryParameters(r.URL.Query())
+	err := versionParams.Validate(func() (bool, string) {
+		baseApiID := versionParams.Get(lib.BaseAPIID)
+		baseApi := gw.getApiSpec(baseApiID)
+		if baseApi != nil {
+			return true, baseApi.VersionDefinition.Name
+		}
+
+		return false, ""
+	})
+
+	if err != nil {
+		// https://tyktech.atlassian.net/browse/TT-7523?focusedCommentId=100547
+		// Sadly we are averse to changing (incorrect) HTTP error codes, because these could be considered breaking changes by some of our clients.
+		// Please return HTTP 422 here, because currently the request doesn’t generate an error.
+		if errors.Is(err, lib.ErrNewVersionRequired) {
+			return apiError(err.Error()), http.StatusUnprocessableEntity
+		}
+
+		return apiError(err.Error()), http.StatusBadRequest
+	}
 
 	if oasEndpoint {
 		if err := json.NewDecoder(r.Body).Decode(&oasObj); err != nil {
@@ -1062,6 +1365,9 @@ func (gw *Gateway) handleAddApi(r *http.Request, fs afero.Fs, oasEndpoint bool) 
 		}
 
 		oasObj.ExtractTo(&newDef)
+		// Set before validation: some rules (e.g. the upstream OAuth JWT Bearer
+		// grant) are only valid for Tyk OAS APIs.
+		newDef.IsOAS = true
 	} else {
 		if err := json.NewDecoder(r.Body).Decode(&newDef); err != nil {
 			log.Error("Couldn't decode new API Definition object: ", err)
@@ -1077,12 +1383,35 @@ func (gw *Gateway) handleAddApi(r *http.Request, fs afero.Fs, oasEndpoint bool) 
 		newDef.GenerateAPIID()
 	}
 
+	if err := gw.validator.Validate(identifier.CustomApiId(newDef.APIID)); err != nil {
+		log.WithField("api_id", newDef.APIID).WithError(err).Error("Failed to validate API ID")
+		return apiError(identifier.ErrInvalidCustomApiId.Error()), http.StatusBadRequest
+	}
+
+	if err := sanitize.ValidatePathComponent(newDef.APIID); err != nil {
+		log.Errorf(errInvalidAPIIDFmt, newDef.APIID, err)
+		return apiError(errInvalidAPIID), http.StatusBadRequest
+	}
+
 	if oasEndpoint {
-		newAPIURL := getAPIURL(newDef, gw.GetConfig())
-		oasObj.AddServers(newAPIURL)
+		versioningParams := extractVersioningParams(
+			versionParams.Get(lib.BaseAPIID),
+			versionParams.Get(lib.NewVersionName),
+		)
+
+		if err := gw.handleOASServersForNewAPI(&newDef, &oasObj, versioningParams); err != nil {
+			return apiError(err.Error()), http.StatusBadRequest
+		}
 
 		newDef.IsOAS = true
 		oasObj.GetTykExtension().Info.ID = newDef.APIID
+		if errMsg, errCode := gw.validateMCPProxyReferences(r, &oasObj); errMsg != "" {
+			return apiError(errMsg), errCode
+		}
+		if errMsg, errCode := gw.probeMCPAggregatorUpstreams(r, &oasObj); errMsg != "" {
+			return apiError(errMsg), errCode
+		}
+
 		err, errCode := gw.writeOASAndAPIDefToFile(fs, &newDef, &oasObj)
 		if err != nil {
 			return apiError(err.Error()), errCode
@@ -1096,78 +1425,27 @@ func (gw *Gateway) handleAddApi(r *http.Request, fs afero.Fs, oasEndpoint bool) 
 			return apiError(err.Error()), errCode
 		}
 	}
+	gw.mcpAggregatorWrites.written(newDef.APIID, &newDef, &oasObj)
 
-	if baseAPIID != "" {
-		if baseAPIPtr := gw.getApiSpec(baseAPIID); baseAPIPtr == nil {
-			log.Errorf("Couldn't find a base API to bind with the given API id: %s", baseAPIID)
-		} else {
-			apiInBytes, err := json.Marshal(baseAPIPtr)
-			if err != nil {
-				log.WithError(err).Error("Couldn't marshal API spec")
-			}
-
-			var baseAPI APISpec
-			err = json.Unmarshal(apiInBytes, &baseAPI)
-			if err != nil {
-				log.WithError(err).Error("Couldn't unmarshal API spec")
-			}
-
-			baseAPI.VersionDefinition.Enabled = true
-			if baseAPIVersionName != "" {
-				baseAPI.VersionDefinition.Name = baseAPIVersionName
-				baseAPI.VersionDefinition.Default = baseAPIVersionName
-			}
-
-			if baseAPI.VersionDefinition.Key == "" {
-				baseAPI.VersionDefinition.Key = apidef.DefaultAPIVersionKey
-			}
-
-			if baseAPI.VersionDefinition.Location == "" {
-				baseAPI.VersionDefinition.Location = apidef.HeaderLocation
-			}
-
-			if baseAPI.VersionDefinition.Default == "" {
-				baseAPI.VersionDefinition.Default = apidef.Self
-			}
-
-			if baseAPI.VersionDefinition.Versions == nil {
-				baseAPI.VersionDefinition.Versions = make(map[string]string)
-			}
-
-			baseAPI.VersionDefinition.Versions[newVersionName] = newDef.APIID
-
-			if setDefault {
-				baseAPI.VersionDefinition.Default = newVersionName
-			}
-
-			if baseAPI.IsOAS {
-				baseAPI.OAS.Fill(*baseAPI.APIDefinition)
-				err, _ := gw.writeOASAndAPIDefToFile(fs, baseAPI.APIDefinition, &baseAPI.OAS)
-				if err != nil {
-					log.WithError(err).Errorf("Error occurred while updating base OAS API with id: %s", baseAPI.APIID)
-				}
-			} else {
-				err, _ := gw.writeToFile(fs, baseAPI.APIDefinition, baseAPI.APIID)
-				if err != nil {
-					log.WithError(err).Errorf("Error occurred while updating base API with id: %s", baseAPI.APIID)
-				}
-			}
+	if !versionParams.IsEmpty(lib.BaseAPIID) {
+		baseAPIID := versionParams.Get(lib.BaseAPIID)
+		if err := gw.updateBaseAPIWithNewVersion(baseAPIID, versionParams, newDef.APIID, fs); err != nil {
+			log.WithError(err).Error("Failed to update base API")
 		}
 	}
 
-	response := apiModifyKeySuccess{
-		Key:    newDef.APIID,
-		Status: "ok",
-		Action: "added",
-	}
-
-	return response, http.StatusOK
+	return buildSuccessResponse(newDef.APIID, "added")
 }
 
 func (gw *Gateway) handleUpdateApi(apiID string, r *http.Request, fs afero.Fs, oasEndpoint bool) (interface{}, int) {
+	if err := sanitize.ValidatePathComponent(apiID); err != nil {
+		log.Errorf(errInvalidAPIIDFmt, apiID, err)
+		return apiError(errInvalidAPIID), http.StatusBadRequest
+	}
+
 	spec := gw.getApiSpec(apiID)
-	if spec == nil {
-		return apiError(apidef.ErrAPINotFound.Error()), http.StatusNotFound
+	if resp, code := validateSpecExists(spec); resp != nil {
+		return resp, code
 	}
 
 	var (
@@ -1186,6 +1464,9 @@ func (gw *Gateway) handleUpdateApi(apiID string, r *http.Request, fs afero.Fs, o
 		}
 
 		oasObj.ExtractTo(&newDef)
+		// Set before validation: some rules (e.g. the upstream OAuth JWT Bearer
+		// grant) are only valid for Tyk OAS APIs.
+		newDef.IsOAS = true
 	} else {
 		if spec.IsOAS {
 			return apiError(apidef.ErrClassicAPIExpected.Error()), http.StatusBadRequest
@@ -1198,9 +1479,21 @@ func (gw *Gateway) handleUpdateApi(apiID string, r *http.Request, fs afero.Fs, o
 
 	}
 
-	if apiID != "" && newDef.APIID != apiID {
-		log.Error("PUT operation on different APIIDs")
-		return apiError("Request APIID does not match that in Definition! For Update operations these must match."), http.StatusBadRequest
+	if resp, code := validateAPIIDMatch(apiID, newDef.APIID); resp != nil {
+		return resp, code
+	}
+
+	var updatedOAS *oas.OAS
+	if oasEndpoint {
+		updatedOAS = &oasObj
+	}
+	if errMsg, errCode := gw.mcpAggregatorUpdateConflict(apiID, &newDef, updatedOAS); errMsg != "" {
+		return apiError(errMsg), errCode
+	}
+
+	if err := gw.validator.Validate(identifier.CustomApiId(newDef.APIID)); err != nil {
+		log.WithField("api_id", newDef.APIID).WithError(err).Error("Failed to validate API ID")
+		return apiError(identifier.ErrInvalidCustomApiId.Error()), http.StatusBadRequest
 	}
 
 	if validationErr := validateAPIDef(&newDef); validationErr != nil {
@@ -1208,8 +1501,18 @@ func (gw *Gateway) handleUpdateApi(apiID string, r *http.Request, fs afero.Fs, o
 	}
 
 	if oasEndpoint && spec.IsOAS {
-		updateOASServers(spec, gw.GetConfig(), &newDef, &oasObj)
+		// Handle OAS server regeneration and cascade updates for API update
+		if err := gw.handleOASServersForUpdate(spec, &newDef, &oasObj); err != nil {
+			return apiError(err.Error()), http.StatusBadRequest
+		}
+
 		newDef.IsOAS = true
+		if errMsg, errCode := gw.validateMCPProxyReferences(r, &oasObj); errMsg != "" {
+			return apiError(errMsg), errCode
+		}
+		if errMsg, errCode := gw.probeMCPAggregatorUpstreams(r, &oasObj); errMsg != "" {
+			return apiError(errMsg), errCode
+		}
 
 		err, errCode := gw.writeOASAndAPIDefToFile(fs, &newDef, &oasObj)
 		if err != nil {
@@ -1224,14 +1527,9 @@ func (gw *Gateway) handleUpdateApi(apiID string, r *http.Request, fs afero.Fs, o
 			return apiError(err.Error()), errCode
 		}
 	}
+	gw.mcpAggregatorWrites.written(newDef.APIID, &newDef, &oasObj)
 
-	response := apiModifyKeySuccess{
-		Key:    newDef.APIID,
-		Status: "ok",
-		Action: "modified",
-	}
-
-	return response, http.StatusOK
+	return buildSuccessResponse(newDef.APIID, "modified")
 }
 
 func (gw *Gateway) writeOASAndAPIDefToFile(fs afero.Fs, apiDef *apidef.APIDefinition, oasObj *oas.OAS) (err error, errCode int) {
@@ -1240,7 +1538,17 @@ func (gw *Gateway) writeOASAndAPIDefToFile(fs afero.Fs, apiDef *apidef.APIDefini
 		return
 	}
 
-	err, errCode = gw.writeToFile(fs, oasObj, apiDef.APIID+"-oas")
+	suffix := "-oas"
+	if apiDef.IsMCPManaged() {
+		suffix = "-mcp"
+	}
+
+	oasDeepCopy, _ := oasObj.Clone() // nolint:errcheck
+	visitor := schema.NewVisitor()
+	visitor.AddSchemaManipulation(schema.RestoreUnicodeEscapesFromRE2Manipulation)
+	visitor.ProcessOAS(oasDeepCopy)
+
+	err, errCode = gw.writeToFile(fs, oasDeepCopy, apiDef.APIID+suffix)
 	if err != nil {
 		return
 	}
@@ -1249,6 +1557,11 @@ func (gw *Gateway) writeOASAndAPIDefToFile(fs afero.Fs, apiDef *apidef.APIDefini
 }
 
 func (gw *Gateway) writeToFile(fs afero.Fs, newDef interface{}, filename string) (err error, errCode int) {
+	if err := sanitize.ValidatePathComponent(filename); err != nil {
+		log.Errorf("Invalid filename %q: %v", filename, err)
+		return errors.New("invalid API ID"), http.StatusBadRequest
+	}
+
 	// Create a filename
 	defFilePath := filepath.Join(gw.GetConfig().AppPath, filename+".json")
 
@@ -1266,7 +1579,7 @@ func (gw *Gateway) writeToFile(fs afero.Fs, newDef interface{}, filename string)
 		return errors.New("marshalling failed"), http.StatusInternalServerError
 	}
 
-	if err := ioutil.WriteFile(defFilePath, asByte, 0644); err != nil {
+	if err := afero.WriteFile(fs, defFilePath, asByte, 0644); err != nil {
 		log.Infof("EL file path: %v", defFilePath)
 		log.Error("Failed to create file! - ", err)
 		return errors.New("file object creation failed, write error"), http.StatusInternalServerError
@@ -1276,79 +1589,50 @@ func (gw *Gateway) writeToFile(fs afero.Fs, newDef interface{}, filename string)
 }
 
 func (gw *Gateway) handleDeleteAPI(apiID string) (interface{}, int) {
+	if err := sanitize.ValidatePathComponent(apiID); err != nil {
+		log.Errorf(errInvalidAPIIDFmt, apiID, err)
+		return apiError(errInvalidAPIID), http.StatusBadRequest
+	}
+
 	spec := gw.getApiSpec(apiID)
-	if spec == nil {
-		return apiError(apidef.ErrAPINotFound.Error()), http.StatusNotFound
+	if resp, code := validateSpecExists(spec); resp != nil {
+		return resp, code
 	}
 
-	// Generate a filename
-	defFilePath := filepath.Join(gw.GetConfig().AppPath, apiID+".json")
-	defFilePath = filepath.Clean(defFilePath)
-	defOASFilePath := filepath.Join(gw.GetConfig().AppPath, apiID+"-oas.json")
-	defOASFilePath = filepath.Clean(defOASFilePath)
-
-	// If it exists, delete it
-	if _, err := os.Stat(defFilePath); err != nil {
-		log.Warning("File does not exist! ", err)
-		return apiError("Delete failed"), http.StatusInternalServerError
+	if !spec.IsMCPManaged() {
+		if pairedProxyIDs := gw.pairedMCPProxyIDsReferencingRESTSource(apiID); len(pairedProxyIDs) > 0 {
+			return apiError("API is referenced by paired MCP proxies: " + strings.Join(pairedProxyIDs, ", ")), http.StatusConflict
+		}
+	}
+	if resp, code := gw.mcpAggregatorDeleteConflict(apiID); resp != nil {
+		return resp, code
 	}
 
-	if _, err := os.Stat(defFilePath); spec.IsOAS && err != nil {
-		log.Warning("File does not exist! ", err)
-		return apiError("Delete failed"), http.StatusInternalServerError
-	}
+	fs := afero.NewOsFs()
 
-	os.Remove(defFilePath)
 	if spec.IsOAS {
-		os.Remove(defOASFilePath)
-	}
+		if err := deleteAPIFiles(apiID, "oas", gw.GetConfig().AppPath, fs); err != nil {
+			log.Warning("Delete failed: ", err)
+			return apiError("Delete failed"), http.StatusInternalServerError
+		}
+	} else {
+		defFilePath := filepath.Join(gw.GetConfig().AppPath, apiID+".json")
+		defFilePath = filepath.Clean(defFilePath)
 
-	if spec.VersionDefinition.BaseID != "" {
-		baseAPIPtr := gw.getApiSpec(spec.VersionDefinition.BaseID)
-		apiInBytes, err := json.Marshal(baseAPIPtr)
-		if err != nil {
-			log.WithError(err).Error("Couldn't marshal API spec")
+		if _, err := os.Stat(defFilePath); err != nil {
+			log.Warning("File does not exist! ", err)
+			return apiError("Delete failed"), http.StatusInternalServerError
 		}
 
-		var baseAPI APISpec
-		err = json.Unmarshal(apiInBytes, &baseAPI)
-		if err != nil {
-			log.WithError(err).Error("Couldn't unmarshal API spec")
-		}
-
-		for versionName, versionAPIID := range baseAPI.VersionDefinition.Versions {
-			if apiID == versionAPIID {
-				delete(baseAPI.VersionDefinition.Versions, versionName)
-				if baseAPI.VersionDefinition.Default == versionName {
-					baseAPI.VersionDefinition.Default = baseAPI.VersionDefinition.Name
-				}
-
-				break
-			}
-		}
-
-		fs := afero.NewOsFs()
-		if baseAPI.IsOAS {
-			baseAPI.OAS.Fill(*baseAPI.APIDefinition)
-			err, _ := gw.writeOASAndAPIDefToFile(fs, baseAPI.APIDefinition, &baseAPI.OAS)
-			if err != nil {
-				log.WithError(err).Errorf("Error occurred while updating base OAS API with id: %s", baseAPI.APIID)
-			}
-		} else {
-			err, _ := gw.writeToFile(fs, baseAPI.APIDefinition, baseAPI.APIID)
-			if err != nil {
-				log.WithError(err).Errorf("Error occurred while updating base API with id: %s", baseAPI.APIID)
-			}
+		if err := os.Remove(defFilePath); err != nil {
+			log.WithError(err).Errorf("Failed to delete API file: %s", defFilePath)
+			return apiError("Delete failed"), http.StatusInternalServerError
 		}
 	}
+	gw.mcpAggregatorWrites.written(apiID, nil, nil)
 
-	response := apiModifyKeySuccess{
-		Key:    apiID,
-		Status: "ok",
-		Action: "deleted",
-	}
-
-	return response, http.StatusOK
+	handleBaseVersionCleanup(gw, spec, apiID, fs)
+	return buildSuccessResponse(apiID, "deleted")
 }
 
 func (gw *Gateway) polHandler(w http.ResponseWriter, r *http.Request) {
@@ -1401,7 +1685,7 @@ func (gw *Gateway) apiHandler(w http.ResponseWriter, r *http.Request) {
 			obj, code = gw.handleGetAPI(apiID, false)
 		} else {
 			log.Debug("Requesting API list")
-			obj, code = gw.handleGetAPIList()
+			obj, code = gw.handleGetAPIList(r)
 		}
 
 		if api, ok := obj.(*apidef.APIDefinition); ok {
@@ -1433,27 +1717,29 @@ func (gw *Gateway) apiHandler(w http.ResponseWriter, r *http.Request) {
 
 func (gw *Gateway) apiOASGetHandler(w http.ResponseWriter, r *http.Request) {
 	var (
-		apiID       = mux.Vars(r)["apiID"]
-		scopePublic = r.URL.Query().Get("mode") == "public"
-		obj         interface{}
-		code        int
+		apiID = mux.Vars(r)["apiID"]
+		obj   interface{}
+		code  int
 	)
 	if apiID != "" {
 		log.Debugf("Requesting API definition for %q", apiID)
-		obj, code = gw.handleGetAPIOAS(apiID, scopePublic)
+		obj, code = gw.handleGetAPIOAS(apiID, false)
 	} else {
 		log.Debug("Requesting API list")
-		obj, code = gw.handleGetAPIListOAS(scopePublic)
+		obj, code = gw.handleGetAPIListOAS(false)
 	}
 
 	if oasAPI, ok := obj.(*oas.OAS); ok {
-		api := gw.getApiSpec(oasAPI.GetTykExtension().Info.ID)
-		if api != nil && api.VersionDefinition.BaseID != "" {
-			w.Header().Set(apidef.HeaderBaseAPIID, api.VersionDefinition.BaseID)
-		}
+		gw.setBaseAPIIDHeader(w, oasAPI)
 	}
 
-	doJSONWrite(w, code, obj)
+	jsonBytes, err := json.Marshal(obj)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	doJSONWrite(w, code, jsonBytes)
 }
 
 func (gw *Gateway) apiOASPostHandler(w http.ResponseWriter, r *http.Request) {
@@ -1530,7 +1816,27 @@ func (gw *Gateway) apiOASPatchHandler(w http.ResponseWriter, r *http.Request) {
 		tykExtToPatch = oasObjToPatch.GetTykExtension()
 	}
 
-	oasObj.Servers = oas.RetainOldServerURL(oasObjToPatch.Servers, oasObj.Servers)
+	serverConfig := buildServerRegenerationConfig(gw.GetConfig())
+	existingUserServers, err := oas.ExtractUserServers(
+		oasObjToPatch.Servers,
+		existingAPISpec.APIDefinition,
+		nil,
+		serverConfig,
+		"",
+	)
+	if err != nil {
+		doJSONWrite(w, http.StatusInternalServerError, apiError(err.Error()))
+		return
+	}
+
+	patchUserServers := oasObj.Servers
+
+	userServersToKeep := patchUserServers
+	if len(patchUserServers) == 0 {
+		userServersToKeep = existingUserServers
+	}
+
+	oasObj.Servers = userServersToKeep
 
 	oasObjToPatch.T = oasObj.T
 
@@ -1543,8 +1849,9 @@ func (gw *Gateway) apiOASPatchHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	oasObjToPatch.ImportMiddlewares(oas.TykExtensionConfigParams{})
 
-	oasAPIInBytes, err := oasObj.MarshalJSON()
+	oasAPIInBytes, err := oasObjToPatch.MarshalJSON()
 	if err != nil {
 		doJSONWrite(w, http.StatusInternalServerError, apiError(err.Error()))
 		return
@@ -1629,19 +1936,17 @@ func (gw *Gateway) keyHandler(w http.ResponseWriter, r *http.Request) {
 			if gwConfig.HashKeys {
 				// get all keys is disabled by default
 				if !gwConfig.EnableHashedKeysListing {
-					doJSONWrite(
-						w,
-						http.StatusNotFound,
-						apiError("Hashed key listing is disabled in config (enable_hashed_keys_listing)"),
-					)
+					doJSONWrite(w, http.StatusNotFound, apiError("Hashed key listing is disabled in the Gateway config: set enable_hashed_keys_listing to true in tyk.conf (or TYK_GW_ENABLEHASHEDKEYSLISTING)"))
 					return
 				}
-
-				// we don't use filter for hashed keys
-				obj, code = gw.handleGetAllKeys("")
+				obj, code = gw.handleGetAllKeys(r.Context(), "", apiID, true)
 			} else {
 				filter := r.URL.Query().Get("filter")
-				obj, code = gw.handleGetAllKeys(filter)
+				if apiID != "" && filter == "" {
+					doJSONWrite(w, http.StatusBadRequest, apiError("The 'filter' parameter (Org ID) is required when filtering by 'api_id' in legacy mode"))
+					return
+				}
+				obj, code = gw.handleGetAllKeys(r.Context(), filter, apiID, false)
 			}
 		}
 
@@ -1691,10 +1996,11 @@ func (gw *Gateway) policyUpdateHandler(w http.ResponseWriter, r *http.Request) {
 
 func (gw *Gateway) handleUpdateHashedKey(keyName string, applyPolicies []string) (interface{}, int) {
 	var orgID string
+
 	if len(applyPolicies) != 0 {
-		gw.policiesMu.RLock()
-		orgID = gw.policiesByID[applyPolicies[0]].OrgID
-		gw.policiesMu.RUnlock()
+		if pol, ok := gw.policies.PolicyByID(model.NonScopedLastInsertedPolicyId(applyPolicies[0])); ok {
+			orgID = pol.OrgID
+		}
 	}
 
 	sess, ok := gw.GlobalSessionManager.SessionDetail(orgID, keyName, true)
@@ -1973,10 +2279,20 @@ func (gw *Gateway) createKeyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Validate mtls_static_certificate_bindings
+	if err := gw.validateMtlsStaticCertificateBindings(newSession.MtlsStaticCertificateBindings, newSession.OrgID); err != nil {
+		doJSONWrite(w, http.StatusBadRequest, apiError(err.Error()))
+		return
+	}
+
+	if err := validateAccessConditions(newSession.AccessRights); err != nil {
+		log.Error(err)
+		doJSONWrite(w, http.StatusBadRequest, apiError(err.Error()))
+		return
+	}
+
 	newSession.LastUpdated = strconv.Itoa(int(time.Now().Unix()))
 	newSession.DateCreated = time.Now()
-
-	sessionManager := gw.GlobalSessionManager
 
 	mw := &BaseMiddleware{Gw: gw}
 	if err := mw.ApplyPolicies(newSession); err != nil {
@@ -1987,23 +2303,29 @@ func (gw *Gateway) createKeyHandler(w http.ResponseWriter, r *http.Request) {
 	if len(newSession.AccessRights) > 0 {
 		// reset API-level limit to nil if any has a zero-value
 		resetAPILimits(newSession.AccessRights)
+
+		apiSpecList := make([]*APISpec, 0, len(newSession.AccessRights))
+
 		for apiID := range newSession.AccessRights {
 			apiSpec := gw.getApiSpec(apiID)
+			apiSpecList = append(apiSpecList, apiSpec)
+
 			if apiSpec != nil {
 				gw.checkAndApplyTrialPeriod(newKey, newSession, false)
 			}
 
-			if apiSpec == nil || !apiSpec.DontSetQuotasOnCreate {
-				// Reset quota by default
-				newSession.QuotaRenews = time.Now().Unix() + newSession.QuotaRenewalRate
-				sessionManager.ResetQuota(newKey, newSession, false)
-			}
-
 			// apply polices (if any) and save key
-			if err := gw.applyPoliciesAndSave(newKey, newSession, apiSpec, false); err != nil {
+			if err := gw.applyPolicy(newSession, apiSpec); err != nil {
 				doJSONWrite(w, http.StatusInternalServerError, apiError("Failed to create key - "+err.Error()))
 				return
 			}
+		}
+
+		forceReset := gw.resetQuotaNeeded(apiSpecList)
+
+		if err := gw.resetQuotaAndSaveSession(newKey, newSession, apiSpecList, false, forceReset); err != nil {
+			doJSONWrite(w, http.StatusInternalServerError, apiError("Failed to create key - "+err.Error()))
+			return
 		}
 	} else {
 		if gw.GetConfig().AllowMasterKeys {
@@ -2023,15 +2345,18 @@ func (gw *Gateway) createKeyHandler(w http.ResponseWriter, r *http.Request) {
 			defer gw.apisMu.RUnlock()
 			for _, spec := range gw.apisByID {
 				gw.checkAndApplyTrialPeriod(newKey, newSession, false)
-				if !spec.DontSetQuotasOnCreate {
-					// Reset quota by default
-					sessionManager.ResetQuota(newKey, newSession, false)
-					newSession.QuotaRenews = time.Now().Unix() + newSession.QuotaRenewalRate
-				}
-				if err := gw.applyPoliciesAndSave(newKey, newSession, spec, false); err != nil {
+				if err := gw.applyPolicy(newSession, spec); err != nil {
 					doJSONWrite(w, http.StatusInternalServerError, apiError("Failed to create key - "+err.Error()))
 					return
 				}
+			}
+
+			apiSpecs := expmaps.Values(gw.apisByID)
+			forceReset := gw.resetQuotaNeeded(apiSpecs)
+
+			if err := gw.resetQuotaAndSaveSession(newKey, newSession, apiSpecs, false, forceReset); err != nil {
+				doJSONWrite(w, http.StatusInternalServerError, apiError("Failed to create key - "+err.Error()))
+				return
 			}
 		} else {
 			log.WithFields(logrus.Fields{
@@ -2101,7 +2426,6 @@ func (gw *Gateway) previewKeyHandler(w http.ResponseWriter, r *http.Request) {
 	newSession.DateCreated = time.Now()
 
 	mw := &BaseMiddleware{Gw: gw}
-	// TODO: handle apply policies error
 	mw.ApplyPolicies(newSession)
 
 	doJSONWrite(w, http.StatusOK, newSession)
@@ -2183,7 +2507,7 @@ func (gw *Gateway) createOauthClient(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		err := apiSpec.OAuthManager.OsinServer.Storage.SetClient(storageID, apiSpec.OrgID, &newClient, true)
+		err := apiSpec.OAuthManager.Storage().SetClient(storageID, apiSpec.OrgID, &newClient, true)
 		if err != nil {
 			log.WithFields(logrus.Fields{
 				"prefix": "api",
@@ -2196,9 +2520,7 @@ func (gw *Gateway) createOauthClient(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		// set client for all APIs from the given policy
-		gw.policiesMu.RLock()
-		policy, ok := gw.policiesByID[newClient.PolicyID]
-		gw.policiesMu.RUnlock()
+		policy, ok := gw.policies.PolicyByID(model.NonScopedLastInsertedPolicyId(newClient.PolicyID))
 		if !ok {
 			log.WithFields(logrus.Fields{
 				"prefix":   "api",
@@ -2233,19 +2555,22 @@ func (gw *Gateway) createOauthClient(w http.ResponseWriter, r *http.Request) {
 					storageManager := gw.getGlobalMDCBStorageHandler(prefix, false)
 					storageManager.Connect()
 
+					storageDriver := &storage.RedisCluster{KeyPrefix: prefix, HashKeys: false, ConnectionHandler: gw.StorageConnectionHandler}
+					storageDriver.Connect()
+
 					apiSpec.OAuthManager = &OAuthManager{
 						OsinServer: gw.TykOsinNewServer(
 							&osin.ServerConfig{},
 							&RedisOsinStorageInterface{
 								storageManager,
 								gw.GlobalSessionManager,
-								&storage.RedisCluster{KeyPrefix: prefix, HashKeys: false, ConnectionHandler: gw.StorageConnectionHandler},
+								storageDriver,
 								apiSpec.OrgID,
 								gw,
 							}),
 					}
 				}
-				err := apiSpec.OAuthManager.OsinServer.Storage.SetClient(storageID, apiSpec.APIDefinition.OrgID, &newClient, true)
+				err := apiSpec.OAuthManager.Storage().SetClient(storageID, apiSpec.APIDefinition.OrgID, &newClient, true)
 				if err != nil {
 					log.WithFields(logrus.Fields{
 						"prefix": "api",
@@ -2297,7 +2622,7 @@ func (gw *Gateway) rotateOauthClient(keyName, apiID string) (interface{}, int) {
 
 	// get existing version of oauth-client
 	storageID := oauthClientStorageID(keyName)
-	client, err := apiSpec.OAuthManager.OsinServer.Storage.GetExtendedClientNoPrefix(storageID)
+	client, err := apiSpec.OAuthManager.Storage().GetExtendedClientNoPrefix(storageID)
 	if err != nil {
 		return apiError("OAuth Client ID not found"), http.StatusNotFound
 	}
@@ -2312,7 +2637,7 @@ func (gw *Gateway) rotateOauthClient(keyName, apiID string) (interface{}, int) {
 		Description:       client.GetDescription(),
 	}
 
-	err = apiSpec.OAuthManager.OsinServer.Storage.SetClient(storageID, apiSpec.OrgID, &updatedClient, true)
+	err = apiSpec.OAuthManager.Storage().SetClient(storageID, apiSpec.OrgID, &updatedClient, true)
 	if err != nil {
 		log.WithFields(logrus.Fields{
 			"prefix": "api",
@@ -2360,9 +2685,7 @@ func (gw *Gateway) updateOauthClient(keyName, apiID string, r *http.Request) (in
 
 	// check policy
 	if updateClientData.PolicyID != "" {
-		gw.policiesMu.RLock()
-		policy, ok := gw.policiesByID[updateClientData.PolicyID]
-		gw.policiesMu.RUnlock()
+		policy, ok := gw.policies.PolicyByID(model.NewScopedCustomPolicyId(apiSpec.OrgID, updateClientData.PolicyID))
 		if !ok {
 			return apiError("Policy doesn't exist"), http.StatusNotFound
 		}
@@ -2374,7 +2697,7 @@ func (gw *Gateway) updateOauthClient(keyName, apiID string, r *http.Request) (in
 
 	// get existing version of oauth-client
 	storageID := oauthClientStorageID(keyName)
-	client, err := apiSpec.OAuthManager.OsinServer.Storage.GetExtendedClientNoPrefix(storageID)
+	client, err := apiSpec.OAuthManager.Storage().GetExtendedClientNoPrefix(storageID)
 	if err != nil {
 		return apiError("OAuth Client ID not found"), http.StatusNotFound
 	}
@@ -2389,7 +2712,7 @@ func (gw *Gateway) updateOauthClient(keyName, apiID string, r *http.Request) (in
 		Description:       updateClientData.Description,       // update
 	}
 
-	err = apiSpec.OAuthManager.OsinServer.Storage.SetClient(storageID, apiSpec.OrgID, &updatedClient, true)
+	err = apiSpec.OAuthManager.Storage().SetClient(storageID, apiSpec.OrgID, &updatedClient, true)
 	if err != nil {
 		log.WithFields(logrus.Fields{
 			"prefix": "api",
@@ -2454,7 +2777,7 @@ func (gw *Gateway) invalidateOauthRefresh(w http.ResponseWriter, r *http.Request
 	}
 
 	keyName := mux.Vars(r)["keyName"]
-	err := apiSpec.OAuthManager.OsinServer.Storage.RemoveRefresh(keyName)
+	err := apiSpec.OAuthManager.Storage().RemoveRefresh(keyName)
 	if err != nil {
 		log.WithFields(logrus.Fields{
 			"prefix": "api",
@@ -2574,7 +2897,7 @@ func (gw *Gateway) oAuthClientTokensHandler(w http.ResponseWriter, r *http.Reque
 			page = 1
 		}
 
-		tokens, totalPages, err := apiSpec.OAuthManager.OsinServer.Storage.GetPaginatedClientTokens(keyName, page)
+		tokens, totalPages, err := apiSpec.OAuthManager.Storage().GetPaginatedClientTokens(keyName, page)
 		if err != nil {
 			doJSONWrite(w, http.StatusInternalServerError, apiError("Get client tokens failed"))
 			return
@@ -2592,7 +2915,7 @@ func (gw *Gateway) oAuthClientTokensHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	tokens, err := apiSpec.OAuthManager.OsinServer.Storage.GetClientTokens(keyName)
+	tokens, err := apiSpec.OAuthManager.Storage().GetClientTokens(keyName)
 	if err != nil {
 		doJSONWrite(w, http.StatusInternalServerError, apiError("Get client tokens failed"))
 		return
@@ -2620,19 +2943,23 @@ func (gw *Gateway) getOauthClientDetails(keyName, apiID string) (interface{}, in
 		prefix := generateOAuthPrefix(apiSpec.APIID)
 		storageManager := gw.getGlobalMDCBStorageHandler(prefix, false)
 		storageManager.Connect()
+
+		storageDriver := &storage.RedisCluster{KeyPrefix: prefix, HashKeys: false, ConnectionHandler: gw.StorageConnectionHandler}
+		storageDriver.Connect()
+
 		apiSpec.OAuthManager = &OAuthManager{
 			OsinServer: gw.TykOsinNewServer(&osin.ServerConfig{},
 				&RedisOsinStorageInterface{
 					storageManager,
 					gw.GlobalSessionManager,
-					&storage.RedisCluster{KeyPrefix: prefix, HashKeys: false, ConnectionHandler: gw.StorageConnectionHandler},
+					storageDriver,
 					apiSpec.OrgID,
 					gw,
 				}),
 		}
 	}
 
-	clientData, err := apiSpec.OAuthManager.OsinServer.Storage.GetExtendedClientNoPrefix(storageID)
+	clientData, err := apiSpec.OAuthManager.Storage().GetExtendedClientNoPrefix(storageID)
 	if err != nil {
 		return apiError("OAuth Client ID not found"), http.StatusNotFound
 	}
@@ -2693,7 +3020,7 @@ func (gw *Gateway) handleDeleteOAuthClient(keyName, apiID string) (interface{}, 
 	}
 
 	if apiSpec.OAuthManager != nil {
-		err := apiSpec.OAuthManager.OsinServer.Storage.DeleteClient(storageID, apiSpec.OrgID, true)
+		err := apiSpec.OAuthManager.Storage().DeleteClient(storageID, apiSpec.OrgID, true)
 		if err != nil {
 			return apiError("Delete failed"), http.StatusInternalServerError
 		}
@@ -2741,7 +3068,7 @@ func (gw *Gateway) getApiClients(apiID string) ([]ExtendedOsinClientInterface, a
 
 	clientData := []ExtendedOsinClientInterface{}
 	if apiSpec.UseOauth2 {
-		clientData, err = apiSpec.OAuthManager.OsinServer.Storage.GetClients(filterID, apiSpec.OrgID, true)
+		clientData, err = apiSpec.OAuthManager.Storage().GetClients(filterID, apiSpec.OrgID, true)
 		if err != nil {
 			log.WithFields(logrus.Fields{
 				"prefix": "api",
@@ -2845,11 +3172,7 @@ func userRatesCheck(w http.ResponseWriter, r *http.Request) {
 func (gw *Gateway) invalidateCacheHandler(w http.ResponseWriter, r *http.Request) {
 	apiID := mux.Vars(r)["apiID"]
 
-	keyPrefix := "cache-" + apiID
-	matchPattern := keyPrefix + "*"
-	store := storage.RedisCluster{KeyPrefix: keyPrefix, IsCache: true, ConnectionHandler: gw.StorageConnectionHandler}
-
-	if ok := store.DeleteScanMatch(matchPattern); !ok {
+	if ok := gw.invalidateAPICache(apiID); !ok {
 		err := errors.New("scan/delete failed")
 		var orgid string
 		if spec := gw.getApiSpec(apiID); spec != nil {
@@ -2936,7 +3259,7 @@ func (gw *Gateway) GetStorageForApi(apiID string) (ExtendedOsinStorageInterface,
 		return nil, http.StatusNotFound, errors.New(oAuthNotPropagatedErr)
 	}
 
-	return apiSpec.OAuthManager.OsinServer.Storage, http.StatusOK, nil
+	return apiSpec.OAuthManager.Storage(), http.StatusOK, nil
 }
 
 func (gw *Gateway) RevokeAllTokensHandler(w http.ResponseWriter, r *http.Request) {
@@ -3064,34 +3387,6 @@ func (gw *Gateway) makeImportedOASTykAPI(next http.HandlerFunc) http.HandlerFunc
 	}
 }
 
-// TODO: Don't modify http.Request values in-place. We must right now
-// because our middleware design doesn't pass around http.Request
-// pointers, so we have no way to modify the pointer in a middleware.
-//
-// If we ever redesign middlewares - or if we find another workaround -
-// revisit this.
-func setContext(r *http.Request, ctx context.Context) {
-	r2 := r.WithContext(ctx)
-	*r = *r2
-}
-func setCtxValue(r *http.Request, key, val interface{}) {
-	setContext(r, context.WithValue(r.Context(), key, val))
-}
-
-func ctxGetData(r *http.Request) map[string]interface{} {
-	if v := r.Context().Value(ctx.ContextData); v != nil {
-		return v.(map[string]interface{})
-	}
-	return nil
-}
-
-func ctxSetData(r *http.Request, m map[string]interface{}) {
-	if m == nil {
-		panic("setting a nil context ContextData")
-	}
-	setCtxValue(r, ctx.ContextData, m)
-}
-
 // ctxSetCacheOptions sets a cache key to use for the http request
 func ctxSetCacheOptions(r *http.Request, options *cacheOptions) {
 	setCtxValue(r, ctx.CacheOptions, options)
@@ -3103,27 +3398,29 @@ func ctxGetCacheOptions(r *http.Request) *cacheOptions {
 	return key
 }
 
+// ctxSetMatchedBinding stores the client-IdP registry binding matched for this
+// request. JWTMiddleware is a single shared instance per API and its
+// ProcessRequest runs concurrently, so per-request state must live on the
+// context, not the middleware struct.
+func ctxSetMatchedBinding(r *http.Request, b *Binding) {
+	setCtxValue(r, ctx.MatchedIdPBinding, b)
+}
+
+// ctxGetMatchedBinding returns the matched binding for this request, or nil.
+func ctxGetMatchedBinding(r *http.Request) *Binding {
+	b, ok := r.Context().Value(ctx.MatchedIdPBinding).(*Binding)
+	if !ok {
+		return nil
+	}
+	return b
+}
+
 func ctxGetSession(r *http.Request) *user.SessionState {
 	return ctx.GetSession(r)
 }
 
 func ctxSetSession(r *http.Request, s *user.SessionState, scheduleUpdate bool, hashKey bool) {
 	ctx.SetSession(r, s, scheduleUpdate, hashKey)
-}
-
-func ctxScheduleSessionUpdate(r *http.Request) {
-	setCtxValue(r, ctx.UpdateSession, true)
-}
-
-func ctxDisableSessionUpdate(r *http.Request) {
-	setCtxValue(r, ctx.UpdateSession, false)
-}
-
-func ctxSessionUpdateScheduled(r *http.Request) bool {
-	if v := r.Context().Value(ctx.UpdateSession); v != nil {
-		return v.(bool)
-	}
-	return false
 }
 
 func ctxGetAuthToken(r *http.Request) string {
@@ -3152,6 +3449,43 @@ func ctxSetDoNotTrack(r *http.Request, b bool) {
 	setCtxValue(r, ctx.DoNotTrackThisEndpoint, b)
 }
 
+func ctxSetRequestStartTime(r *http.Request, t time.Time) {
+	setCtxValue(r, ctx.RequestStartTime, t)
+}
+
+func ctxGetRequestStartTime(r *http.Request) time.Time {
+	if v := r.Context().Value(ctx.RequestStartTime); v != nil {
+		if t, ok := v.(time.Time); ok {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func ctxSetOriginalRequestPath(r *http.Request, path string) {
+	setCtxValue(r, ctx.OriginalRequestPath, path)
+}
+
+func ctxGetOriginalRequestPath(r *http.Request) string {
+	if v := r.Context().Value(ctx.OriginalRequestPath); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func withOriginalPathSpanAttribute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if originalPath := ctxGetOriginalRequestPath(r); originalPath != "" {
+			span := otel.SpanFromContext(r.Context())
+			span.SetAttributes(otel.OriginalPathSpanAttribute(originalPath))
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
 func ctxGetVersionInfo(r *http.Request) *apidef.VersionInfo {
 	if v := r.Context().Value(ctx.VersionData); v != nil {
 		return v.(*apidef.VersionInfo)
@@ -3173,6 +3507,30 @@ func ctxGetVersionName(r *http.Request) *string {
 
 func ctxSetVersionName(r *http.Request, vName *string) {
 	setCtxValue(r, ctx.VersionName, vName)
+}
+
+func ctxGetURLVersionSegment(r *http.Request) string {
+	if v, ok := r.Context().Value(ctx.URLVersionSegment).(string); ok {
+		return v
+	}
+
+	return ""
+}
+
+func ctxSetURLVersionSegment(r *http.Request, segment string) {
+	setCtxValue(r, ctx.URLVersionSegment, segment)
+}
+
+func ctxGetBaseListenPath(r *http.Request) string {
+	if v, ok := r.Context().Value(ctx.BaseListenPath).(string); ok {
+		return v
+	}
+
+	return ""
+}
+
+func ctxSetBaseListenPath(r *http.Request, listenPath string) {
+	setCtxValue(r, ctx.BaseListenPath, listenPath)
 }
 
 func ctxSetOrigRequestURL(r *http.Request, url *url.URL) {
@@ -3216,19 +3574,46 @@ func ctxGetUrlRewritePath(r *http.Request) string {
 	return ""
 }
 
+func ctxSetInternalRedirectTarget(r *http.Request, u *url.URL) {
+	setCtxValue(r, ctx.InternalRedirectTarget, u)
+}
+
+func ctxGetInternalRedirectTarget(r *http.Request) *url.URL {
+	if v := r.Context().Value(ctx.InternalRedirectTarget); v != nil {
+		if val, ok := v.(*url.URL); ok {
+			return val
+		}
+	}
+
+	if r.URL == nil {
+		return nil
+	}
+
+	clone := *r.URL
+	return &clone
+}
+
 func ctxSetCheckLoopLimits(r *http.Request, b bool) {
 	setCtxValue(r, ctx.CheckLoopLimits, b)
 }
 
 // Should we check Rate limits and Quotas?
 func ctxCheckLimits(r *http.Request) bool {
+	// Check explicit flag first - allows MCP sequential routing to opt into limits at each VEM stage
+	if v := r.Context().Value(ctx.CheckLoopLimits); v != nil {
+		if b, ok := v.(bool); ok {
+			return b
+		}
+	}
+
+	// If this is a self loop, do not need to check the limits and quotas.
+	if httpctx.IsSelfLooping(r) {
+		return false
+	}
+
 	// If looping disabled, allow all
 	if !ctxLoopingEnabled(r) {
 		return true
-	}
-
-	if v := r.Context().Value(ctx.CheckLoopLimits); v != nil {
-		return v.(bool)
 	}
 
 	return false
@@ -3267,6 +3652,19 @@ func ctxSetGraphQLRequest(r *http.Request, gqlRequest *gql.Request) {
 func ctxGetGraphQLRequest(r *http.Request) (gqlRequest *gql.Request) {
 	if v := r.Context().Value(ctx.GraphQLRequest); v != nil {
 		if gqlRequest, ok := v.(*gql.Request); ok {
+			return gqlRequest
+		}
+	}
+	return nil
+}
+
+func ctxSetGraphQLRequestV2(r *http.Request, gqlRequest *gqlv2.Request) {
+	setCtxValue(r, ctx.GraphQLRequest, gqlRequest)
+}
+
+func ctxGetGraphQLRequestV2(r *http.Request) (gqlRequest *gqlv2.Request) {
+	if v := r.Context().Value(ctx.GraphQLRequest); v != nil {
+		if gqlRequest, ok := v.(*gqlv2.Request); ok {
 			return gqlRequest
 		}
 	}
@@ -3371,14 +3769,6 @@ func ctxIncThrottleLevel(r *http.Request, throttleLimit int) {
 	ctxSetThrottleLevel(r, ctxThrottleLevel(r)+1)
 }
 
-func ctxTraceEnabled(r *http.Request) bool {
-	return r.Context().Value(ctx.Trace) != nil
-}
-
-func ctxSetTrace(r *http.Request) {
-	setCtxValue(r, ctx.Trace, true)
-}
-
 func ctxSetSpanAttributes(r *http.Request, mwName string, attrs ...otel.SpanAttribute) {
 	if len(attrs) > 0 {
 		setCtxValue(r, mwName, attrs)
@@ -3406,15 +3796,36 @@ func ctxGetRequestStatus(r *http.Request) (stat RequestStatus) {
 	return
 }
 
-func ctxSetOperation(r *http.Request, op *Operation) {
-	setCtxValue(r, ctx.OASOperation, op)
+func ctxSetMCPMethod(r *http.Request, method string) {
+	setCtxValue(r, ctx.MCPMethod, method)
 }
 
-func ctxGetOperation(r *http.Request) (op *Operation) {
-	if v := r.Context().Value(ctx.OASOperation); v != nil {
-		op = v.(*Operation)
-	}
-	return
+func ctxGetMCPMethod(r *http.Request) string {
+	return ctx.GetMCPMethod(r)
+}
+
+func ctxSetMCPPrimitiveType(r *http.Request, primitiveType string) {
+	setCtxValue(r, ctx.MCPPrimitiveType, primitiveType)
+}
+
+func ctxGetMCPPrimitiveType(r *http.Request) string {
+	return ctx.GetMCPPrimitiveType(r)
+}
+
+func ctxSetMCPPrimitiveName(r *http.Request, name string) {
+	setCtxValue(r, ctx.MCPPrimitiveName, name)
+}
+
+func ctxGetMCPPrimitiveName(r *http.Request) string {
+	return ctx.GetMCPPrimitiveName(r)
+}
+
+func ctxSetJSONRPCErrorCode(r *http.Request, code int64) {
+	setCtxValue(r, ctx.JSONRPCErrorCode, code)
+}
+
+func ctxGetJSONRPCErrorCode(r *http.Request) int64 {
+	return ctx.GetJSONRPCErrorCode(r)
 }
 
 var createOauthClientSecret = func() string {
@@ -3423,16 +3834,15 @@ var createOauthClientSecret = func() string {
 }
 
 // invalidate tokens if we had a new policy
-func invalidateTokens(prevClient ExtendedOsinClientInterface, updatedClient OAuthClient, oauthManager *OAuthManager) {
-
+func invalidateTokens(prevClient ExtendedOsinClientInterface, updatedClient OAuthClient, oauthManager OAuthManagerInterface) {
 	if prevPolicy := prevClient.GetPolicyID(); prevPolicy != "" && prevPolicy != updatedClient.PolicyID {
-		tokenList, err := oauthManager.OsinServer.Storage.GetClientTokens(updatedClient.ClientID)
+		tokenList, err := oauthManager.Storage().GetClientTokens(updatedClient.ClientID)
 		if err != nil {
 			log.WithError(err).Warning("Could not get list of tokens for updated OAuth client")
 		}
 
 		for _, token := range tokenList {
-			if err := oauthManager.OsinServer.Storage.RemoveAccess(token.Token); err != nil {
+			if err := oauthManager.Storage().RemoveAccess(token.Token); err != nil {
 				log.WithError(err).Warning("Could not remove token for updated OAuth client policy")
 			}
 		}
@@ -3454,6 +3864,15 @@ func extractOASObjFromReq(reqBody io.Reader) ([]byte, *oas.OAS, error) {
 
 	oasObj.T = *t
 
+	visitor := schema.NewVisitor()
+	visitor.AddSchemaManipulation(schema.TransformUnicodeEscapesToRE2Manipulation)
+	visitor.ProcessOAS(&oasObj)
+
+	reqBodyInBytes, err = json.Marshal(&oasObj)
+	if err != nil {
+		return nil, nil, ErrRequestMalformed
+	}
+
 	return reqBodyInBytes, &oasObj, nil
 }
 
@@ -3470,14 +3889,4 @@ func validateAPIDef(apiDef *apidef.APIDefinition) *apiStatusMessage {
 	}
 
 	return nil
-}
-
-func updateOASServers(spec *APISpec, conf config.Config, apiDef *apidef.APIDefinition, oasObj *oas.OAS) {
-	var oldAPIURL string
-	if spec != nil && spec.OAS.Servers != nil {
-		oldAPIURL = spec.OAS.Servers[0].URL
-	}
-
-	newAPIURL := getAPIURL(*apiDef, conf)
-	oasObj.UpdateServers(newAPIURL, oldAPIURL)
 }

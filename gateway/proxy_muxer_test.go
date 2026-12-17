@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/TykTechnologies/tyk/config"
+	tyklog "github.com/TykTechnologies/tyk/log"
 	"github.com/TykTechnologies/tyk/test"
 )
 
@@ -363,6 +364,29 @@ func TestHandle404(t *testing.T) {
 		{Path: "/existing", Code: http.StatusOK},
 		{Path: "/nonexisting", Code: http.StatusNotFound, BodyMatch: http.StatusText(http.StatusNotFound)},
 	}...)
+
+	t.Run("check logger entry for different formatters when 404 occurs", func(t *testing.T) {
+		formatters := []tyklog.Format{tyklog.FormatLegacy, tyklog.FormatJson}
+		testReq := httptest.NewRequest(http.MethodGet, "/testLogger", nil)
+
+		for _, formatter := range formatters {
+			lgr := tyklog.New()
+			lgr.Setup(func(b *tyklog.Builder) {
+				b.SetLogformat(formatter)
+			})
+			entry := getLogEntryFor404(lgr, testReq)
+
+			for _, field := range []string{"request", "origin", "host"} {
+				if formatter == tyklog.FormatLegacy && field == "host" {
+					_, ok := entry.Data[field]
+					assert.False(t, ok)
+				} else {
+					_, ok := entry.Data[field]
+					assert.True(t, ok)
+				}
+			}
+		}
+	})
 }
 
 func TestHandleSubroutes(t *testing.T) {

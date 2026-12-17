@@ -16,7 +16,7 @@ GATEWAY_VERSION=$(echo $GITHUB_TAG | perl -n -e'/v(\d+).(\d+).(\d+)/'' && print 
 #
 # If GOOS and GOARCH are not set, it will build `{plugin_name}`.
 #
-# Example command: ./build.sh 
+# Example command: ./build.sh
 # Example output: tyk-extras_5.0.0_linux_amd64.so
 
 plugin_name=$1
@@ -133,6 +133,13 @@ go work use ./$(basename $PLUGIN_BUILD_PATH)
 cd $PLUGIN_BUILD_PATH
 
 if [[ "$GO_GET" == "1" ]] ; then
+	# Go ignores replace directives of dependencies, so mirror the gateway's
+	# versioned replaces (e.g. the kin-openapi fork) into the plugin go.mod.
+	# Otherwise go get resolves the upstream module's requirements and the
+	# plugin build pulls in incompatible transitive versions.
+	go mod edit -json $TYK_GW_PATH/go.mod \
+		| jq -r '.Replace[]? | select(.New.Version != null) | "-replace=\(.Old.Path)\(if .Old.Version then "@"+.Old.Version else "" end)=\(.New.Path)@\(.New.Version)"' \
+		| xargs -r go mod edit
 	go get github.com/TykTechnologies/tyk@${GITHUB_SHA}
 fi
 
@@ -145,7 +152,7 @@ if [[ "$DEBUG" == "1" ]] ; then
 	git diff --cached
 fi
 
-CC=$CC CGO_ENABLED=1 GOOS=$GOOS GOARCH=$GOARCH go build -buildmode=plugin -trimpath -o $plugin_name
+CC=$CC CGO_ENABLED=1 GOOS=$GOOS GOARCH=$GOARCH go build -buildmode=plugin -trimpath -tags=goplugin${BUILD_TAG:+,$BUILD_TAG} -o $plugin_name
 
 set +x
 

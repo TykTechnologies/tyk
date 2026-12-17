@@ -1,7 +1,6 @@
 package graphengine
 
 import (
-	"context"
 	"errors"
 	"net/http"
 
@@ -25,16 +24,15 @@ type EngineV1Injections struct {
 }
 
 type EngineV1 struct {
+	baseEngine
+
 	ExecutionEngine *graphql.ExecutionEngine
 	Schema          *graphql.Schema
 	ApiDefinition   *apidef.APIDefinition
 	HttpClient      *http.Client
 
-	logger                    abstractlogger.Logger
 	gqlTools                  graphqlGoToolsV1
 	graphqlRequestProcessor   GraphQLRequestProcessor
-	complexityChecker         ComplexityChecker
-	granularAccessChecker     GranularAccessChecker
 	reverseProxyPreHandler    ReverseProxyPreHandler
 	ctxStoreRequestFunc       func(r *http.Request, gqlRequest *graphql.Request)
 	ctxRetrieveRequestFunc    func(r *http.Request) *graphql.Request
@@ -52,6 +50,7 @@ type EngineV1Options struct {
 func NewEngineV1(options EngineV1Options) (*EngineV1, error) {
 	logger := createAbstractLogrusLogger(options.Logger)
 	gqlTools := graphqlGoToolsV1{}
+	configureGraphQLEngineHTTPClient(options.HttpClient, DetermineGraphQLEngineTransportType(options.ApiDefinition), options.Injections.NewReusableBodyReadCloser)
 
 	var parsedSchema = options.Schema
 	if parsedSchema == nil {
@@ -102,15 +101,17 @@ func NewEngineV1(options EngineV1Options) (*EngineV1, error) {
 	}
 
 	return &EngineV1{
+		baseEngine: baseEngine{
+			logger:                logger,
+			complexityChecker:     complexityChecker,
+			granularAccessChecker: granularAccessChecker,
+		},
 		ExecutionEngine:         executionEngine,
 		Schema:                  parsedSchema,
 		ApiDefinition:           options.ApiDefinition,
 		HttpClient:              options.HttpClient,
-		logger:                  logger,
 		gqlTools:                gqlTools,
 		graphqlRequestProcessor: requestProcessor,
-		complexityChecker:       complexityChecker,
-		granularAccessChecker:   granularAccessChecker,
 		reverseProxyPreHandler:  reverseProxyPreHandler,
 		ctxStoreRequestFunc:     options.Injections.ContextStoreRequest,
 		ctxRetrieveRequestFunc:  options.Injections.ContextRetrieveRequest,
@@ -141,15 +142,6 @@ func (e *EngineV1) ProcessAndStoreGraphQLRequest(w http.ResponseWriter, r *http.
 	return e.graphqlRequestProcessor.ProcessRequest(r.Context(), w, r)
 }
 
-func (e *EngineV1) ProcessGraphQLComplexity(r *http.Request, accessDefinition *ComplexityAccessDefinition) (err error, statusCode int) {
-	return complexityFailReasonAsHttpStatusCode(e.complexityChecker.DepthLimitExceeded(r, accessDefinition))
-}
-
-func (e *EngineV1) ProcessGraphQLGranularAccess(w http.ResponseWriter, r *http.Request, accessDefinition *GranularAccessDefinition) (err error, statusCode int) {
-	result := e.granularAccessChecker.CheckGraphQLRequestFieldAllowance(w, r, accessDefinition)
-	return granularAccessFailReasonAsHttpStatusCode(e.logger, &result, w)
-}
-
 func (e *EngineV1) HandleReverseProxy(params ReverseProxyParams) (res *http.Response, hijacked bool, err error) {
 	reverseProxyType, err := e.reverseProxyPreHandler.PreHandle(params)
 	if err != nil {
@@ -166,6 +158,11 @@ func (e *EngineV1) HandleReverseProxy(params ReverseProxyParams) (res *http.Resp
 		return e.handoverWebSocketConnectionToGraphQLExecutionEngine(&params)
 	case ReverseProxyTypeGraphEngine:
 		return e.handoverRequestToGraphQLExecutionEngine(gqlRequest, params.OutRequest)
+	case ReverseProxyTypePreFlight:
+		if e.ApiDefinition.GraphQL.ExecutionMode == apidef.GraphQLExecutionModeProxyOnly {
+			return nil, false, nil
+		}
+		return nil, false, errors.New("options passthrough not allowed")
 	case ReverseProxyTypeNone:
 		return nil, false, nil
 	}
@@ -181,7 +178,7 @@ func (e *EngineV1) handoverRequestToGraphQLExecutionEngine(gqlRequest *graphql.R
 	}
 
 	var result *graphql.ExecutionResult
-	result, err = e.ExecutionEngine.Execute(context.Background(), gqlRequest, graphql.ExecutionOptions{ExtraArguments: gqlRequest.Variables})
+	result, err = e.ExecutionEngine.Execute(outreq.Context(), gqlRequest, graphql.ExecutionOptions{ExtraArguments: gqlRequest.Variables})
 	if err != nil {
 		return
 	}
@@ -207,6 +204,12 @@ func (e *EngineV1) handoverWebSocketConnectionToGraphQLExecutionEngine(params *R
 	}
 	executorPool = subscription.NewExecutorV1Pool(e.ExecutionEngine.NewExecutionHandler())
 
+	// No WithContext here, unlike the v2 and v3 handovers. The legacy version 1 data
+	// sources build their upstream request with http.NewRequest and drop the execution
+	// context, so there is nothing request scoped to carry over, and handing the handler
+	// the request context would only cancel the subscription: net/http cancels that
+	// context as soon as ServeHTTP returns, which happens as soon as the connection is
+	// hijacked.
 	go gqlwebsocket.Handle(
 		done,
 		errChan,

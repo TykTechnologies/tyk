@@ -41,6 +41,7 @@ type APIAllCertificateBasics struct {
 	Certs []*certs.CertificateBasics `json:"certs"`
 }
 
+// Deprecated: use tls.CipherSuites() now
 var cipherSuites = map[string]uint16{
 	"TLS_RSA_WITH_RC4_128_SHA":                0x0005,
 	"TLS_RSA_WITH_3DES_EDE_CBC_SHA":           0x000a,
@@ -68,13 +69,25 @@ var cipherSuites = map[string]uint16{
 
 var certLog = log.WithField("prefix", "certs")
 
-func (gw *Gateway) getUpstreamCertificate(host string, spec *APISpec) (cert *tls.Certificate) {
+// getCertificateIDForHost returns the certificate ID that matches the given host from the provided certificate maps.
+// It tries multiple matching patterns to find the best match:
+// 1. Wildcard "*" - matches any host
+// 2. Wildcard subdomain patterns with port - "*.example.com:8443"
+// 3. Wildcard subdomain patterns without port - "*.example.com"
+// 4. Exact hostname match with port - "api.example.com:8443"
+// 5. Exact hostname match without port - "api.example.com"
+//
+// The function automatically handles hosts with ports by using net.SplitHostPort.
+// Certificate maps are checked in order, with later maps taking precedence (allowing spec config to override global config).
+func getCertificateIDForHost(host string, certMaps []map[string]string) string {
 	var certID string
 
-	certMaps := []map[string]string{gw.GetConfig().Security.Certificates.Upstream}
-
-	if spec != nil && !spec.UpstreamCertificatesDisabled && spec.UpstreamCertificates != nil {
-		certMaps = append(certMaps, spec.UpstreamCertificates)
+	// Strip port from host for certificate matching
+	// If host is "example.com:8443", hostWithoutPort becomes "example.com"
+	// If host has no port, hostWithoutPort equals host
+	hostWithoutPort := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		hostWithoutPort = h
 	}
 
 	for _, m := range certMaps {
@@ -82,30 +95,62 @@ func (gw *Gateway) getUpstreamCertificate(host string, spec *APISpec) (cert *tls
 			continue
 		}
 
+		// Try wildcard match for any host
 		if id, ok := m["*"]; ok {
 			certID = id
 		}
 
-		hostParts := strings.SplitN(host, ".", 2)
+		// Try wildcard subdomain pattern matches
+		hostParts := strings.SplitN(hostWithoutPort, ".", 2)
 		if len(hostParts) > 1 {
+			// Try pattern without port first (less specific)
+			// e.g., "*.example.com" from config matches "api.example.com:8443" request
 			hostPattern := "*." + hostParts[1]
-
 			if id, ok := m[hostPattern]; ok {
 				certID = id
 			}
+
+			// Try pattern with original host (includes port if present) - higher priority
+			// e.g., "*.example.com:8443" from config matches "api.example.com:8443" request
+			// More specific patterns (with port) override less specific patterns (without port)
+			hostPartsWithPort := strings.SplitN(host, ".", 2)
+			if len(hostPartsWithPort) > 1 {
+				hostPatternWithPort := "*." + hostPartsWithPort[1]
+				if id, ok := m[hostPatternWithPort]; ok {
+					certID = id
+				}
+			}
 		}
 
+		// Try exact match without port first (most common case)
+		// This ensures "example.com" config matches "example.com:8443" request
+		if id, ok := m[hostWithoutPort]; ok {
+			certID = id
+		}
+
+		// Try exact match with original host (higher priority, more specific)
+		// This allows configs that include port to override more general configs
 		if id, ok := m[host]; ok {
 			certID = id
 		}
 	}
 
+	return certID
+}
+
+func (gw *Gateway) getUpstreamCertificate(host string, spec *APISpec) (cert *tls.Certificate) {
+	certMaps := []map[string]string{gw.GetConfig().Security.Certificates.Upstream}
+
+	if spec != nil && !spec.UpstreamCertificatesDisabled && spec.UpstreamCertificates != nil {
+		certMaps = append(certMaps, spec.UpstreamCertificates)
+	}
+
+	certID := getCertificateIDForHost(host, certMaps)
 	if certID == "" {
 		return nil
 	}
 
 	certs := gw.CertificateManager.List([]string{certID}, certs.CertificatePrivate)
-
 	if len(certs) == 0 {
 		return nil
 	}
@@ -113,18 +158,35 @@ func (gw *Gateway) getUpstreamCertificate(host string, spec *APISpec) (cert *tls
 	return certs[0]
 }
 
+// errPublicKeyPinning is the error returned when an upstream certificate fails
+// the pin check on the upstream-proxy path. The wording predates the linter rule
+// and is kept so that existing log matching keeps working.
+var errPublicKeyPinning = errors.New("Certificate public key pinning error. Public keys do not match.") //nolint:staticcheck // ST1005: existing message, kept unchanged
+
 func (gw *Gateway) verifyPeerCertificatePinnedCheck(spec *APISpec, tlsConfig *tls.Config) func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-	if (spec == nil || spec.CertificatePinningDisabled || len(spec.PinnedPublicKeys) == 0) &&
-		len(gw.GetConfig().Security.PinnedPublicKeys) == 0 {
+	if !pinningEnabled(spec, gw.GetConfig()) {
 		return nil
+	}
+
+	// Only the "*" pin can apply here: the callback is not told which host
+	// it is verifying. Without one, keep standard verification.
+	if hasHostPins(spec, gw.GetConfig()) {
+		certLog.Warning("Certificate pinning: the upstream is reached through an HTTP proxy, so only the \"*\" pin is checked. Pins for specific domains are ignored.")
+	}
+
+	whitelist, pinned := gw.getPinnedPublicKeys("*", spec, gw.GetConfig())
+	if !pinned {
+		return nil
+	}
+
+	// A "*" pin with an empty value pins every host to nothing.
+	if len(whitelist) == 0 {
+		return func([][]byte, [][]*x509.Certificate) error {
+			return errPublicKeyPinning
+		}
 	}
 
 	tlsConfig.InsecureSkipVerify = true
-
-	whitelist := gw.getPinnedPublicKeys("*", spec, gw.GetConfig())
-	if len(whitelist) == 0 {
-		return nil
-	}
 
 	return func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
 		certLog.Debug("Checking certificate public key")
@@ -145,17 +207,17 @@ func (gw *Gateway) verifyPeerCertificatePinnedCheck(spec *APISpec, tlsConfig *tl
 			}
 		}
 
-		return errors.New("Certificate public key pinning error. Public keys do not match.")
+		return errPublicKeyPinning
 	}
 }
 
-func (gw *Gateway) validatePublicKeys(host string, conn *tls.Conn, spec *APISpec) bool {
-	gwConf := gw.GetConfig()
+// validatePublicKeys reports whether any certificate presented on conn has a
+// public key in whitelist. An empty whitelist never matches.
+func validatePublicKeys(host string, conn *tls.Conn, whitelist []string) bool {
 	certLog.Debug("Checking certificate public key for host:", host)
 
-	whitelist := gw.getPinnedPublicKeys(host, spec, gwConf)
 	if len(whitelist) == 0 {
-		return true
+		return false
 	}
 
 	isValid := false
@@ -179,6 +241,36 @@ func (gw *Gateway) validatePublicKeys(host string, conn *tls.Conn, spec *APISpec
 	return isValid
 }
 
+// pinningEnabled reports whether any pins apply to spec, from the API
+// definition or from the gateway configuration.
+func pinningEnabled(spec *APISpec, conf config.Config) bool {
+	apiPins := spec != nil && !spec.CertificatePinningDisabled && len(spec.PinnedPublicKeys) != 0
+	return apiPins || len(conf.Security.PinnedPublicKeys) != 0
+}
+
+// commonNameCheckEnabled reports whether the upstream certificate's common
+// name must match the upstream host.
+func commonNameCheckEnabled(spec *APISpec, conf config.Config) bool {
+	return (spec != nil && spec.Proxy.Transport.SSLForceCommonNameCheck) || conf.SSLForceCommonNameCheck
+}
+
+// hostPinningError is the error returned when a directly dialed upstream fails
+// the pin check.
+func hostPinningError(host string) error {
+	return errors.New("https://" + host + " certificate public key pinning error. Public keys do not match.")
+}
+
+// hostPins returns the fingerprints pinned for host. It returns none when host
+// is not pinned, and an error when host is pinned with an empty value.
+func (gw *Gateway) hostPins(host string, spec *APISpec) ([]string, error) {
+	whitelist, pinned := gw.getPinnedPublicKeys(host, spec, gw.GetConfig())
+	if pinned && len(whitelist) == 0 {
+		return nil, hostPinningError(host)
+	}
+
+	return whitelist, nil
+}
+
 func validateCommonName(host string, cert *x509.Certificate) error {
 	certLog.Debug("Checking certificate CommonName for host :", host)
 
@@ -190,43 +282,51 @@ func validateCommonName(host string, cert *x509.Certificate) error {
 }
 
 func (gw *Gateway) customDialTLSCheck(spec *APISpec, tc *tls.Config) func(network, addr string) (net.Conn, error) {
-	var checkPinnedKeys, checkCommonName bool
 	gwConfig := gw.GetConfig()
-	if (spec != nil && !spec.CertificatePinningDisabled && len(spec.PinnedPublicKeys) != 0) || len(gwConfig.Security.PinnedPublicKeys) != 0 {
-		checkPinnedKeys = true
-	}
-
-	if (spec != nil && spec.Proxy.Transport.SSLForceCommonNameCheck) || gwConfig.SSLForceCommonNameCheck {
-		checkCommonName = true
-	}
+	checkPinnedKeys := pinningEnabled(spec, gwConfig)
+	checkCommonName := commonNameCheckEnabled(spec, gwConfig)
 
 	if !checkCommonName && !checkPinnedKeys {
 		return nil
 	}
 
 	return func(network, addr string) (net.Conn, error) {
-		clone := tc.Clone()
-		clone.InsecureSkipVerify = true
-
-		c, err := tls.Dial(network, addr, clone)
+		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
-			return c, err
+			return nil, err
 		}
 
-		host, _, _ := net.SplitHostPort(addr)
-
+		var whitelist []string
 		if checkPinnedKeys {
-			isValid := gw.validatePublicKeys(host, c, spec)
-			if !isValid {
-				return nil, errors.New("https://" + host + " certificate public key pinning error. Public keys do not match.")
+			if whitelist, err = gw.hostPins(host, spec); err != nil {
+				return nil, err
 			}
 		}
 
+		clone := tc.Clone()
+
+		// A pinned host is verified by its public key instead of its
+		// certificate chain, so pinned self-signed upstreams keep working.
+		// A host with no pin keeps the caller's verification setting.
+		// The forced common name check still skips chain verification. That
+		// is a separate issue, listed as out of scope in TT-18123.
+		if len(whitelist) > 0 || checkCommonName {
+			clone.InsecureSkipVerify = true
+		}
+
+		c, err := tls.Dial(network, addr, clone)
+		if err != nil {
+			// Return a nil interface, not a nil *tls.Conn wrapped in one.
+			return nil, err
+		}
+
+		if len(whitelist) > 0 && !validatePublicKeys(host, c, whitelist) {
+			_ = c.Close()
+			return nil, hostPinningError(host)
+		}
+
 		if checkCommonName {
-			state := c.ConnectionState()
-			leafCert := state.PeerCertificates[0]
-			err := validateCommonName(host, leafCert)
-			if err != nil {
+			if err := validateCommonName(host, c.ConnectionState().PeerCertificates[0]); err != nil {
 				return nil, err
 			}
 		}
@@ -235,7 +335,15 @@ func (gw *Gateway) customDialTLSCheck(spec *APISpec, tc *tls.Config) func(networ
 	}
 }
 
-func (gw *Gateway) getPinnedPublicKeys(host string, spec *APISpec, conf config.Config) (fingerprint []string) {
+// getPinnedPublicKeys returns the public key fingerprints pinned for host and
+// whether any pin entry matched host at all. A pin entry matches by exact host,
+// by "*.<parent domain>", or by "*"; the API's pins take precedence over the
+// gateway-wide pins, and an exact host over a wildcard over "*".
+//
+// configured is true when an entry matched, even if its value is empty or its
+// key IDs resolve to no usable fingerprint. Callers use it to tell "this host
+// is not pinned" apart from "this host is pinned but no key is available".
+func (gw *Gateway) getPinnedPublicKeys(host string, spec *APISpec, conf config.Config) (fingerprints []string, configured bool) {
 	var keyIDs string
 
 	pinMaps := []map[string]string{conf.Security.PinnedPublicKeys}
@@ -250,7 +358,7 @@ func (gw *Gateway) getPinnedPublicKeys(host string, spec *APISpec, conf config.C
 		}
 
 		if id, ok := m["*"]; ok {
-			keyIDs = id
+			keyIDs, configured = id, true
 		}
 
 		hostParts := strings.SplitN(host, ".", 2)
@@ -258,20 +366,40 @@ func (gw *Gateway) getPinnedPublicKeys(host string, spec *APISpec, conf config.C
 			hostPattern := "*." + hostParts[1]
 
 			if id, ok := m[hostPattern]; ok {
-				keyIDs = id
+				keyIDs, configured = id, true
 			}
 		}
 
 		if id, ok := m[host]; ok {
-			keyIDs = id
+			keyIDs, configured = id, true
 		}
 	}
 
 	if keyIDs == "" {
-		return nil
+		return nil, configured
 	}
 
-	return gw.CertificateManager.ListPublicKeys(strings.Split(keyIDs, ","))
+	return gw.CertificateManager.ListPublicKeys(strings.Split(keyIDs, ",")), configured
+}
+
+// hasHostPins reports whether pinning applies to spec through a pin entry other
+// than "*". Those entries are not checked when the upstream is reached through
+// an HTTP proxy.
+func hasHostPins(spec *APISpec, conf config.Config) bool {
+	pinMaps := []map[string]string{conf.Security.PinnedPublicKeys}
+	if spec != nil && !spec.CertificatePinningDisabled {
+		pinMaps = append(pinMaps, spec.PinnedPublicKeys)
+	}
+
+	for _, m := range pinMaps {
+		for domain := range m {
+			if domain != "*" {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // dummyGetCertificate needed because TLSConfig require setting Certificates array or GetCertificate function from start, even if it get overridden by `getTLSConfigForClient`
@@ -294,16 +422,59 @@ func getClientValidator(helloInfo *tls.ClientHelloInfo, certPool *x509.CertPool)
 			return certErr
 		}
 
+		// The certificates after the first one are used only to build the chain to certPool.
+		intermediates := x509.NewCertPool()
+		for _, raw := range rawCerts[1:] {
+			intermediate, err := x509.ParseCertificate(raw)
+			if err != nil {
+				return err
+			}
+			intermediates.AddCert(intermediate)
+		}
+
 		opts := x509.VerifyOptions{
 			Roots:         certPool,
 			CurrentTime:   time.Now(),
-			Intermediates: x509.NewCertPool(),
+			Intermediates: intermediates,
 			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		}
 
 		_, err := cert.Verify(opts)
 
 		return err
+	}
+}
+
+// logServerCertificateExpiry logs certificate expiry information for server certificates.
+// It parses the certificate and logs a warning if expiring soon, or debug otherwise.
+// The source parameter differentiates the certificate origin (e.g., "file" or "store").
+func logServerCertificateExpiry(cert *tls.Certificate, threshold int, source string) {
+	if cert == nil || len(cert.Certificate) == 0 {
+		return
+	}
+
+	parsedCert, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return
+	}
+
+	daysUntilExpiry := int(time.Until(parsedCert.NotAfter).Hours() / 24)
+	fields := log.WithField("cert_name", parsedCert.Subject.CommonName).
+		WithField("expires_at", parsedCert.NotAfter).
+		WithField("days_remaining", daysUntilExpiry)
+
+	if daysUntilExpiry < threshold {
+		if source == "store" {
+			fields.Warn("Server certificate (from store) expiring soon")
+		} else {
+			fields.Warn("Server certificate expiring soon")
+		}
+	} else {
+		if source == "store" {
+			fields.Debug("Loaded server certificate from Certificate Store")
+		} else {
+			fields.Debug("Loaded server certificate")
+		}
 	}
 }
 
@@ -323,6 +494,12 @@ func (gw *Gateway) getTLSConfigForClient(baseConfig *tls.Config, listenPort int)
 		certNameMap[certData.Name] = &cert
 	}
 
+	// Log file-based server certificate expiry info
+	threshold := gwConfig.Security.CertificateExpiryMonitor.WarningThresholdDays
+	for i := range serverCerts {
+		logServerCertificateExpiry(&serverCerts[i], threshold, "file")
+	}
+
 	if len(gwConfig.HttpServerOptions.SSLCertificates) > 0 {
 		var waitingRedisLog sync.Once
 		// ensure that we are connected to redis
@@ -337,9 +514,17 @@ func (gw *Gateway) getTLSConfigForClient(baseConfig *tls.Config, listenPort int)
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	for _, cert := range gw.CertificateManager.List(gwConfig.HttpServerOptions.SSLCertificates, certs.CertificatePrivate) {
+	sslCertificates := gw.CertificateManager.List(gwConfig.HttpServerOptions.SSLCertificates, certs.CertificatePrivate)
+	for _, cert := range sslCertificates {
 		if cert != nil {
 			serverCerts = append(serverCerts, *cert)
+		}
+	}
+
+	// Log Certificate Store server certificate expiry info
+	for _, cert := range sslCertificates {
+		if cert != nil {
+			logServerCertificateExpiry(cert, threshold, "store")
 		}
 	}
 
@@ -417,9 +602,10 @@ func (gw *Gateway) getTLSConfigForClient(baseConfig *tls.Config, listenPort int)
 				if (!directMTLSDomainMatch && spec.Domain == "") || spec.Domain == hello.ServerName {
 					certIDs := append(spec.ClientCertificates, gwConfig.Security.Certificates.API...)
 
-					for _, cert := range gw.CertificateManager.List(certIDs, certs.CertificatePublic) {
+					clientCACerts := gw.CertificateManager.List(certIDs, certs.CertificatePublic)
+					for _, cert := range clientCACerts {
 						if cert != nil && !crypto.IsPublicKey(cert) {
-							newConfig.ClientCAs.AddCert(cert.Leaf)
+							crypto.AddCACertificatesFromChainToPool(newConfig.ClientCAs, cert)
 						}
 					}
 				}
@@ -440,7 +626,8 @@ func (gw *Gateway) getTLSConfigForClient(baseConfig *tls.Config, listenPort int)
 
 			// Dynamically add API specific certificates
 			if len(spec.Certificates) != 0 && !spec.DomainDisabled {
-				for _, cert := range gw.CertificateManager.List(spec.Certificates, certs.CertificatePrivate) {
+				apiSpecificCerts := gw.CertificateManager.List(spec.Certificates, certs.CertificatePrivate)
+				for _, cert := range apiSpecificCerts {
 					if cert == nil {
 						continue
 					}
@@ -581,12 +768,17 @@ func (gw *Gateway) certHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func getCipherAliases(ciphers []string) (cipherCodes []uint16) {
-	for k, v := range cipherSuites {
-		for _, str := range ciphers {
-			if str == k {
-				cipherCodes = append(cipherCodes, v)
-			}
+	for _, v := range ciphers {
+		id, err := crypto.ResolveCipher(v)
+		if err != nil {
+			log.Debugf("cipher %s not found; skipped", v)
+			continue
 		}
+		cipherCodes = append(cipherCodes, id)
 	}
 	return cipherCodes
 }
+
+// maskCertID masks certificate ID for logging to avoid exposing sensitive data.
+// Certificate IDs can be derived from API keys/auth tokens and should not be logged in clear text.
+// Returns first 8 characters plus length for debugging while protecting sensitive data.

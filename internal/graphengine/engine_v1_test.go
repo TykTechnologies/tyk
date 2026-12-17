@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/jensneuse/abstractlogger"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -156,7 +159,7 @@ func TestEngineV1_ProcessGraphQLGranularAccess(t *testing.T) {
 		mocks.granularAccessChecker.EXPECT().CheckGraphQLRequestFieldAllowance(gomock.Eq(recorder), gomock.Eq(request), gomock.Eq(accessDefinition)).
 			Return(GraphQLGranularAccessResult{
 				FailReason:      GranularAccessFailReasonValidationError,
-				ValidationError: errors.New("failed validation"),
+				ValidationError: graphql.RequestErrors{{Message: "failed validation"}},
 			})
 
 		err, statusCode := engine.ProcessGraphQLGranularAccess(recorder, request, accessDefinition)
@@ -270,10 +273,205 @@ func TestEngineV1_HandleReverseProxy(t *testing.T) {
 		assert.Equal(t, 200, result.StatusCode)
 		assert.Equal(t, `{"data":{"hello":"world"}}`, body.String())
 	})
+
+	t.Run("should return error if reverse proxy pre handler returns proxy type preflight and execution mode is NOT proxy only", func(t *testing.T) {
+		engine, mocks := newTestEngineV1(t, withExecutionModeTestEngineV1(apidef.GraphQLExecutionModeSubgraph))
+		defer mocks.controller.Finish()
+		params := ReverseProxyParams{
+			OutRequest:      &http.Request{},
+			IsCORSPreflight: true,
+		}
+		mocks.reverseProxyPreHandler.EXPECT().PreHandle(gomock.Eq(params)).
+			Return(ReverseProxyTypePreFlight, nil)
+
+		engine.ctxRetrieveRequestFunc = func(r *http.Request) *graphql.Request {
+			return &graphql.Request{
+				Query: "query { hello }",
+			}
+		}
+
+		result, hijacked, err := engine.HandleReverseProxy(params)
+		var body bytes.Buffer
+		if result != nil {
+			_, _ = body.ReadFrom(result.Body)
+		}
+
+		assert.Error(t, err)
+		assert.False(t, hijacked)
+		assert.Nil(t, result)
+	})
+
+	t.Run("should return successful if reverse proxy pre handler returns proxy type preflight and execution mode is proxy only", func(t *testing.T) {
+		engine, mocks := newTestEngineV1(t, withExecutionModeTestEngineV1(apidef.GraphQLExecutionModeProxyOnly))
+		defer mocks.controller.Finish()
+		params := ReverseProxyParams{
+			OutRequest:      &http.Request{},
+			IsCORSPreflight: true,
+		}
+		mocks.reverseProxyPreHandler.EXPECT().PreHandle(gomock.Eq(params)).
+			Return(ReverseProxyTypePreFlight, nil)
+
+		engine.ctxRetrieveRequestFunc = func(r *http.Request) *graphql.Request {
+			return &graphql.Request{}
+		}
+
+		result, hijacked, err := engine.HandleReverseProxy(params)
+		var body bytes.Buffer
+		if result != nil {
+			_, _ = body.ReadFrom(result.Body)
+		}
+
+		assert.NoError(t, err)
+		assert.False(t, hijacked)
+		assert.Nil(t, result)
+	})
+
+}
+
+func TestNewEngineV1_ConfiguresHTTPClient(t *testing.T) {
+	newEngine := func(t *testing.T, client *http.Client, executionMode apidef.GraphQLExecutionMode) *EngineV1 {
+		t.Helper()
+		logger := logrus.New()
+		logger.SetOutput(io.Discard)
+		engine, err := NewEngineV1(EngineV1Options{
+			Logger:        logger,
+			ApiDefinition: generateApiDefinitionEngineV1("http://upstream.example/api", executionMode),
+			HttpClient:    client,
+			Injections: EngineV1Injections{
+				ContextRetrieveRequest: func(*http.Request) *graphql.Request {
+					return &graphql.Request{Query: "query { hello }"}
+				},
+				NewReusableBodyReadCloser: testReusableReadCloser,
+			},
+		})
+		require.NoError(t, err)
+		return engine
+	}
+
+	t.Run("should install a stable engine transport that keeps the transport of the client", func(t *testing.T) {
+		client := &http.Client{Transport: taggedRoundTripper("client")}
+
+		newEngine(t, client, apidef.GraphQLExecutionModeExecutionEngine)
+
+		transport, ok := client.Transport.(*GraphQLEngineTransport)
+		require.True(t, ok, "the client transport should be wrapped")
+		assert.Equal(t, taggedRoundTripper("client"), transport.originalTransport)
+		assert.Equal(t, GraphQLEngineTransportTypeMultiUpstream, transport.transportType)
+	})
+
+	t.Run("should derive the transport type from the execution mode", func(t *testing.T) {
+		client := &http.Client{Transport: taggedRoundTripper("client")}
+
+		newEngine(t, client, apidef.GraphQLExecutionModeProxyOnly)
+
+		transport, ok := client.Transport.(*GraphQLEngineTransport)
+		require.True(t, ok, "the client transport should be wrapped")
+		assert.Equal(t, GraphQLEngineTransportTypeProxyOnly, transport.transportType)
+	})
+
+	t.Run("should not wrap the transport of a reused client twice", func(t *testing.T) {
+		client := &http.Client{Transport: taggedRoundTripper("client")}
+
+		newEngine(t, client, apidef.GraphQLExecutionModeExecutionEngine)
+		configuredTransport := client.Transport
+		newEngine(t, client, apidef.GraphQLExecutionModeExecutionEngine)
+
+		assert.Same(t, configuredTransport, client.Transport)
+	})
+}
+
+func TestEngineV1_HandleReverseProxyUsesTheGatewayRoundTripper(t *testing.T) {
+	// The legacy version 1 data sources (HttpJsonDataSource, GraphQLDataSource) build
+	// their upstream request with http.NewRequest and therefore drop the execution
+	// context, so the round tripper of the request cannot reach the engine transport the
+	// way it does for EngineV2 and EngineV3. It arrives as the transport level fallback
+	// instead, which is what keeps a tyk:// internal data source working: only the
+	// gateway round tripper can route one, and the plain transport of the API client
+	// cannot. See fallbackRoundTripper and TestGraphQL_InternalDataSource.
+	recorder := &transportTagRecorder{}
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	client := &http.Client{Transport: recorder.roundTripper("client")}
+	engine, err := NewEngineV1(EngineV1Options{
+		Logger:        logger,
+		ApiDefinition: generateApiDefinitionEngineV1("http://upstream.example/api", apidef.GraphQLExecutionModeExecutionEngine),
+		HttpClient:    client,
+		Injections: EngineV1Injections{
+			ContextRetrieveRequest: func(*http.Request) *graphql.Request {
+				return &graphql.Request{Query: "query { hello }"}
+			},
+			NewReusableBodyReadCloser: testReusableReadCloser,
+		},
+	})
+	require.NoError(t, err)
+
+	for _, tag := range []string{"caller-a", "caller-b"} {
+		request, err := http.NewRequest(http.MethodPost, "http://gateway.example/graphql", nil)
+		require.NoError(t, err)
+		response, hijacked, err := engine.HandleReverseProxy(ReverseProxyParams{
+			RoundTripper: recorder.roundTripper(tag),
+			OutRequest:   request,
+			NeedsEngine:  true,
+		})
+		require.NoError(t, err)
+		assert.False(t, hijacked)
+		require.NotNil(t, response)
+		_ = response.Body.Close()
+	}
+
+	// Each caller's fetch goes through the round tripper of that caller's request, because
+	// the fallback is refreshed on every PreHandle.
+	assert.Equal(t, []string{"caller-a", "caller-b"}, recorder.values())
+	// The shared client keeps the transport that the constructor installed.
+	_, ok := client.Transport.(*GraphQLEngineTransport)
+	assert.True(t, ok)
+}
+
+// No concurrent EngineV1 counterpart to the tests above. The version 1 planner in
+// graphql-go-tools is not safe for concurrent execution - a burst through one EngineV1
+// races inside Planner.Plan and the legacy data source planners, with no Tyk code on the
+// stack. Untouched by the pinned library bump (pkg/execution and pkg/astvisitor are
+// identical across the pins), so it is a pre-existing property of the deprecated config
+// version 1, not something this package can guard. The thread safety that is ours, the
+// shared fallback round tripper, is covered in transport_test.go instead.
+
+// transportTagRecorder hands out round trippers that record which one an upstream
+// fetch went through. The version 1 handover does not propagate auth headers, so the
+// identity of the round tripper is what tells two callers apart.
+type transportTagRecorder struct {
+	mu   sync.Mutex
+	tags []string
+}
+
+func (r *transportTagRecorder) roundTripper(tag string) http.RoundTripper {
+	return roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		r.mu.Lock()
+		r.tags = append(r.tags, tag)
+		r.mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewBufferString(`{"hello":"world"}`)),
+			Request:    request,
+		}, nil
+	})
+}
+
+func (r *transportTagRecorder) values() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.tags...)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
 }
 
 type testEngineV1Options struct {
-	targetURL string
+	targetURL     string
+	executionMode apidef.GraphQLExecutionMode
 }
 
 type testEngineV1Option func(*testEngineV1Options)
@@ -284,7 +482,15 @@ func withTargetURLTestEngineV1(targetURL string) testEngineV1Option {
 	}
 }
 
+func withExecutionModeTestEngineV1(executionMode apidef.GraphQLExecutionMode) testEngineV1Option {
+	return func(options *testEngineV1Options) {
+		options.executionMode = executionMode
+	}
+}
+
 func newTestEngineV1(t *testing.T, options ...testEngineV1Option) (*EngineV1, engineV1Mocks) {
+	t.Helper()
+
 	definedOptions := testEngineV1Options{}
 	for _, option := range options {
 		option(&definedOptions)
@@ -299,34 +505,38 @@ func newTestEngineV1(t *testing.T, options ...testEngineV1Option) (*EngineV1, en
 		reverseProxyPreHandler: NewMockReverseProxyPreHandler(ctrl),
 	}
 
+	apiDefinition := generateApiDefinitionEngineV1(definedOptions.targetURL, definedOptions.executionMode)
 	gqlTools := graphqlGoToolsV1{}
 	schema, err := gqlTools.parseSchema(testSchemaEngineV1)
 	require.NoError(t, err)
 
 	executionEngine, err := gqlTools.createExecutionEngine(createExecutionEngineV1Params{
 		logger: abstractlogger.NoopLogger,
-		apiDef: generateApiDefinitionEngineV1(definedOptions.targetURL),
+		apiDef: apiDefinition,
 		schema: schema,
 	})
 
 	engine := &EngineV1{
-		ExecutionEngine:         executionEngine,
-		Schema:                  schema,
-		logger:                  abstractlogger.NoopLogger,
+		ExecutionEngine: executionEngine,
+		Schema:          schema,
+		ApiDefinition:   apiDefinition,
+		baseEngine: baseEngine{
+			logger:                abstractlogger.NoopLogger,
+			complexityChecker:     mocks.complexityChecker,
+			granularAccessChecker: mocks.granularAccessChecker,
+		},
 		graphqlRequestProcessor: mocks.requestProcessor,
-		complexityChecker:       mocks.complexityChecker,
-		granularAccessChecker:   mocks.granularAccessChecker,
 		reverseProxyPreHandler:  mocks.reverseProxyPreHandler,
 	}
 
 	return engine, mocks
 }
 
-func generateApiDefinitionEngineV1(targetURL string) *apidef.APIDefinition {
+func generateApiDefinitionEngineV1(targetURL string, executionMode apidef.GraphQLExecutionMode) *apidef.APIDefinition {
 	return &apidef.APIDefinition{
 		GraphQL: apidef.GraphQLConfig{
 			Enabled:          true,
-			ExecutionMode:    apidef.GraphQLExecutionModeExecutionEngine,
+			ExecutionMode:    executionMode,
 			Version:          apidef.GraphQLConfigVersion1,
 			Schema:           testSchemaEngineV1,
 			LastSchemaUpdate: nil,

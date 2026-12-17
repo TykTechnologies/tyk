@@ -7,7 +7,7 @@ import (
 	"github.com/TykTechnologies/exp/pkg/limiters"
 )
 
-func (l *Limiter) LeakyBucket(ctx context.Context, key string, rate float64, per float64) error {
+func (l *Limiter) LeakyBucket(ctx context.Context, key string, rate float64, per float64) (time.Duration, error) {
 	var (
 		storage limiters.LeakyBucketStateBackend
 		locker  limiters.DistLocker
@@ -18,14 +18,11 @@ func (l *Limiter) LeakyBucket(ctx context.Context, key string, rate float64, per
 		raceCheck  = false
 	)
 
-	rateLimitPrefix := Prefix(l.prefix, key)
-
+	locker = l.Locker(key)
 	if l.redis != nil {
-		locker = l.redisLock(l.prefix)
-		storage = limiters.NewLeakyBucketRedis(l.redis, rateLimitPrefix, ttl, raceCheck)
+		storage = limiters.NewLeakyBucketRedis(l.redis, key, ttl, raceCheck)
 	} else {
-		locker = l.lock
-		storage = limiters.LocalLeakyBucket(rateLimitPrefix)
+		storage = limiters.LocalLeakyBucket(key)
 	}
 
 	limiter := limiters.NewLeakyBucket(capacity, outputRate, locker, storage, l.clock, l.logger)
@@ -35,5 +32,6 @@ func (l *Limiter) LeakyBucket(ctx context.Context, key string, rate float64, per
 	if err == nil {
 		time.Sleep(res)
 	}
-	return err
+
+	return res, err
 }

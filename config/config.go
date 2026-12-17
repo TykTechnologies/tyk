@@ -7,13 +7,15 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/kelseyhightower/envconfig"
 
+	"github.com/TykTechnologies/storage/kv"
+
 	"github.com/TykTechnologies/tyk/apidef"
+	internalhttputil "github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/otel"
 	logger "github.com/TykTechnologies/tyk/log"
 	"github.com/TykTechnologies/tyk/regexp"
@@ -21,12 +23,17 @@ import (
 
 type IPsHandleStrategy string
 
+const GracefulShutdownDefaultDuration = 30
+
+// PublishedDefaultSecret is the Gateway secret that earlier example configurations, images and packages
+// shipped with. It is public, so the Gateway refuses to start with it.
+const PublishedDefaultSecret = "352d20ee67be67f6340b4c0605b044b7"
+
 var (
 	log = logger.Get()
 
 	Default = Config{
 		ListenPort:     8080,
-		Secret:         "352d20ee67be67f6340b4c0605b044b7",
 		TemplatePath:   "templates",
 		MiddlewarePath: "middleware",
 		AppPath:        "apps/",
@@ -45,14 +52,40 @@ var (
 			CheckInterval:             dnsCacheDefaultCheckInterval,
 			MultipleIPsHandleStrategy: NoCacheStrategy,
 		},
-		HealthCheckEndpointName: "hello",
+		HealthCheckEndpointName:    "hello",
+		ReadinessCheckEndpointName: "ready",
 		CoProcessOptions: CoProcessConfig{
 			EnableCoProcess: false,
 		},
 		LivenessCheck: LivenessCheckConfig{
 			CheckDuration: time.Second * 10,
 		},
+		GracefulShutdownTimeoutDuration: GracefulShutdownDefaultDuration,
+		Streaming: StreamingConfig{
+			Enabled:     false,
+			AllowUnsafe: []string{},
+		},
+		PIDFileLocation: "/var/run/tyk/tyk-gateway.pid",
+		Security: SecurityConfig{
+			CertificateExpiryMonitor: CertificateExpiryMonitorConfig{
+				WarningThresholdDays: DefaultWarningThresholdDays,
+				CheckCooldownSeconds: DefaultCheckCooldownSeconds,
+				EventCooldownSeconds: DefaultEventCooldownSeconds,
+			},
+		},
 	}
+)
+
+// Certificate monitor constants
+const (
+	// DefaultWarningThresholdDays is the number of days before certificate expiration that the Gateway will start sending CertificateExpiringSoon notifications
+	DefaultWarningThresholdDays = 30
+
+	// DefaultCheckCooldownSeconds is the minimum time in seconds that the Gateway will leave between checking for the expiry of a certificate when it is used in an API request
+	DefaultCheckCooldownSeconds = 3600 // 1 hour
+
+	// DefaultEventCooldownSeconds is the minimum time in seconds that the Gateway will leave between firing an event for an expiring or expired certificate; this default will be applied as a floor value to protect the system from misconfiguration, but can be overridden by setting a longer cooldown in the CertificateExpiryMonitorConfig
+	DefaultEventCooldownSeconds = 86400 // 24 hours
 )
 
 const (
@@ -71,13 +104,21 @@ const (
 	DefaultOTelResourceName = "tyk-gateway"
 )
 
+type PolicySource string
+
+const (
+	PolicySourceService PolicySource = "service"
+	PolicySourceRpc     PolicySource = "rpc"
+	PolicySourceFile    PolicySource = "file"
+)
+
 type PoliciesConfig struct {
 	// Set this value to `file` to look in the file system for a definition file. Set to `service` to use the Dashboard service.
-	PolicySource string `json:"policy_source"`
+	PolicySource PolicySource `json:"policy_source"`
 
 	// This option is required if `policies.policy_source` is set to `service`.
 	// Set this to the URL of your Tyk Dashboard installation. The URL needs to be formatted as: http://dashboard_host:port.
-	PolicyConnectionString string `json:"policy_connection_string"`
+	PolicyConnectionString string `json:"policy_connection_string" structviewer:"obfuscate"`
 
 	// This option only applies in OSS deployment when the `policies.policy_source` is either set
 	// to `file` or an empty string. If `policies.policy_path` is not set, then Tyk will load policies
@@ -90,6 +131,8 @@ type PoliciesConfig struct {
 	// If you set this value to `true`, then the id parameter in a stored policy (or imported policy using the Dashboard API), will be used instead of the internal ID.
 	//
 	// This option should only be used when moving an installation to a new database.
+	//
+	// Deprecated. Is not used in codebase.
 	AllowExplicitPolicyID bool `json:"allow_explicit_policy_id"`
 	// This option only applies in OSS deployment when the `policies.policy_source` is either set
 	// to `file` or an empty string. If `policies.policy_path` is set, then Tyk will load policies
@@ -100,7 +143,7 @@ type PoliciesConfig struct {
 
 type DBAppConfOptionsConfig struct {
 	// Set the URL to your Dashboard instance (or a load balanced instance). The URL needs to be formatted as: `http://dashboard_host:port`
-	ConnectionString string `json:"connection_string"`
+	ConnectionString string `json:"connection_string" structviewer:"obfuscate"`
 
 	// Set a timeout value, in seconds, for your Dashboard connection. Default value is 30.
 	ConnectionTimeout int `json:"connection_timeout"`
@@ -126,11 +169,11 @@ type StorageOptionsConf struct {
 	// Redis sentinel master name
 	MasterName string `json:"master_name"`
 	// Redis sentinel password
-	SentinelPassword string `json:"sentinel_password"`
+	SentinelPassword string `json:"sentinel_password" structviewer:"obfuscate"`
 	// Redis user name
 	Username string `json:"username"`
 	// If your Redis instance has a password set for access, you can set it here.
-	Password string `json:"password"`
+	Password string `json:"password" structviewer:"obfuscate"`
 	// Redis database
 	Database int `json:"database"`
 	// Set the number of maximum idle connections in the Redis connection pool, which defaults to 100. Set to a higher value if you are expecting more traffic.
@@ -159,6 +202,59 @@ type StorageOptionsConf struct {
 	// Options: ["1.0", "1.1", "1.2", "1.3"].
 	// Defaults to "1.2".
 	TLSMinVersion string `json:"tls_min_version"`
+	// When set to `true`, enables Zstd compression for API definitions stored in Redis RPC backups.
+	// This feature significantly reduces Redis memory usage in MDCB deployments where API definitions are cached locally on Data Plane Gateways.
+	// The Gateway can read both compressed and uncompressed formats for backward compatibility.
+	//
+	// You can safely enable this setting on existing deployments.
+	// The Gateway continues to load previously stored uncompressed backups and stores all new backups in compressed form.
+	//
+	// Note: The maximum decompressed size is controlled by `max_decompressed_size`.
+	//
+	// Defaults to `false`.
+	CompressAPIDefinitions bool `json:"compress_api_definitions"`
+
+	// When set to `true`, enables Zstd compression for policies stored in Redis RPC backups.
+	// This feature significantly reduces Redis memory usage in MDCB deployments where policies are cached locally on Data Plane Gateways.
+	// The Gateway can read both compressed and uncompressed formats for backward compatibility.
+	//
+	// You can safely enable this setting on existing deployments.
+	// The Gateway continues to load previously stored uncompressed backups and stores all new backups in compressed form.
+	//
+	// Note: The maximum decompressed size is controlled by `max_decompressed_size`.
+	//
+	// Defaults to `false`.
+	CompressPolicies bool `json:"compress_policies"`
+
+	// Maximum decompressed size (in bytes) for API definitions and Policies when using compression.
+	// This limit prevents memory exhaustion during decompression.
+	// Defaults to 104857600 (100MB).
+	MaxDecompressedSize int64 `json:"max_decompressed_size"`
+
+	// Configure the cloud provider's Identity and Access Management (IAM)
+	// authentication solution for temporal storage (for example, GCP MemoryStore IAM)
+	// instead of the traditional fixed username and password.
+	IAMAuth IAMAuthConfig `json:"iam_auth"`
+}
+
+// Configure the cloud provider's Identity and Access Management (IAM) authentication
+// for temporal storage (Redis/Valkey). If enabled, the standard username and password are ignored.
+type IAMAuthConfig struct {
+	// Set to true to use IAM-based authentication for this storage connection.
+	Enabled bool `json:"enabled"`
+	// Provider selects the cloud IAM provider. Currently supported: "gcp"
+	// (GCP Memorystore for Valkey and Redis Cluster).
+	Provider string `json:"provider"`
+	// ServiceAccount, for GCP, optionally impersonates this service account to
+	// mint tokens instead of using the ambient Application Default Credentials
+	// identity. Leave empty to use the workload's own identity (Workload Identity
+	// on GKE, or GOOGLE_APPLICATION_CREDENTIALS).
+	ServiceAccount string `json:"service_account"`
+	// The access token issued by the IAM will be refreshed before expiry.
+	// Set the time period before expiry when that refresh will take place as
+	// a human readable duration (for example "2m30s", "5m").
+	// Defaults to "5m" (five minutes) when empty.
+	TokenRefreshBeforeExpiry string `json:"token_refresh_before_expiry"`
 }
 
 type NormalisedURLConfig struct {
@@ -171,7 +267,7 @@ type NormalisedURLConfig struct {
 	// * `/ca761232-ed42-11ce-BAcd-00aa0057b223/search`
 	// * `/ca761232-ed42-11ce-BAcd-00aa0057b223/search`
 
-	// Each UUID will be replaced with a placeholder {uuid}
+	// Each UUID will be replaced with a placeholder `{uuid}`
 	NormaliseUUIDs bool `json:"normalise_uuids"`
 
 	// Set this to true to have Tyk automatically clean up ULIDs. It will match the following style:
@@ -180,13 +276,13 @@ type NormalisedURLConfig struct {
 	// * `/posts/01g9hhnkwgbhcqx7vg3jksz055/comments`
 	// * `/posts/01g9HHNKwgbhcqx7vg3JKSZ055/comments`
 
-	// Each ULID will be replaced with a placeholder {ulid}
+	// Each ULID will be replaced with a placeholder `{ulid}`
 	NormaliseULIDs bool `json:"normalise_ulids"`
 
 	// Set this to true to have Tyk automatically match for numeric IDs, it will match with a preceding slash so as not to capture actual numbers:
 	NormaliseNumbers bool `json:"normalise_numbers"`
 
-	// This is a list of custom patterns you can add. These must be valid regex strings. Tyk will replace these values with a {var} placeholder.
+	// This is a list of custom patterns you can add. These must be valid regex strings. Tyk will replace these values with a `{var}` placeholder.
 	Custom []string `json:"custom_patterns"`
 
 	CompiledPatternSet NormaliseURLPatterns `json:"-"` // see analytics.go
@@ -210,8 +306,12 @@ type AnalyticsConfigConfig struct {
 
 	// Set this value to `true` to have Tyk store the inbound request and outbound response data in HTTP Wire format as part of the Analytics data.
 	// Please note, this will greatly increase your analytics DB size and can cause performance degradation on analytics processing by the Dashboard.
-	// This setting can be overridden with an organisation flag, enabed at an API level, or on individual Key level.
+	// This setting can be overridden with an organization flag, enabed at an API level, or on individual Key level.
 	EnableDetailedRecording bool `json:"enable_detailed_recording"`
+
+	// AllowUnsafeDetailedLogs controls whether sensitive headers (the standard `Authorization` header and any custom auth headers defined for the API) are obfuscated when detailed recording is enabled.
+	// Setting this to true restores the legacy behavior where raw requests are captured as-is, which may expose sensitive tokens in plain text.
+	AllowUnsafeDetailedLogs bool `json:"allow_unsafe_detailed_logs"`
 
 	// Tyk can store GeoIP information based on MaxMind DB’s to enable GeoIP tracking on inbound request analytics. Set this value to `true` and assign a DB using the `geo_ip_db_path` setting.
 	EnableGeoIP bool `json:"enable_geo_ip"`
@@ -246,6 +346,52 @@ type AnalyticsConfigConfig struct {
 	SerializerType string `json:"serializer_type"`
 }
 
+// AccessLogsConfig defines the type of transactions logs printed to stdout.
+type AccessLogsConfig struct {
+	// Enabled controls the generation of access logs by the Gateway. Default: false.
+	Enabled bool `json:"enabled"`
+
+	// Template configures which fields to include in the access log.
+	// If no template is configured, all available fields will be logged.
+	//
+	// Example: ["client_ip", "path"].
+	//
+	// Template Options:
+	//
+	// - `api_id` will include the API ID.
+	// - `api_key` will include the obfuscated or hashed key.
+	// - `api_name` will include the API name.
+	// - `circuit_breaker_state` will include the circuit breaker state when applicable.
+	// - `client_ip` will include the IP of the request.
+	// - `error_source` will include the source of an error (e.g., ReverseProxy).
+	// - `error_target` will include the target that caused an error.
+	// - `host` will include the host of the request.
+	// - `latency_gateway` will include the gateway processing latency.
+	// - `latency_total` will include the total latency of the request.
+	// - `method` will include the request method.
+	// - `org_id` will include the organization ID.
+	// - `original_path` will include the original request path before URL rewrites.
+	// - `path` will include the path of the request.
+	// - `protocol` will include the protocol of the request.
+	// - `remote_addr` will include the remote address of the request.
+	// - `response_code_details` will include detailed error description for 5XX responses.
+	// - `response_flag` will include the error classification flag (e.g., URT, UCF, TLE).
+	// - `status` will include the response status code.
+	// - `tls_cert_expiry` will include the TLS certificate expiry date when applicable.
+	// - `tls_cert_subject` will include the TLS certificate subject when applicable.
+	// - `trace_id` will include the OpenTelemetry trace ID when tracing is enabled.
+	// - `upstream_addr` will include the upstream address (scheme, host and path).
+	// - `upstream_latency` will include the upstream latency of the request.
+	// - `upstream_status` will include the upstream response status code for 5XX responses.
+	// - `user_agent` will include the user agent of the request.
+	// - `api_type` will include the API protocol type (classic, oas, graphql, mcp).
+	// - `mcp_method` will include the JSON-RPC method name (MCP APIs only).
+	// - `mcp_primitive_type` will include the MCP primitive type (MCP APIs only).
+	// - `mcp_primitive_name` will include the MCP primitive name (MCP APIs only).
+	// - `mcp_error_code` will include the JSON-RPC error code (MCP APIs only).
+	Template []string `json:"template"`
+}
+
 type HealthCheckConfig struct {
 	// Setting this value to `true` will enable the health-check endpoint on /Tyk/health.
 	EnableHealthChecks bool `json:"enable_health_checks"`
@@ -257,9 +403,17 @@ type HealthCheckConfig struct {
 }
 
 type LivenessCheckConfig struct {
-	// Frequencies of performing interval healthchecks for Redis, Dashboard, and RPC layer.
-	// Expressed in Nanoseconds. For example: 1000000000 -> 1s.
-	// Default: 10 seconds.
+	// The interval between health checks of Gateway dependencies reported in the liveness and readiness endpoints:
+	// Redis, Tyk Dashboard and the RPC layer (Tyk MDCB).
+	// The accepted format depends on how the option is set:
+	//
+	// * In `tyk.conf`: an integer number of nanoseconds.
+	//   For example, `10000000000` means 10 seconds and `10` means 10 nanoseconds.
+	//   A duration string such as `"10s"` is not accepted.
+	// * In the environment variable `TYK_GW_LIVENESSCHECK_CHECKDURATION`: a Go duration string.
+	//   For example, `10s` or `500ms`. A bare integer is not accepted.
+	//
+	// Default: 10 seconds, also used when the value is 0 or negative.
 	CheckDuration time.Duration `json:"check_duration"`
 }
 
@@ -291,7 +445,7 @@ type MonitorConfig struct {
 	GlobalTriggerLimit float64 `json:"global_trigger_limit"`
 	// Apply the monitoring subsystem to user keys.
 	MonitorUserKeys bool `json:"monitor_user_keys"`
-	// Apply the monitoring subsystem to organisation keys.
+	// Apply the monitoring subsystem to organization keys.
 	MonitorOrgKeys bool `json:"monitor_org_keys"`
 }
 
@@ -303,9 +457,17 @@ type WebHookHandlerConf struct {
 	// The template to load in order to format the request.
 	TemplatePath string `bson:"template_path" json:"template_path"`
 	// Headers to set when firing the webhook.
-	HeaderList map[string]string `bson:"header_map" json:"header_map"`
+	HeaderList map[string]string `bson:"header_map" json:"header_map" structviewer:"obfuscate"`
 	// The cool-down for the event so it does not trigger again (in seconds).
 	EventTimeout int64 `bson:"event_timeout" json:"event_timeout"`
+}
+
+// DNSMonitorConfig configures the background DNS monitoring for worker gateways
+type DNSMonitorConfig struct {
+	// Enable background DNS monitoring for proactive detection of MDCB DNS changes
+	Enabled bool `json:"enabled"`
+	// Check interval in seconds for DNS monitoring (default: 30)
+	CheckInterval int `json:"check_interval"`
 }
 
 type SlaveOptionsConfig struct {
@@ -320,15 +482,15 @@ type SlaveOptionsConfig struct {
 	SSLInsecureSkipVerify bool `json:"ssl_insecure_skip_verify"`
 
 	// Use this setting to add the URL for your MDCB or load balancer host.
-	ConnectionString string `json:"connection_string"`
+	ConnectionString string `json:"connection_string" structviewer:"obfuscate"`
 
-	// Your organisation ID to connect to the MDCB installation.
+	// Your organization ID to connect to the MDCB installation.
 	RPCKey string `json:"rpc_key"`
 
-	// This the API key of a user used to authenticate and authorise the Gateway’s access through MDCB.
+	// This the API key of a user used to authenticate and authorize the Gateway's access through MDCB.
 	// The user should be a standard Dashboard user with minimal privileges so as to reduce any risk if the user is compromised.
 	// The suggested security settings are read for Real-time notifications and the remaining options set to deny.
-	APIKey string `json:"api_key"`
+	APIKey string `json:"api_key" structviewer:"obfuscate"`
 
 	// Set this option to `true` to enable RPC caching for keys.
 	EnableRPCCache bool `json:"enable_rpc_cache"`
@@ -336,11 +498,11 @@ type SlaveOptionsConfig struct {
 	// For an Self-Managed installation this can be left at `false` (the default setting). For Legacy Cloud Gateways it must be set to ‘true’.
 	BindToSlugsInsteadOfListenPaths bool `json:"bind_to_slugs"`
 
-	// Set this option to `true` if you don’t want to monitor changes in the keys from a master Gateway.
+	// Set this option to `true` if you don’t want to monitor changes in the keys from a primary Gateway.
 	DisableKeySpaceSync bool `json:"disable_keyspace_sync"`
 
-	// This is the `zone` that this instance inhabits, e.g. the cluster/data-centre the Gateway lives in.
-	// The group ID must be the same across all the Gateways of a data-centre/cluster which are also sharing the same Redis instance.
+	// This is the `zone` that this instance inhabits, e.g. the cluster/data-center the Gateway lives in.
+	// The group ID must be the same across all the Gateways of a data-center/cluster which are also sharing the same Redis instance.
 	// This ID should also be unique per cluster (otherwise another Gateway cluster can pick up your keyspace events and your cluster will get zero updates).
 	GroupID string `json:"group_id"`
 
@@ -362,8 +524,34 @@ type SlaveOptionsConfig struct {
 	// RPCKeysCacheExpiration defines the expiration time of the rpc cache that stores the keys, defined in seconds
 	RPCGlobalCacheExpiration float32 `json:"rpc_global_cache_expiration"`
 
+	// RPCCertFetchMaxElapsedTime sets the maximum time in seconds to retry certificate fetch from MDCB during startup (default: 30)
+	RPCCertFetchMaxElapsedTime float32 `json:"rpc_cert_fetch_max_elapsed_time"`
+
+	// RPCCertFetchInitialInterval sets the initial retry interval in seconds for certificate fetch backoff (default: 0.1)
+	RPCCertFetchInitialInterval float32 `json:"rpc_cert_fetch_initial_interval"`
+
+	// RPCCertFetchMaxInterval sets the maximum retry interval in seconds for certificate fetch backoff (default: 2)
+	RPCCertFetchMaxInterval float32 `json:"rpc_cert_fetch_max_interval"`
+
+	// RPCCertFetchRetryEnabled enables exponential backoff retry for certificate fetch from MDCB during startup (default: true)
+	RPCCertFetchRetryEnabled *bool `json:"rpc_cert_fetch_retry_enabled"`
+
+	// RPCCertFetchMaxRetries sets the maximum number of retry attempts for certificate fetch. 0 means unlimited (time-based only) (default: 3)
+	RPCCertFetchMaxRetries *int `json:"rpc_cert_fetch_max_retries"`
+
 	// SynchroniserEnabled enable this config if MDCB has enabled the synchoniser. If disabled then it will ignore signals to synchonise recources
 	SynchroniserEnabled bool `json:"synchroniser_enabled"`
+
+	// DNSMonitor configures background DNS monitoring for proactive detection of MDCB DNS changes
+	DNSMonitor DNSMonitorConfig `json:"dns_monitor"`
+
+	// Set to true to sync only certificates used by loaded APIs.
+	// Only applies when use_rpc is true.
+	// Prevents proactive sync of unused certificates from control plane.
+	// Certificates are fetched on-demand via RPC and cached locally.
+	// Note: Certificates accumulate over time as they are used; they are not removed when APIs are deleted.
+	// Reduces memory usage and log noise in segmented deployments.
+	SyncUsedCertsOnly bool `json:"sync_used_certs_only"`
 }
 
 type LocalSessionCacheConf struct {
@@ -392,6 +580,10 @@ type HttpServerOptionsConfig struct {
 	ReadTimeout int `json:"read_timeout"`
 
 	// API Consumer -> Gateway network write timeout. Not setting this config, or setting this to 0, defaults to 120 seconds
+	//
+	// Note:
+	//   If you set `proxy_default_timeout` to a value greater than 120 seconds, you must also increase [http_server_options.write_timeout](#http-server-options-write-timeout) to a value greater than `proxy_default_timeout`. The `write_timeout` setting defaults to 120 seconds and controls how long Tyk waits to write the response back to the client. If not adjusted, the client connection will be closed before the upstream response is received.
+	//   This timeout does not apply to MCP (Model Context Protocol) SSE streams — the write deadline is cleared for MCP connections to allow long-lived streaming, similar to WebSocket connections.
 	WriteTimeout int `json:"write_timeout"`
 
 	// Set to true to enable SSL connections
@@ -408,25 +600,69 @@ type HttpServerOptionsConfig struct {
 	// Regular expressions and parameterized routes will be left alone regardless of this setting.
 	EnableStrictRoutes bool `json:"enable_strict_routes"`
 
+	// EnablePathPrefixMatching changes how the gateway matches incoming URL paths against routes (patterns) defined in the API definition.
+	// By default, the gateway uses wildcard matching. When EnablePathPrefixMatching is enabled, it switches to prefix matching. For example, a defined path such as `/json` will only match request URLs that begin with `/json`, rather than matching any URL containing `/json`.
+	//
+	// The gateway checks the request URL against several variations depending on whether path versioning is enabled:
+	// - Full path (listen path + version + endpoint): `/listen-path/v4/json`
+	// - Non-versioned full path (listen path + endpoint): `/listen-path/json`
+	// - Path without version (endpoint only): `/json`
+	//
+	// For patterns that start with `/`, the gateway prepends `^` before performing the check, ensuring a true prefix match.
+	// For patterns that start with `^`, the gateway will already perform prefix matching so EnablePathPrefixMatching will have no impact.
+	// This option allows for more specific and controlled routing of API requests, potentially reducing unintended matches. Note that you may need to adjust existing route definitions when enabling this option.
+	//
+	// Example:
+	//
+	// With wildcard matching, `/json` might match `/api/v1/data/json`.
+	// With prefix matching, `/json` would not match `/api/v1/data/json`, but would match `/json/data`.
+	//
+	// Combining EnablePathPrefixMatching with EnablePathSuffixMatching will result in exact URL matching, with `/json` being evaluated as `^/json$`.
+	EnablePathPrefixMatching bool `json:"enable_path_prefix_matching"`
+
+	// EnablePathSuffixMatching changes how the gateway matches incoming URL paths against routes (patterns) defined in the API definition.
+	// By default, the gateway uses wildcard matching. When EnablePathSuffixMatching is enabled, it switches to suffix matching. For example, a defined path such as `/json` will only match request URLs that end with `/json`, rather than matching any URL containing `/json`.
+	//
+	// The gateway checks the request URL against several variations depending on whether path versioning is enabled:
+	// - Full path (listen path + version + endpoint): `/listen-path/v4/json`
+	// - Non-versioned full path (listen path + endpoint): `/listen-path/json`
+	// - Path without version (endpoint only): `/json`
+	//
+	// For patterns that already end with `$`, the gateway will already perform suffix matching so EnablePathSuffixMatching will have no impact. For all other patterns, the gateway appends `$` before performing the check, ensuring a true suffix match.
+	// This option allows for more specific and controlled routing of API requests, potentially reducing unintended matches. Note that you may need to adjust existing route definitions when enabling this option.
+	//
+	// Example:
+	//
+	// With wildcard matching, `/json` might match `/api/v1/json/data`.
+	// With suffix matching, `/json` would not match `/api/v1/json/data`, but would match `/api/v1/json`.
+	//
+	// Combining EnablePathSuffixMatching with EnablePathPrefixMatching will result in exact URL matching, with `/json` being evaluated as `^/json$`.
+	EnablePathSuffixMatching bool `json:"enable_path_suffix_matching"`
+
 	// Disable TLS verification. Required if you are using self-signed certificates.
 	SSLInsecureSkipVerify bool `json:"ssl_insecure_skip_verify"`
 
 	// Enabled WebSockets and server side events support
 	EnableWebSockets bool `json:"enable_websockets"`
 
-	// Deprecated. SSL certificates used by Gateway server.
+	// Deprecated: Use `ssl_certificates`instead.
 	Certificates CertsData `json:"certificates"`
 
-	// SSL certificates used by your Gateway server. A list of certificate IDs or path to files.
+	// Index of certificates available to the Gateway for use in client and upstream communication.
+	// The string value in the array can be two of the following options:
+	// 1. The ID assigned to and used to identify a certificate in the Tyk Certificate Store
+	// 2. The path to a file accessible to the Gateway. This PEM file must contain the private key and public certificate pair concatenated together.
 	SSLCertificates []string `json:"ssl_certificates"`
 
 	// Start your Gateway HTTP server on specific server name
 	ServerName string `json:"server_name"`
 
-	// Minimum TLS version. Possible values: https://tyk.io/docs/basic-config-and-security/security/tls-and-ssl/#values-for-tls-versions
+	// Minimum TLS version is inherited from Go library, but can be overridden here.
+	// For details, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	MinVersion uint16 `json:"min_version"`
 
-	// Maximum TLS version.
+	// Maximum TLS version is inherited from Go library, but can be overridden here.
+	// For details, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	MaxVersion uint16 `json:"max_version"`
 
 	// When mTLS enabled, this option allows to skip client CA announcement in the TLS handshake.
@@ -434,8 +670,8 @@ type HttpServerOptionsConfig struct {
 	// This option does not give any hints to the client, on which certificate to pick (but this is very rare situation when it is required)
 	SkipClientCAAnnouncement bool `json:"skip_client_ca_announcement"`
 
-	// Set this to the number of seconds that Tyk uses to flush content from the proxied upstream connection to the open downstream connection.
-	// This option needed be set for streaming protocols like Server Side Events, or gRPC streaming.
+	// Set this to the number of milliseconds that Tyk uses to flush content from the proxied upstream connection to the open downstream connection.
+	// This option needs to be set for streaming protocols like gRPC streaming.
 	FlushInterval int `json:"flush_interval"`
 
 	// Allow the use of a double slash in a URL path. This can be useful if you need to pass raw URLs to your API endpoints.
@@ -445,7 +681,7 @@ type HttpServerOptionsConfig struct {
 	// Disable automatic character escaping, allowing to path original URL data to the upstream.
 	SkipTargetPathEscaping bool `json:"skip_target_path_escaping"`
 
-	// Custom SSL ciphers. See list of ciphers here https://tyk.io/docs/basic-config-and-security/security/tls-and-ssl/#specify-tls-cipher-suites-for-tyk-gateway--tyk-dashboard
+	// Custom SSL ciphers applicable when using TLS version 1.2. For the supported ciphers, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	Ciphers []string `json:"ssl_ciphers"`
 
 	// MaxRequestBodySize configures a maximum size limit for request body size (in bytes) for all APIs on the Gateway.
@@ -458,9 +694,36 @@ type HttpServerOptionsConfig struct {
 	//
 	// A value of zero (default) means that no maximum is set and API requests will not be tested.
 	//
-	// See more information about setting request size limits here:
-	// https://tyk.io/docs/basic-config-and-security/control-limit-traffic/request-size-limits/#maximum-request-sizes
+	// For more information, see [Request Size Limit](https://tyk.io/docs/api-management/traffic-transformation#request-size-limit).
 	MaxRequestBodySize int64 `json:"max_request_body_size"`
+
+	// XFFDepth controls which position in the X-Forwarded-For chain to use for determining client IP address.
+	// A value of 0 means using the first IP (default). this is way the Gateway has calculated the client IP historically,
+	// the most common case, and will be used when this config is not set.
+	// However, any non-zero value will use that position from the right in the X-Forwarded-For chain.
+	// This is a security feature to prevent against IP spoofing attacks, and is recommended to be set to a non-zero value.
+	// A value of 1 means using the last IP, 2 means second to last, and so on.
+	XFFDepth int `json:"xff_depth"`
+
+	// TrustedProxyCIDRs lists the proxy networks whose Forwarded and
+	// X-Forwarded-* headers may be used to determine the request's public
+	// origin. Requests received directly, or from any other peer, ignore those
+	// headers.
+	TrustedProxyCIDRs []string `json:"trusted_proxy_cidrs"`
+
+	// MaxResponseBodySize sets an upper limit on the response body (payload) size in bytes. It defaults to 0, which means there is no restriction on the response body size.
+	//
+	// The Gateway will return `HTTP 500 Response Body Too Large` if the response payload exceeds MaxResponseBodySize+1 bytes.
+	//
+	// **Note:** The limit is applied only when the [Response Body Transform middleware](/api-management/traffic-transformation/response-body) is enabled.
+	MaxResponseBodySize int64 `json:"max_response_body_size"`
+}
+
+// ValidateTrustedProxyCIDRs validates the networks permitted to supply public
+// request-origin headers.
+func (h HttpServerOptionsConfig) ValidateTrustedProxyCIDRs() error {
+	_, err := internalhttputil.ParseTrustedProxyCIDRs(h.TrustedProxyCIDRs)
+	return err
 }
 
 type AuthOverrideConf struct {
@@ -509,6 +772,9 @@ type CoProcessConfig struct {
 	// Authority used in GRPC connection
 	GRPCAuthority string `json:"grpc_authority"`
 
+	// GRPCRoundRobinLoadBalancing enables round robin load balancing for gRPC services; you must provide the address of the load balanced service using `dns:///` protocol in `coprocess_grpc_server`.
+	GRPCRoundRobinLoadBalancing bool `json:"grpc_round_robin_load_balancing"`
+
 	// Sets the path to built-in Tyk modules. This will be part of the Python module lookup path. The value used here is the default one for most installations.
 	PythonPathPrefix string `json:"python_path_prefix"`
 
@@ -518,19 +784,39 @@ type CoProcessConfig struct {
 
 type CertificatesConfig struct {
 	API []string `json:"apis"`
-	// Specify upstream mutual TLS certificates at a global level in the following format: `{ "<host>": "<cert>" }``
+	// Upstream is used to specify the certificates to be used in mutual TLS connections to upstream services. These are set at gateway level as a map of domain -> certificate id or path.
+	// For example if you want Tyk to use the certificate `ab23ef123` for requests to the `example.com` upstream and `/certs/default.pem` for all other upstreams then:
+	// In `tyk.conf` you would configure `"security": {"certificates": {"upstream": {"*": "/certs/default.pem", "example.com": "ab23ef123"}}}`
+	// And if using environment variables you would set this to `*:/certs/default.pem,example.com:ab23ef123`.
 	Upstream map[string]string `json:"upstream"`
 	// Certificates used for Control API Mutual TLS
 	ControlAPI []string `json:"control_api"`
-	// Used for communicating with the Dashboard if it is configured to use Mutual TLS
+	// Has no effect. Tyk Gateway doesn't use this setting. It verifies the server
+	// certificate of Tyk Dashboard against the system CA store.
 	Dashboard []string `json:"dashboard_api"`
-	// Certificates used for MDCB Mutual TLS
+	// Has no effect. Tyk Gateway doesn't use this setting, and MDCB doesn't
+	// support mutual TLS with Data Plane Gateways.
 	MDCB []string `json:"mdcb_api"`
+}
+
+// CertificateExpiryMonitorConfig configures the certificate expiration notification feature
+type CertificateExpiryMonitorConfig struct {
+	// WarningThresholdDays specifies the number of days before certificate expiry that the Gateway will start generating CertificateExpiringSoon events when the certificate is used
+	// Default: DefaultWarningThresholdDays (30 days)
+	WarningThresholdDays int `json:"warning_threshold_days"`
+
+	// CheckCooldownSeconds specifies the minimum time in seconds that the Gateway will leave between checking for the expiry of a certificate when it is used in an API request - if a certificate is used repeatedly this prevents unnecessary expiry checks
+	// Default: DefaultCheckCooldownSeconds (3600 seconds = 1 hour)
+	CheckCooldownSeconds int `json:"check_cooldown_seconds"`
+
+	// EventCooldownSeconds specifies the minimum time in seconds between firing the same certificate expiry event - this prevents unnecessary events from being generated for an expiring or expired certificate being used repeatedly; note that the higher of the value configured here or the default (DefaultEventCooldownSeconds) will be applied
+	// Default: DefaultEventCooldownSeconds (86400 seconds = 24 hours)
+	EventCooldownSeconds int `json:"event_cooldown_seconds"`
 }
 
 type SecurityConfig struct {
 	// Set the AES256 secret which is used to encode certificate private keys when they uploaded via certificate storage
-	PrivateCertificateEncodingSecret string `json:"private_certificate_encoding_secret"`
+	PrivateCertificateEncodingSecret string `json:"private_certificate_encoding_secret" structviewer:"obfuscate"`
 
 	// Enable Gateway Control API to use Mutual TLS. Certificates can be set via `security.certificates.control_api` section
 	ControlAPIUseMutualTLS bool `json:"control_api_use_mutual_tls"`
@@ -538,14 +824,33 @@ type SecurityConfig struct {
 	// Specify public keys used for Certificate Pinning on global level.
 	PinnedPublicKeys map[string]string `json:"pinned_public_keys"`
 
+	// AllowUnsafeDynamicMTLSToken is provided for backward compatibility with clients that are authorized using just the
+	// token for APIs secured with legacy Dynamic mTLS. If set to false (default), the client certificate must be presented
+	// and the mTLS handshake will be enforced. This is the recommended setting.
+	AllowUnsafeDynamicMTLSToken bool `json:"allow_unsafe_dynamic_mtls_token"`
+
 	Certificates CertificatesConfig `json:"certificates"`
+
+	// CertificateExpiryMonitor configures the certificate expiry monitoring and notification feature
+	CertificateExpiryMonitor CertificateExpiryMonitorConfig `json:"certificate_expiry_monitor"`
+}
+
+type JWKSConfig struct {
+	// Cache holds configuration for JWKS caching
+	Cache JWKSCacheConfig `json:"cache"`
+}
+
+type JWKSCacheConfig struct {
+	// Timeout defines how long the JWKS will be kept in the cache before forcing a refresh from the JWKS endpoint.
+	// Default is 240 seconds (4 minutes). Set to 0 to use the default value.
+	Timeout int64 `json:"timeout"`
 }
 
 type NewRelicConfig struct {
 	// New Relic Application name
 	AppName string `json:"app_name"`
 	// New Relic License key
-	LicenseKey string `json:"license_key"`
+	LicenseKey string `json:"license_key" structviewer:"obfuscate"`
 	// Enable distributed tracing
 	EnableDistributedTracing bool `json:"enable_distributed_tracing"`
 }
@@ -611,6 +916,17 @@ func (pwl *PortsWhiteList) Decode(value string) error {
 	return nil
 }
 
+// StreamingConfig holds the configuration for Tyk Streaming functionalities
+type StreamingConfig struct {
+	// This flag enables the Tyk Streaming feature.
+	Enabled bool `json:"enabled"`
+	// AllowUnsafe specifies a list of potentially unsafe streaming components that should be allowed in the configuration.
+	// By default, components that could pose security risks (like file access, subprocess execution, socket operations, etc.)
+	// are filtered out. This field allows administrators to explicitly permit specific unsafe components when needed.
+	// Use with caution as enabling unsafe components may introduce security vulnerabilities.
+	AllowUnsafe []string `json:"allow_unsafe"`
+}
+
 // Config is the configuration object used by Tyk to set up various parameters.
 type Config struct {
 	// Force your Gateway to work only on a specific domain name. Can be overridden by API custom domain.
@@ -625,16 +941,16 @@ type Config struct {
 	// Custom hostname for the Control API
 	ControlAPIHostname string `json:"control_api_hostname"`
 
-	// Set to run your Gateway Control API on a separate port, and protect it behind a firewall if needed. Please make sure you follow this guide when setting the control port https://tyk.io/docs/planning-for-production/#change-your-control-port.
+	// Set this to expose the Tyk Gateway API on a separate port. You can protect it behind a firewall if needed. When you set the control port, follow [Change your Control Port](https://tyk.io/docs/planning-for-production#change-your-control-port).
 	ControlAPIPort int `json:"control_api_port"`
 
 	// This should be changed as soon as Tyk is installed on your system.
 	// This value is used in every interaction with the Tyk Gateway API. It should be passed along as the X-Tyk-Authorization header in any requests made.
 	// Tyk assumes that you are sensible enough not to expose the management endpoints publicly and to keep this configuration value to yourself.
-	Secret string `json:"secret"`
+	Secret string `json:"secret" structviewer:"obfuscate"`
 
 	// The shared secret between the Gateway and the Dashboard to ensure that API Definition downloads, heartbeat and Policy loads are from a valid source.
-	NodeSecret string `json:"node_secret"`
+	NodeSecret string `json:"node_secret" structviewer:"obfuscate"`
 
 	// Linux PID file location. Do not change unless you know what you are doing. Default: /var/run/tyk/tyk-gateway.pid
 	PIDFileLocation string `json:"pid_file_location"`
@@ -648,8 +964,15 @@ type Config struct {
 	// Allow your Dashboard to remotely set Gateway configuration via the Nodes screen.
 	AllowRemoteConfig bool `bson:"allow_remote_config" json:"allow_remote_config"`
 
+	// Set to true to enable the /config and /env endpoints for configuration inspection.
+	// Default: false
+	EnableConfigInspection bool `json:"enable_config_inspection"`
+
 	// Global Certificate configuration
 	Security SecurityConfig `json:"security"`
+
+	// External service configuration for proxy and mTLS support
+	ExternalServices ExternalServiceConfig `json:"external_services"`
 
 	// Gateway HTTP server configuration
 	HttpServerOptions HttpServerOptionsConfig `json:"http_server_options"`
@@ -673,7 +996,9 @@ type Config struct {
 	// If you are using the Tyk Dashboard, you must configure this setting with the same value in both Gateway and Dashboard
 	DisableKeyActionsByUsername bool `json:"disable_key_actions_by_username"`
 
-	// Specify the Key hashing algorithm. Possible values: murmur64, murmur128, sha256.
+	// Specify the Key hashing algorithm. Possible values: murmur32, murmur64, murmur128, sha256.
+	// Values are case-sensitive. An unknown value is logged and falls back to murmur64.
+	// If not set, keys are generated in the legacy format and hashed with murmur32.
 	HashKeyFunction string `json:"hash_key_function"`
 
 	// Specify the Key hashing algorithm for "basic auth". Possible values: murmur64, murmur128, sha256, bcrypt.
@@ -697,9 +1022,11 @@ type Config struct {
 	// A policy can be defined in a file (Open Source installations) or from the same database as the Dashboard.
 	Policies PoliciesConfig `json:"policies"`
 
-	// Defines the ports that will be available for the API services to bind to in the following format: `"{“":“”}"`. Remember to escape JSON strings.
-	// This is a map of protocol to PortWhiteList. This allows per protocol
-	// configurations.
+	// Defines the ports that will be available for the API services to bind to in the format
+	// documented in [Allowing specific ports](https://tyk.io/docs/key-concepts/tcp-proxy#allowing-specific-ports).
+	// Ports can be configured per protocol, e.g. https, tls etc.
+	// If configuring via environment variable `TYK_GW_PORTWHITELIST` then remember to escape
+	// JSON strings.
 	PortWhiteList PortsWhiteList `json:"ports_whitelist"`
 
 	// Disable port whilisting, essentially allowing you to use any port for your API.
@@ -723,7 +1050,7 @@ type Config struct {
 
 	// Disable the capability of the Gateway to `autodiscover` the Dashboard through heartbeat messages via Redis.
 	// The goal of zeroconf is auto-discovery, so you do not have to specify the Tyk Dashboard address in your Gateway`tyk.conf` file.
-	// In some specific cases, for example, when the Dashboard is bound to a public domain, not accessible inside an internal network, or similar, `disable_dashboard_zeroconf` can be set to `true`, in favour of directly specifying a Tyk Dashboard address.
+	// In some specific cases, for example, when the Dashboard is bound to a public domain, not accessible inside an internal network, or similar, `disable_dashboard_zeroconf` can be set to `true`, in favor of directly specifying a Tyk Dashboard address.
 	DisableDashboardZeroConf bool `json:"disable_dashboard_zeroconf"`
 
 	// The `slave_options` allow you to configure the RPC slave connection required for MDCB installations.
@@ -735,6 +1062,9 @@ type Config struct {
 	// Note:
 	//   If you set `db_app_conf_options.node_is_segmented` to `true` for multiple Gateway nodes, you should ensure that `management_node` is set to `false`.
 	//   This is to ensure visibility for the management node across all APIs.
+	//
+	//   For pro installations, `management_node` is not a valid configuration option.
+	//   Always set `management_node` to `false` in pro environments.
 	ManagementNode bool `json:"management_node"`
 
 	// This is used as part of the RPC / Hybrid back-end configuration in a Tyk Enterprise installation and isn’t used anywhere else.
@@ -743,22 +1073,22 @@ type Config struct {
 	// RateLimit encapsulates rate limit configuration definitions.
 	RateLimit
 
-	// Allows you to dynamically configure analytics expiration on a per organisation level
+	// Allows you to dynamically configure analytics expiration on a per organization level
 	EnforceOrgDataAge bool `json:"enforce_org_data_age"`
 
-	// Allows you to dynamically configure detailed logging on a per organisation level
+	// Allows you to dynamically configure detailed logging on a per organization level
 	EnforceOrgDataDetailLogging bool `json:"enforce_org_data_detail_logging"`
 
-	// Allows you to dynamically configure organisation quotas on a per organisation level
+	// Allows you to dynamically configure organization quotas on a per organization level
 	EnforceOrgQuotas bool `json:"enforce_org_quotas"`
 
 	ExperimentalProcessOrgOffThread bool `json:"experimental_process_org_off_thread"`
 
-	// The monitor section is useful if you wish to enforce a global trigger limit on organisation and user quotas.
+	// The monitor section is useful if you wish to enforce a global trigger limit on organization and user quotas.
 	// This feature will trigger a webhook event to fire when specific triggers are reached.
-	// Triggers can be global (set in the node), by organisation (set in the organisation session object) or by key (set in the key session object)
+	// Triggers can be global (set in the node), by organization (set in the organization session object) or by key (set in the key session object)
 	//
-	// While Organisation-level and Key-level triggers can be tiered (e.g. trigger at 10%, trigger at 20%, trigger at 80%), in the node-level configuration only a global value can be set.
+	// While Organization-level and Key-level triggers can be tiered (e.g. trigger at 10%, trigger at 20%, trigger at 80%), in the node-level configuration only a global value can be set.
 	// If a global value and specific trigger level are the same the trigger will only fire once:
 	//
 	// ```
@@ -782,7 +1112,8 @@ type Config struct {
 
 	// Maximum idle connections, per API, between Tyk and Upstream. By default not limited.
 	MaxIdleConns int `bson:"max_idle_connections" json:"max_idle_connections"`
-	// Maximum idle connections, per API, per upstream, between Tyk and Upstream. Default:100
+	// Maximum idle connections, per API, per upstream, between Tyk and Upstream.
+	// A value of `0` will use the default from the Go standard library, which is 2 connections. Tyk recommends setting this value to `500` for production environments.
 	MaxIdleConnsPerHost int `bson:"max_idle_connections_per_host" json:"max_idle_connections_per_host"`
 	// Maximum connection time. If set it will force gateway reconnect to the upstream.
 	MaxConnTime int64 `json:"max_conn_time"`
@@ -795,7 +1126,7 @@ type Config struct {
 
 	// If AllowMasterKeys is set to true, session objects (key definitions) that do not have explicit access rights set
 	// will be allowed by Tyk. This means that keys that are created have access to ALL APIs, which in many cases is
-	// unwanted behaviour unless you are sure about what you are doing.
+	// unwanted behavior unless you are sure about what you are doing.
 	AllowMasterKeys bool `json:"allow_master_keys"`
 
 	ServiceDiscovery ServiceDiscoveryConf `json:"service_discovery"`
@@ -812,11 +1143,23 @@ type Config struct {
 	// Maximum TLS version for connection between Tyk and your upstream service.
 	ProxySSLMaxVersion uint16 `json:"proxy_ssl_max_version"`
 
-	// Whitelist ciphers for connection between Tyk and your upstream service.
+	// Allow list of ciphers for connection between Tyk and your upstream service.
 	ProxySSLCipherSuites []string `json:"proxy_ssl_ciphers"`
+
+	// Keeps the TLS cipher suites that Tyk offered before it was built with Go 1.27, for TLS connections whose configuration leaves the cipher suites unset.
+	// When enabled, the Gateway listeners and its outgoing connections (upstreams, Redis, KV stores such as Vault, Consul, AWS Secrets Manager and Azure Key Vault, MDCB, webhooks, JWKS and others) accept and offer the 3DES and RSA key exchange cipher suites.
+	// It does not change TLS versions: the Gateway requires TLS 1.2 unless `http_server_options.min_version` or `proxy_ssl_min_version` say otherwise.
+	// Explicit settings such as `http_server_options.min_version`, `http_server_options.ssl_ciphers`, `proxy_ssl_min_version` and `proxy_ssl_ciphers` always take precedence.
+	//
+	// When not set, the default of the release applies: disabled in this release.
+	// This setting is temporary and will be removed in a future release.
+	LegacyTLSDefaults *bool `json:"legacy_tls_defaults,omitempty"`
 
 	// This can specify a default timeout in seconds for upstream API requests.
 	// Default: 30 seconds
+	//
+	// Note:
+	//   If you set `proxy_default_timeout` to a value greater than 120 seconds, you must also increase [http_server_options.write_timeout](#http-server-options-write-timeout) to a value greater than `proxy_default_timeout`. The `write_timeout` setting defaults to 120 seconds and controls how long Tyk waits to write the response back to the client. If not adjusted, the client connection will be closed before the upstream response is received.
 	ProxyDefaultTimeout float64 `json:"proxy_default_timeout"`
 
 	// Disable TLS renegotiation.
@@ -827,6 +1170,21 @@ type Config struct {
 	// This can cause a file-handler limit to be exceeded. Setting to false can have performance benefits as the connection can be reused.
 	ProxyCloseConnections bool `json:"proxy_close_connections"`
 
+	// ApplyStripListenPathToURLRewrite restores the legacy behavior, where
+	// listen path stripping also applied to paths rewritten by URL Rewrite. If a rewritten path starts
+	// with the API’s listen path, Gateway strips the listen path before proxying upstream.
+	// Defaults to false, which proxies rewritten paths unchanged.
+	// Enable it only if your APIs rely on the legacy behavior.
+	ApplyStripListenPathToURLRewrite bool `json:"apply_strip_listen_path_to_url_rewrite"`
+
+	// AllowUnsafeListenPathMatching restores the previous behavior, where endpoint
+	// matching for Tyk OAS APIs also accepted the full request URL including the
+	// listen path. With strip_listen_path enabled this could approve a request for
+	// one endpoint and proxy a different, undeclared path upstream.
+	// Defaults to false, which matches OAS endpoints only against the path that
+	// is proxied upstream. Tyk Classic APIs are not affected by this setting.
+	AllowUnsafeListenPathMatching bool `json:"allow_unsafe_listen_path_matching"`
+
 	// Tyk nodes can provide uptime awareness, uptime testing and analytics for your underlying APIs uptime and availability.
 	// Tyk can also notify you when a service goes down.
 	UptimeTests UptimeTestsConfig `json:"uptime_tests"`
@@ -834,8 +1192,23 @@ type Config struct {
 	// This section enables the configuration of the health-check API endpoint and the size of the sample data cache (in seconds).
 	HealthCheck HealthCheckConfig `json:"health_check"`
 
-	// Enables you to rename the /hello endpoint
+	// The name of the liveness endpoint, without the leading slash.
+	// A leading slash makes the endpoint return `404`.
+	// Default: "hello", served at `/hello`.
 	HealthCheckEndpointName string `json:"health_check_endpoint_name"`
+
+	// The name of the readiness endpoint, without the leading slash.
+	// A leading slash makes the endpoint return `404`.
+	// Default: "ready", served at `/ready`.
+	ReadinessCheckEndpointName string `json:"readiness_check_endpoint_name"`
+
+	// GracefulShutdownTimeoutDuration sets how many seconds the gateway should wait for an existing connection
+	//to finish before shutting down the server. Defaults to 30 seconds.
+	GracefulShutdownTimeoutDuration int `json:"graceful_shutdown_timeout_duration"`
+
+	// GracefulShutdownDelaySeconds sets how many seconds the gateway will wait before proceeding with a graceful shutdown.
+	// During delay and shutdown the readiness endpoint will respond with 503 StatusServiceUnavailable.
+	GracefulShutdownDelaySeconds int `json:"graceful_shutdown_delay_seconds"`
 
 	// Change the expiry time of a refresh token. By default 14 days (in seconds).
 	OauthRefreshExpire int64 `json:"oauth_refresh_token_expire"`
@@ -892,6 +1265,23 @@ type Config struct {
 	// The default is 60 seconds. This must be a positive value. If you set to 0 this uses the default value.
 	RegexpCacheExpire int32 `json:"regexp_cache_expire"`
 
+	// RegexpCacheMaxEntries caps the per-cache LRU size for the regex
+	// compile caches. Defaults to 5000 when unset (0).
+	// To opt into the legacy unbounded cache, set `disable_regexp_cache_bound` to true instead.
+	RegexpCacheMaxEntries int `json:"regexp_cache_max_entries"`
+
+	// DisableRegexpCacheBound opts into the legacy unbounded regex compile
+	// cache (no size eviction). Only safe when the distinct-pattern keyspace
+	// is naturally bounded by API/session shape. The default (`false`) keeps the LRU bound active.
+	DisableRegexpCacheBound bool `json:"disable_regexp_cache_bound"`
+
+	// DisableAutoMaxProcs opts out of `automaxprocs` GOMAXPROCS adjustment.
+	// By default Tyk aligns GOMAXPROCS with the container's cgroup CPU quota
+	// Set to `true` only if you are pinning GOMAXPROCS yourself or
+	// running outside a CPU-quota-aware environment. No-op outside cgroup
+	// CPU-quota environments either way.
+	DisableAutoMaxProcs bool `json:"disable_auto_max_procs"`
+
 	// Tyk can cache some data locally, this can speed up lookup times on a single node and lower the number of connections and operations being done on Redis. It will however introduce a slight delay when updating or modifying keys as the cache must expire.
 	// This does not affect rate limiting.
 	LocalSessionCache LocalSessionCacheConf `json:"local_session_cache"`
@@ -914,6 +1304,13 @@ type Config struct {
 
 	// Disable TLS validation for bundle URLs
 	BundleInsecureSkipVerify bool `bson:"bundle_insecure_skip_verify" json:"bundle_insecure_skip_verify"`
+
+	// SkipVerifyExistingPluginBundle skips checksum verification for plugin bundles already on disk.
+	//
+	// Tyk always verifies the integrity of plugin bundles when downloading them for the first time to local disk. For security against corruption of the bundles after they have been loaded, it then re-verifies bundle checksum (for signed bundles) when loading each API that uses the plugins.
+	//
+	// In trusted environments, this reverification may be unnecessary and can be skipped using this option, reducing the API load time.
+	SkipVerifyExistingPluginBundle bool `bson:"skip_verify_existing_plugin_bundle" json:"skip_verify_existing_plugin_bundle"`
 
 	// Set to true if you are using JSVM custom middleware or virtual endpoints.
 	EnableJSVM bool `json:"enable_jsvm"`
@@ -949,7 +1346,22 @@ type Config struct {
 
 	// You can now set a logging level (log_level). The following levels can be set: debug, info, warn, error.
 	// If not set or left empty, it will default to `info`.
-	LogLevel string `json:"log_level"`
+	// Only entries at or above this level are generated, whether or not log sinks are configured.
+	// `TYK_GW_LOGLEVEL` and the `--debug` flag override it.
+	LogLevel logger.Level `json:"log_level"`
+
+	// LogFormat configures the output format used for application logs.
+	// Allowed values are `text`, `json`, `legacy` or an array of log sinks.
+	// If not set, null, empty or an empty array, all logs go to stderr in `text` format.
+	// Each sink defines the range of levels it accepts (`level`, `high_level`), its `format` with
+	// `format_options`, and its `output` (`stdout` or `stderr`). Values are case-insensitive, and
+	// a sink with an unknown value or field stops the Gateway at startup.
+	// `TYK_GW_LOGFORMAT` accepts the same JSON array and overrides the file.
+	LogFormat LogFormat `json:"log_format"`
+
+	// AccessLogs configures the output for access logs.
+	// If not configured, the access log is disabled.
+	AccessLogs AccessLogsConfig `json:"access_logs"`
 
 	// Section for configuring OpenTracing support
 	// Deprecated: use OpenTelemetry instead.
@@ -960,16 +1372,21 @@ type Config struct {
 
 	NewRelic NewRelicConfig `json:"newrelic"`
 
-	// Enable debugging of your Tyk Gateway by exposing profiling information through https://tyk.io/docs/troubleshooting/tyk-gateway/profiling/
+	// Enable debugging of your Tyk Gateway by exposing profiling information. See [Troubleshooting and Debugging](https://tyk.io/docs/api-management/troubleshooting-debugging).
 	HTTPProfile bool `json:"enable_http_profiler"`
 
 	// Enables the real-time Gateway log view in the Dashboard.
+	//
+	// Note:
+	//   For logs to appear in the Tyk Dashboard, both the Gateway and the Dashboard must be configured to use the **same Redis instance**.
+	//   In deployments where the Data Plane (Gateway) and Control Plane (Dashboard) use separate Redis instances,
+	//   enabling this option on the Gateway will not make logs available in the Dashboard.
 	UseRedisLog bool `json:"use_redis_log"`
 
 	// Enable Sentry logging
 	UseSentry bool `json:"use_sentry"`
 	// Sentry API code
-	SentryCode string `json:"sentry_code"`
+	SentryCode string `json:"sentry_code" structviewer:"obfuscate"`
 	// Log verbosity for Sentry logging
 	SentryLogLevel string `json:"sentry_log_level"`
 
@@ -1018,15 +1435,28 @@ type Config struct {
 	// global session lifetime, in seconds.
 	GlobalSessionLifetime int64 `bson:"global_session_lifetime" json:"global_session_lifetime"`
 
-	// This section enables the use of the KV capabilities to substitute configuration values.
-	// See more details https://tyk.io/docs/tyk-configuration-reference/kv-store/
+	// Configure the Key-Value stores for secure storage of secrets and other configuration values.
+	// From Tyk 5.15.0 the dedicated Consul, Vault and File methods are deprecated in favour of the more flexible Stores approach.
+	// For more details, see [Secrets Management](https://tyk.io/docs/tyk-configuration-reference/kv-store).
 	KV struct {
 		Consul ConsulConfig `json:"consul"`
 		Vault  VaultConfig  `json:"vault"`
+		File   FileConfig   `json:"file"`
+		Stores kv.Stores    `json:"stores" structviewer:"obfuscate"`
 	} `json:"kv"`
 
-	// Secrets are key-value pairs that can be accessed in the dashboard via "secrets://"
-	Secrets map[string]string `json:"secrets"`
+	// Secrets configures a list of key/value pairs for the gateway.
+	// When configuring it via environment variable, the expected value
+	// is a comma separated list of key-value pairs delimited with a colon.
+	//
+	// Example: `TYK_GW_SECRETS=key1:value1,key2:/value2`
+	// Produces: `{"key1": "value1", "key2": "/value2"}`
+	//
+	// The secret value may be used as `secrets://key1` from the API definition.
+	// In versions before gateway 5.3, only `listen_path` and `target_url` fields
+	// have had the secrets replaced.
+	// For more details, see [Local Secrets](https://tyk.io/docs/tyk-configuration-reference/kv-store-legacy#local-secrets).
+	Secrets map[string]string `json:"secrets" structviewer:"obfuscate"`
 
 	// Override the default error code and or message returned by middleware.
 	// The following message IDs can be used to override the message and error codes:
@@ -1046,13 +1476,32 @@ type Config struct {
 	// "override_messages": {
 	//   "oauth.auth_field_missing" : {
 	//    "code": 401,
-	//    "message": "Token is not authorised"
+	//    "message": "Token is not authorized"
 	//  }
 	// }
 	// ```
 	OverrideMessages map[string]TykError `bson:"override_messages" json:"override_messages"`
 
-	// Cloud flag shows the Gateway runs in Tyk-cloud.
+	// ErrorOverrides allows you to customize the error responses that the Gateway will return to API clients.
+	// This configuration will be used to override both Gateway-generated errors (e.g. authentication failures, rate limits, validation errors)
+	// and errors returned by the upstream service (4xx/5xx responses from backend APIs).
+	// Rules are organized by HTTP status code and can include additional matching criteria.
+	// These rules will be superseded by any overrides configured in the API definition
+	//
+	// Sample Override Setting
+	// ```
+	// "error_overrides": {
+	//   "500": [{
+	//     "response": {
+	//       "status_code": 503,
+	//       "body": "{\"error\": \"Service temporarily unavailable\"}"
+	//     }
+	//   }]
+	// }
+	// ```
+	ErrorOverrides apidef.ErrorOverridesMap `json:"error_overrides,omitempty"`
+
+	// Cloud flag shows the Gateway runs in Tyk Cloud.
 	Cloud bool `json:"cloud"`
 
 	// Skip TLS verification for JWT JWKs url validation
@@ -1069,6 +1518,62 @@ type Config struct {
 
 	// OAS holds the configuration for various OpenAPI-specific functionalities
 	OAS OASConfig `json:"oas_config"`
+
+	// Streaming holds the configuration for Tyk Streaming functionalities
+	Streaming StreamingConfig `json:"streaming"`
+
+	Labs LabsConfig `json:"labs"`
+
+	// JWKS holds the configuration for Tyk JWKS functionalities
+	JWKS JWKSConfig `json:"jwks"`
+
+	// AllowUnsafePolicyIds allows the use of non-standard characters in policy identifiers (default: false).
+	// The standard characters are alphanumeric characters plus underscore (_), hyphen (-), dot (.) and tilde (~).
+	// The use of other characters in IDs can cause unpredictable behavior and is not recommended.
+	AllowUnsafePolicyIds bool `json:"allow_unsafe_policy_ids"`
+
+	// AllowUnsafeWebhookTemplatePaths disables webhook template path validation. This is provided for compatibility with legacy webhook definitions containing potentially unsafe template paths (default: false).
+	AllowUnsafeWebhookTemplatePaths bool `json:"allow_unsafe_webhook_template_paths"`
+
+	// AllowUnsafeApiIds allows the use of non-standard characters in API identifiers (default: false).
+	// The standard characters are alphanumeric characters plus underscore (_), hyphen (-), dot (.) and tilde (~).
+	// A standard ID must also contain at least one letter or digit, so IDs made only of punctuation (e.g. "." or "..") are rejected.
+	// The use of other characters in IDs can cause unpredictable behavior and is not recommended.
+	AllowUnsafeApiIds bool `json:"allow_unsafe_api_ids"`
+
+	// AllowUnsafeBodyTransformTemplatePaths disables body transform template path validation. This is provided for compatibility with legacy API definitions containing potentially unsafe template paths (default: false).
+	AllowUnsafeBodyTransformTemplatePaths bool `json:"allow_unsafe_body_transform_template_paths"`
+
+	// AllowUnsafeIDPMissingIssuer allows the Gateway to trust client IdP records that omit the issuer field (default: false).
+	// A token with no iss claim is matched by key ID (kid) alone.
+	// It exists for compatibility with legacy records that predate issuer becoming mandatory. Not recommended for production use: without the issuer check, an identity provider that shares signing keys across tenants cannot be distinguished by tenant.
+	AllowUnsafeIDPMissingIssuer bool `json:"allow_unsafe_idp_missing_issuer"`
+
+	// AllowUnsafeWebSocketOrigin turns off the Origin check on WebSocket handshakes for GraphQL and Streams APIs, so a handshake from any origin is accepted (default: false).
+	// It exists for compatibility with browser clients on other origins that connected before the check was added.
+	// Not recommended: any website can then open a WebSocket to these APIs through a visitor's browser and read the responses.
+	// To allow a browser client, add its origin to the API's CORS allowed origins instead.
+	AllowUnsafeWebSocketOrigin bool `json:"allow_unsafe_websocket_origin"`
+
+	// AllowUnsafeNoEnvPrefix makes env:// references in API definitions read the environment variable named in the reference, with no prefix (default: false).
+	// By default, env://NAME in an API definition reads TYK_SECRET_NAME through the env KV store, the same as env:// in this file and $kv{env:NAME}.
+	// It exists for compatibility with API definitions that refer to variables without the TYK_SECRET_ prefix. It changes only env:// in API definitions; env:// in this file and $kv{env:...} keep using the env KV store.
+	// Not recommended: anyone who can write an API definition can then read any environment variable of the Gateway process. Rename the variables to TYK_SECRET_<NAME> instead.
+	AllowUnsafeNoEnvPrefix bool `json:"allow_unsafe_no_env_prefix"`
+}
+
+// LabsConfig include config for streaming
+type LabsConfig map[string]interface{}
+
+// Decode unmarshals json config into the Labs config
+func (lc *LabsConfig) Decode(value string) error {
+	var temp map[string]interface{}
+	if err := json.Unmarshal([]byte(value), &temp); err != nil {
+		log.Error("Error unmarshalling LabsConfig: ", err)
+		return err
+	}
+	*lc = temp
+	return nil
 }
 
 // OASConfig holds the configuration for various OpenAPI-specific functionalities
@@ -1095,6 +1600,16 @@ type TykError struct {
 	Code    int    `json:"code"`
 }
 
+// FileConfig configures the file-based KV provider.
+type FileConfig struct {
+	// BasePath is the directory that file:// and $secret_file.<key> references are
+	// resolved relative to. It is a mandatory security boundary: when set, <key>
+	// must be a relative path that stays within this directory (absolute paths and
+	// ".." traversal are rejected). When empty, file:// references are disabled and
+	// every key is rejected.
+	BasePath string `json:"base_path"`
+}
+
 // VaultConfig is used to configure the creation of a client
 // This is a stripped down version of the config structure in vault's API client
 type VaultConfig struct {
@@ -1113,7 +1628,7 @@ type VaultConfig struct {
 	Timeout time.Duration `json:"timeout"`
 
 	// Token is the vault root token
-	Token string `json:"token"`
+	Token string `json:"token" structviewer:"obfuscate"`
 
 	// KVVersion is the version number of Vault. Usually defaults to 2
 	KVVersion int `json:"kv_version"`
@@ -1137,7 +1652,7 @@ type ConsulConfig struct {
 		Username string `json:"username"`
 
 		// Password to use for HTTP Basic Authentication
-		Password string `json:"password"`
+		Password string `json:"password" structviewer:"obfuscate"`
 	} `json:"http_auth"`
 
 	// WaitTime limits how long a Watch will block. If not provided,
@@ -1146,7 +1661,7 @@ type ConsulConfig struct {
 
 	// Token is used to provide a per-request ACL token
 	// which overrides the agent's default token.
-	Token string `json:"token"`
+	Token string `json:"token" structviewer:"obfuscate"`
 
 	// TLS configuration
 	TLSConfig struct {
@@ -1180,6 +1695,7 @@ func (c Config) GetEventTriggers() map[apidef.TykEvent][]TykEventHandler {
 	return c.EventTriggersDefunct
 }
 
+// SetEventTriggers sets events for backwards compatibility
 func (c *Config) SetEventTriggers(eventTriggers map[apidef.TykEvent][]TykEventHandler) {
 	c.EventTriggersDefunct = eventTriggers
 }
@@ -1219,20 +1735,21 @@ func WriteConf(path string, conf *Config) error {
 
 // writeDefault will set conf to the default config and write it to disk
 // in path, if the path is non-empty.
-func WriteDefault(path string, conf *Config) error {
-	_, b, _, _ := runtime.Caller(0)
-	configPath := filepath.Dir(b)
-	rootPath := filepath.Dir(configPath)
-	Default.TemplatePath = filepath.Join(rootPath, "templates")
+func WriteDefault(in string, conf *Config) error {
+	wd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("Can't get working directory: %w", err)
+	}
 
 	*conf = Default
+	conf.TemplatePath = filepath.Join(wd, "templates")
 	if err := envconfig.Process(envPrefix, conf); err != nil {
 		return err
 	}
-	if path == "" {
+	if in == "" {
 		return nil
 	}
-	return WriteConf(path, conf)
+	return WriteConf(in, conf)
 }
 
 // Load will load a configuration file, trying each of the paths given
@@ -1291,10 +1808,10 @@ func FillEnv(conf *Config) error {
 	}
 
 	if err := envconfig.Process(envPrefix, conf); err != nil {
-		return fmt.Errorf("failed to process config env vars: %v", err)
+		return fmt.Errorf("failed to process config env vars: %w", err)
 	}
 	if err := processCustom(envPrefix, conf, loadZipkin, loadJaeger); err != nil {
-		return fmt.Errorf("failed to process config custom loader: %v", err)
+		return fmt.Errorf("failed to process config custom loader: %w", err)
 	}
 	return nil
 }
@@ -1325,4 +1842,18 @@ func processCustom(prefix string, c *Config, custom ...func(prefix string, c *Co
 		}
 	}
 	return nil
+}
+
+// DefaultLegacyTLSDefaults is the value of legacy_tls_defaults when it is not set.
+// It differs per release line: off on master, on in LTS lines that kept the
+// pre-Go 1.27 TLS defaults.
+const DefaultLegacyTLSDefaults = false
+
+// LegacyTLSDefaultsEnabled returns legacy_tls_defaults, or the release default
+// when it is not set.
+func (c *Config) LegacyTLSDefaultsEnabled() bool {
+	if c == nil || c.LegacyTLSDefaults == nil {
+		return DefaultLegacyTLSDefaults
+	}
+	return *c.LegacyTLSDefaults
 }

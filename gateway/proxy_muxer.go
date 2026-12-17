@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/TykTechnologies/tyk-pump/analytics"
+	tyklog "github.com/TykTechnologies/tyk/log"
 
 	"golang.org/x/net/http2/h2c"
 
@@ -20,6 +21,7 @@ import (
 
 	"github.com/TykTechnologies/again"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/tcp"
 
@@ -63,6 +65,20 @@ func (h *handleWrapper) handleRequestLimits(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *handleWrapper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// An absolute-form request line sets r.URL.Scheme, and the loop handling
+	// treats a tyk:// scheme as an internal loop. Clients only get HTTP schemes.
+	if s := r.URL.Scheme; s != "" && s != "http" && s != "https" {
+		log.WithField("scheme", s).Debug("Refusing request with a non-HTTP scheme in the request line")
+		status := http.StatusBadRequest
+		http.Error(w, http.StatusText(status), status)
+		return
+	}
+
+	// Store request start time for accurate latency measurement including all middlewares
+	ctxSetRequestStartTime(r, time.Now())
+	// Capture original request path before any middleware modifications
+	ctxSetOriginalRequestPath(r, r.URL.Path)
+
 	if r.Body != nil {
 		if !h.handleRequestLimits(w, r) {
 			return
@@ -95,12 +111,6 @@ func (h *handleWrapper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if NewRelicApplication != nil {
-		txn := NewRelicApplication.StartTransaction(r.URL.Path, w, r)
-		defer txn.End()
-		h.router.ServeHTTP(txn, r)
-		return
-	}
 	h.router.ServeHTTP(w, r)
 }
 
@@ -134,9 +144,10 @@ func (p proxy) getListener() net.Listener {
 
 type proxyMux struct {
 	sync.RWMutex
-	proxies      []*proxy
-	again        again.Again
-	track404Logs bool
+	proxies             []*proxy
+	again               again.Again
+	track404Logs        bool
+	instrumentedRouters map[*mux.Router]bool
 }
 
 func (m *proxyMux) getProxy(listenPort int, conf config.Config) *proxy {
@@ -189,6 +200,7 @@ func (m *proxyMux) setRouter(port int, protocol string, router *mux.Router, conf
 	}
 
 	router.SkipClean(conf.HttpServerOptions.SkipURLCleaning)
+	router.NotFoundHandler = http.HandlerFunc(m.handle404)
 	p := m.getProxy(port, conf)
 	if p == nil {
 		p = &proxy{
@@ -211,13 +223,22 @@ func (m *proxyMux) setRouter(port int, protocol string, router *mux.Router, conf
 
 func (m *proxyMux) handle404(w http.ResponseWriter, r *http.Request) {
 	if m.track404Logs {
-		requestMeta := fmt.Sprintf("%s %s %s", r.Method, r.URL.Path, r.Proto)
-		log.WithField("request", requestMeta).WithField("origin", r.RemoteAddr).
-			Error(http.StatusText(http.StatusNotFound))
+		entry := getLogEntryFor404(log, r)
+		entry.Error(http.StatusText(http.StatusNotFound))
 	}
 
 	w.WriteHeader(http.StatusNotFound)
 	_, _ = fmt.Fprint(w, http.StatusText(http.StatusNotFound))
+}
+
+func getLogEntryFor404(logger *tyklog.Logger, r *http.Request) *logrus.Entry {
+	requestMeta := fmt.Sprintf("%s %s %s", r.Method, r.URL.Path, r.Proto)
+
+	if !logger.IsLegacyFormatterEnabled() {
+		return logger.WithField("request", requestMeta).WithField("origin", r.RemoteAddr).WithField("host", r.Host)
+	}
+
+	return logger.WithField("request", requestMeta).WithField("origin", r.RemoteAddr)
 }
 
 func (m *proxyMux) addTCPService(spec *APISpec, modifier *tcp.Modifier, gw *Gateway) {
@@ -378,6 +399,10 @@ func (m *proxyMux) swap(new *proxyMux, gw *Gateway) {
 		if match == nil || match.protocol != curP.protocol {
 			mainLog.Infof("Found unused listener at port %d, shutting down", curP.port)
 
+			if m.instrumentedRouters != nil && curP.router != nil {
+				delete(m.instrumentedRouters, curP.router)
+			}
+
 			if curP.httpServer != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
 				curP.httpServer.Shutdown(ctx)
@@ -529,6 +554,7 @@ func (m *proxyMux) generateListener(listenPort int, protocol string, gw *Gateway
 			InsecureSkipVerify: httpServerOptions.SSLInsecureSkipVerify,
 			CipherSuites:       getCipherAliases(httpServerOptions.Ciphers),
 		}
+		crypto.ServerTLSDefaults(&tlsConfig)
 
 		if httpServerOptions.EnableHttp2 {
 			tlsConfig.NextProtos = append(tlsConfig.NextProtos, http2.NextProtoTLS)
@@ -548,4 +574,22 @@ func (m *proxyMux) generateListener(listenPort int, protocol string, gw *Gateway
 		return nil, err
 	}
 	return l, nil
+}
+
+// CheckAndMarkInstrumented returns true if the router was not instrumented yet.
+// It marks it as instrumented for future calls.
+func (p *proxyMux) checkAndMarkInstrumented(r *mux.Router) bool {
+	p.Lock()
+	defer p.Unlock()
+
+	if p.instrumentedRouters == nil {
+		p.instrumentedRouters = make(map[*mux.Router]bool)
+	}
+
+	if p.instrumentedRouters[r] {
+		return false
+	}
+
+	p.instrumentedRouters[r] = true
+	return true
 }

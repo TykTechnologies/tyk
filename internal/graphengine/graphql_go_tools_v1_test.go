@@ -45,12 +45,9 @@ func TestGraphqlRequestProcessorV1_ProcessRequest(t *testing.T) {
 		recorder := httptest.NewRecorder()
 
 		err, statusCode := processor.ProcessRequest(context.Background(), recorder, request)
-		body := bytes.Buffer{}
-		_, _ = body.ReadFrom(recorder.Body)
-
 		assert.Error(t, err)
 		assert.Equal(t, 400, statusCode)
-		assert.Equal(t, `{"errors":[{"message":"field: goodBye not defined on type: Query","path":["query","goodBye"]}]}`, body.String())
+		assert.Equal(t, `{"errors":[{"message":"field: goodBye not defined on type: Query","path":["query","goodBye"]}]}`, renderGraphQLError(t, err, statusCode, recorder))
 	})
 
 	t.Run("should return error and 400 when input validation fails", func(t *testing.T) {
@@ -68,12 +65,9 @@ func TestGraphqlRequestProcessorV1_ProcessRequest(t *testing.T) {
 		recorder := httptest.NewRecorder()
 
 		err, statusCode := processor.ProcessRequest(context.Background(), recorder, request)
-		body := bytes.Buffer{}
-		_, _ = body.ReadFrom(recorder.Body)
-
 		assert.Error(t, err)
 		assert.Equal(t, 400, statusCode)
-		assert.Equal(t, `{"errors":[{"message":"Validation for variable \"name\" failed: expected string, but got number","locations":[{"line":1,"column":7}],"path":["query"]}]}`, body.String())
+		assert.Equal(t, `{"errors":[{"message":"Validation for variable \"name\" failed: expected string, but got number","locations":[{"line":1,"column":7}],"path":["query"]}]}`, renderGraphQLError(t, err, statusCode, recorder))
 	})
 
 	t.Run("should return no error and 200 when everything passes", func(t *testing.T) {
@@ -119,12 +113,9 @@ func TestGraphqlRequestProcessorWithOtelV1_ProcessRequest(t *testing.T) {
 		recorder := httptest.NewRecorder()
 
 		err, statusCode := processor.ProcessRequest(context.Background(), recorder, request)
-		body := bytes.Buffer{}
-		_, _ = body.ReadFrom(recorder.Body)
-
 		assert.Error(t, err)
 		assert.Equal(t, 400, statusCode)
-		assert.Equal(t, `{"errors":[{"message":"field: goodBye not defined on type: Query","path":["query","goodBye"]}]}`, body.String())
+		assert.Equal(t, `{"errors":[{"message":"field: goodBye not defined on type: Query","path":["query","goodBye"]}]}`, renderGraphQLError(t, err, statusCode, recorder))
 	})
 
 	t.Run("should return error and 400 when input validation fails", func(t *testing.T) {
@@ -142,12 +133,9 @@ func TestGraphqlRequestProcessorWithOtelV1_ProcessRequest(t *testing.T) {
 		recorder := httptest.NewRecorder()
 
 		err, statusCode := processor.ProcessRequest(context.Background(), recorder, request)
-		body := bytes.Buffer{}
-		_, _ = body.ReadFrom(recorder.Body)
-
 		assert.Error(t, err)
 		assert.Equal(t, 400, statusCode)
-		assert.Equal(t, `{"errors":[{"message":"Validation for variable \"name\" failed: expected string, but got number","locations":[{"line":1,"column":7}],"path":["query"]}]}`, body.String())
+		assert.Equal(t, `{"errors":[{"message":"Validation for variable \"name\" failed: expected string, but got number","locations":[{"line":1,"column":7}],"path":["query"]}]}`, renderGraphQLError(t, err, statusCode, recorder))
 	})
 
 	t.Run("should return no error and 200 when everything passes", func(t *testing.T) {
@@ -753,7 +741,7 @@ func TestReverseProxyPreHandlerV1_PreHandle(t *testing.T) {
 			)))
 		require.NoError(t, err)
 
-		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t)
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeSubgraph)
 		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(r *http.Request) *graphql.Request {
 			if r == request {
 				return &graphql.Request{
@@ -766,11 +754,10 @@ func TestReverseProxyPreHandlerV1_PreHandle(t *testing.T) {
 
 		result, err := reverseProxyPreHandler.PreHandle(ReverseProxyParams{
 			OutRequest:      request,
-			NeedsEngine:     true,
 			IsCORSPreflight: true,
 		})
-		assert.Error(t, err)
-		assert.Equal(t, ReverseProxyTypeNone, result)
+		assert.NoError(t, err)
+		assert.Equal(t, ReverseProxyTypePreFlight, result)
 	})
 
 	t.Run("should return ReverseProxyTypeWebsocketUpgrade on websocket upgrade", func(t *testing.T) {
@@ -784,7 +771,7 @@ func TestReverseProxyPreHandlerV1_PreHandle(t *testing.T) {
 			)))
 		require.NoError(t, err)
 
-		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t)
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
 		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(r *http.Request) *graphql.Request {
 			return nil // an upgrade request won't contain a graphql operation
 		}
@@ -809,7 +796,7 @@ func TestReverseProxyPreHandlerV1_PreHandle(t *testing.T) {
 			)))
 		require.NoError(t, err)
 
-		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t)
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
 		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(r *http.Request) *graphql.Request {
 			if r == request {
 				return &graphql.Request{
@@ -838,7 +825,7 @@ func TestReverseProxyPreHandlerV1_PreHandle(t *testing.T) {
 			)))
 		require.NoError(t, err)
 
-		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t)
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
 		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(r *http.Request) *graphql.Request {
 			if r == request {
 				return &graphql.Request{
@@ -868,7 +855,7 @@ func TestReverseProxyPreHandlerV1_PreHandle(t *testing.T) {
 			)))
 		require.NoError(t, err)
 
-		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t)
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
 		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(r *http.Request) *graphql.Request {
 			if r == request {
 				return &graphql.Request{
@@ -886,9 +873,135 @@ func TestReverseProxyPreHandlerV1_PreHandle(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, ReverseProxyTypeNone, result)
 	})
+
+	t.Run("should return ReverseProxyTypePreFlight if CORS pre flight is true", func(t *testing.T) {
+		operation := `{ hello }`
+
+		request, err := http.NewRequest(
+			http.MethodOptions,
+			"http://example.com",
+			bytes.NewBuffer([]byte(
+				fmt.Sprintf(`{"query": "%s"}`, operation),
+			)))
+		require.NoError(t, err)
+
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
+		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(r *http.Request) *graphql.Request {
+			return nil
+		}
+
+		result, err := reverseProxyPreHandler.PreHandle(ReverseProxyParams{
+			OutRequest:      request,
+			IsCORSPreflight: true,
+		})
+		assert.NoError(t, err)
+		assert.Equal(t, ReverseProxyTypePreFlight, result)
+	})
+
+	t.Run("should attach the round tripper and the headers config to the request context", func(t *testing.T) {
+		request, err := http.NewRequest(http.MethodPost, "http://example.com", nil)
+		require.NoError(t, err)
+
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
+		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(_ *http.Request) *graphql.Request {
+			return &graphql.Request{Query: `{ hello }`}
+		}
+		headersConfig := ReverseProxyHeadersConfig{
+			ProxyOnly: ProxyOnlyHeadersConfig{UseImmutableHeaders: true},
+		}
+
+		_, err = reverseProxyPreHandler.PreHandle(ReverseProxyParams{
+			OutRequest:    request,
+			NeedsEngine:   true,
+			RoundTripper:  taggedRoundTripper("caller"),
+			HeadersConfig: headersConfig,
+		})
+		require.NoError(t, err)
+
+		// The values have to be readable through the request the caller owns.
+		values := getGraphQLEngineTransportContextValue(request.Context())
+		require.NotNil(t, values)
+		assert.Equal(t, taggedRoundTripper("caller"), values.roundTripper)
+		assert.Equal(t, headersConfig, values.headersConfig)
+	})
+
+	t.Run("should attach the round tripper on a request that does not reach the engine", func(t *testing.T) {
+		request, err := http.NewRequest(http.MethodOptions, "http://example.com", nil)
+		require.NoError(t, err)
+
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
+		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(_ *http.Request) *graphql.Request {
+			return nil
+		}
+
+		result, err := reverseProxyPreHandler.PreHandle(ReverseProxyParams{
+			OutRequest:      request,
+			IsCORSPreflight: true,
+			RoundTripper:    taggedRoundTripper("caller"),
+		})
+		require.NoError(t, err)
+		require.Equal(t, ReverseProxyTypePreFlight, result)
+
+		values := getGraphQLEngineTransportContextValue(request.Context())
+		require.NotNil(t, values)
+		assert.Equal(t, taggedRoundTripper("caller"), values.roundTripper)
+	})
+
+	t.Run("should not modify the transport of the shared http client", func(t *testing.T) {
+		request, err := http.NewRequest(http.MethodPost, "http://example.com", nil)
+		require.NoError(t, err)
+
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
+		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(_ *http.Request) *graphql.Request {
+			return &graphql.Request{Query: `{ hello }`}
+		}
+		configureGraphQLEngineHTTPClient(
+			reverseProxyPreHandler.httpClient,
+			DetermineGraphQLEngineTransportType(reverseProxyPreHandler.apiDefinition),
+			testReusableReadCloser,
+		)
+		configuredTransport := reverseProxyPreHandler.httpClient.Transport
+
+		_, err = reverseProxyPreHandler.PreHandle(ReverseProxyParams{
+			OutRequest:   request,
+			NeedsEngine:  true,
+			RoundTripper: taggedRoundTripper("caller"),
+		})
+		require.NoError(t, err)
+
+		assert.Same(t, configuredTransport, reverseProxyPreHandler.httpClient.Transport)
+	})
+
+	t.Run("should keep the round tripper of every request when called more than once", func(t *testing.T) {
+		reverseProxyPreHandler := newTestReverseProxyPreHandlerV1(t, apidef.GraphQLExecutionModeProxyOnly)
+		reverseProxyPreHandler.ctxRetrieveGraphQLRequest = func(_ *http.Request) *graphql.Request {
+			return &graphql.Request{Query: `{ hello }`}
+		}
+
+		requests := make([]*http.Request, 0, 2)
+		for _, tag := range []string{"caller-a", "caller-b"} {
+			request, err := http.NewRequest(http.MethodPost, "http://example.com", nil)
+			require.NoError(t, err)
+			_, err = reverseProxyPreHandler.PreHandle(ReverseProxyParams{
+				OutRequest:   request,
+				NeedsEngine:  true,
+				RoundTripper: taggedRoundTripper(tag),
+			})
+			require.NoError(t, err)
+			requests = append(requests, request)
+		}
+
+		for i, tag := range []string{"caller-a", "caller-b"} {
+			values := getGraphQLEngineTransportContextValue(requests[i].Context())
+			require.NotNil(t, values)
+			assert.Equal(t, taggedRoundTripper(tag), values.roundTripper)
+		}
+	})
 }
 
 func newTestGraphqlRequestProcessorV1(t *testing.T) *graphqlRequestProcessorV1 {
+	t.Helper()
+
 	gqlTools := graphqlGoToolsV1{}
 	parsedSchema, err := gqlTools.parseSchema(testSchemaEngineV1)
 	require.NoError(t, err)
@@ -901,6 +1014,8 @@ func newTestGraphqlRequestProcessorV1(t *testing.T) *graphqlRequestProcessorV1 {
 }
 
 func newTestGraphqlRequestProcessorWithOtelV1(t *testing.T) *graphqlRequestProcessorWithOTelV1 {
+	t.Helper()
+
 	gqlTools := graphqlGoToolsV1{}
 	parsedSchema, err := gqlTools.parseSchema(testSchemaEngineV1)
 	require.NoError(t, err)
@@ -935,6 +1050,8 @@ func withTestComplexityCheckerV1Schema(schema string) testComplexityCheckerV1Opt
 }
 
 func newTestComplexityCheckerV1(t *testing.T, options ...testComplexityCheckerV1Option) *complexityCheckerV1 {
+	t.Helper()
+
 	opts := &testComplexityCheckerV1Options{
 		schema: testSchemaEngineV1,
 	}
@@ -955,6 +1072,8 @@ func newTestComplexityCheckerV1(t *testing.T, options ...testComplexityCheckerV1
 }
 
 func newTestGranularAccessCheckerV1(t *testing.T) *granularAccessCheckerV1 {
+	t.Helper()
+
 	gqlTools := graphqlGoToolsV1{}
 	parsedSchema, err := gqlTools.parseSchema(testSchemaEngineV1)
 	require.NoError(t, err)
@@ -966,12 +1085,12 @@ func newTestGranularAccessCheckerV1(t *testing.T) *granularAccessCheckerV1 {
 	}
 }
 
-func newTestReverseProxyPreHandlerV1(t *testing.T) *reverseProxyPreHandlerV1 {
+func newTestReverseProxyPreHandlerV1(_ *testing.T, executionMode apidef.GraphQLExecutionMode) *reverseProxyPreHandlerV1 {
 	return &reverseProxyPreHandlerV1{
 		apiDefinition: &apidef.APIDefinition{
 			GraphQL: apidef.GraphQLConfig{
 				Enabled:       true,
-				ExecutionMode: apidef.GraphQLExecutionModeProxyOnly,
+				ExecutionMode: executionMode,
 			},
 		},
 		httpClient: &http.Client{},

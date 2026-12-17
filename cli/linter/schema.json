@@ -71,6 +71,9 @@
         },
         "min_version": {
           "type": "string"
+        },
+        "compress_policies": {
+          "type": "boolean"
         }
       }
     },
@@ -120,7 +123,25 @@
         "span_processor_type": {
           "type": "string"
         },
+        "span_batch_config": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_queue_size": {
+              "type": "integer"
+            },
+            "max_export_batch_size": {
+              "type": "integer"
+            },
+            "batch_timeout": {
+              "type": "integer"
+            }
+          }
+        },
         "context_propagation": {
+          "type": "string"
+        },
+        "custom_trace_header": {
           "type": "string"
         },
         "headers": {
@@ -161,11 +182,387 @@
           "min_version": {
             "type": "string"
           }
+        },
+        "traces": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "exporter": {
+              "type": "string"
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "connection_timeout": {
+              "type": "integer"
+            },
+            "resource_name": {
+              "type": "string"
+            },
+            "span_processor_type": {
+              "type": "string"
+            },
+            "span_batch_config": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "max_queue_size": {
+                  "type": "integer"
+                },
+                "max_export_batch_size": {
+                  "type": "integer"
+                },
+                "batch_timeout": {
+                  "type": "integer"
+                }
+              }
+            },
+            "context_propagation": {
+              "type": "string"
+            },
+            "custom_trace_header": {
+              "type": "string"
+            },
+            "headers": {
+              "type": ["array", "null"]
+            },
+            "sampling": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "rate": {
+                  "type": "number"
+                },
+                "parent_based": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "tls": {
+              "type": "object",
+              "properties": {
+                "enable": {
+                  "type": "boolean"
+                },
+                "insecure_skip_verify": {
+                  "type": "boolean"
+                },
+                "ca_file": {
+                  "type": "string"
+                },
+                "cert_file": {
+                  "type": "string"
+                },
+                "key_file": {
+                  "type": "string"
+                },
+                "max_version": {
+                  "type": "string"
+                },
+                "min_version": {
+                  "type": "string"
+                }
+              }
+            },
+            "mcp": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "read_sources": {
+                  "type": ["array", "null"],
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "channel": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "exporter": {
+              "type": "string"
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "headers": {
+              "type": ["object", "null"]
+            },
+            "connection_timeout": {
+              "type": "integer"
+            },
+            "resource_name": {
+              "type": "string"
+            },
+            "tls": {
+              "type": "object",
+              "properties": {
+                "enable": {
+                  "type": "boolean"
+                },
+                "insecure_skip_verify": {
+                  "type": "boolean"
+                },
+                "ca_file": {
+                  "type": "string"
+                },
+                "cert_file": {
+                  "type": "string"
+                },
+                "key_file": {
+                  "type": "string"
+                },
+                "max_version": {
+                  "type": "string"
+                },
+                "min_version": {
+                  "type": "string"
+                }
+              }
+            },
+            "export_interval": {
+              "type": "integer"
+            },
+            "temporality": {
+              "type": "string"
+            },
+            "shutdown_timeout": {
+              "type": "integer"
+            },
+            "cardinality_limit": {
+              "type": "integer"
+            },
+            "retry": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "initial_interval": {
+                  "type": "integer"
+                },
+                "max_interval": {
+                  "type": "integer"
+                },
+                "max_elapsed_time": {
+                  "type": "integer"
+                }
+              }
+            },
+            "runtime_metrics": {
+              "type": ["boolean", "null"]
+            },
+            "api_metrics": {
+              "type": ["array", "null"]
+            }
+          }
         }
       }
+    },
+    "Streaming": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "allow_unsafe": {
+          "type": "array"
+        }
+      }
+    },
+    "ServiceConfig": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "proxy": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "http_proxy": {
+              "type": "string"
+            },
+            "https_proxy": {
+              "type": "string"
+            },
+            "bypass_proxy": {
+              "type": "string"
+            }
+          }
+        },
+        "mtls": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "cert_file": {
+              "type": "string"
+            },
+            "key_file": {
+              "type": "string"
+            },
+            "ca_file": {
+              "type": "string"
+            },
+            "cert_id": {
+              "type": "string"
+            },
+            "ca_cert_ids": {
+              "type": ["array", "null"],
+              "items": {
+                "type": "string"
+              }
+            },
+            "insecure_skip_verify": {
+              "type": "boolean"
+            },
+            "tls_max_version": {
+              "type": "string"
+            },
+            "tls_min_version": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "ErrorOverrides": {
+      "type": ["object", "null"],
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "match": {
+              "type": "object",
+              "properties": {
+                "flag": { "type": "string" },
+                "message_pattern": { "type": "string" },
+                "body_field": { "type": "string" },
+                "body_value": { "type": "string" }
+              }
+            },
+            "response": {
+              "type": "object",
+              "properties": {
+                "status_code": { "type": "integer" },
+                "body": { "type": "string" },
+                "message": { "type": "string" },
+                "template": { "type": "string" },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            }
+          },
+          "required": ["response"]
+        }
+      }
+    },
+    "SinkConfig": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "string",
+          "description": "Specifies the minimum severity level (e.g., debug, info, warn) an event must have to be processed by this sink."
+        },
+        "high_level": {
+          "type": "string",
+          "description": "Specifies the maximum severity level (e.g., debug, info, warn). Default value: panic"
+        },
+        "format": {
+          "type": "string",
+          "description": "Defines the identifier of the used formatter (e.g., \"json\", \"text\")."
+        },
+        "format_options": {
+          "description": "Raw JSON payload with parameters specific to the chosen Format.",
+          "anyOf": [
+            { "$ref": "#/definitions/TextFormatterOptions" },
+            { "$ref": "#/definitions/JsonFormatterOptions" }
+          ]
+        },
+        "output": {
+          "type": "string",
+          "description": "Defines the identifier of the target destination (e.g., \"file\", \"http\", \"stdout\")."
+        },
+        "output_options": {
+          "type": "object",
+          "description": "Raw JSON payload with parameters specific to the chosen Output."
+        }
+      },
+      "additionalProperties": false
+    },
+    "TextFormatterOptions": {
+      "type": "object",
+      "description": "Configuration options mapped directly to logrus.TextFormatter. For exact field semantics, see: https://pkg.go.dev/github.com/sirupsen/logrus#TextFormatter",
+      "properties": {
+        "force_colors": { "type": "boolean" },
+        "disable_colors": { "type": "boolean" },
+        "force_quote": { "type": "boolean" },
+        "disable_quote": { "type": "boolean" },
+        "environment_override_colors": { "type": "boolean" },
+        "disable_timestamp": { "type": "boolean" },
+        "full_timestamp": { "type": "boolean" },
+        "timestamp_format": { "type": "string" },
+        "disable_sorting": { "type": "boolean" },
+        "disable_level_truncation": { "type": "boolean" },
+        "pad_level_text": { "type": "boolean" },
+        "quote_empty_fields": { "type": "boolean" },
+        "field_map": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "JsonFormatterOptions": {
+      "type": "object",
+      "description": "Configuration options mapped directly to log.JsonFormatter from tyk repository.",
+      "properties": {
+        "timestamp_format": { "type": "string" },
+        "disable_timestamp": { "type": "boolean" },
+        "data_key": { "type": "string" },
+        "field_map": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
     }
   },
   "properties": {
+    "streaming": {
+      "$ref": "#/definitions/Streaming"
+    },
+    "graceful_shutdown_delay_seconds": {
+      "type": "integer"
+    },
     "allow_insecure_configs": {
       "type": "boolean"
     },
@@ -180,6 +577,9 @@
       "additionalProperties": false,
       "properties": {
         "enable_detailed_recording": {
+          "type": "boolean"
+        },
+        "allow_unsafe_detailed_logs": {
           "type": "boolean"
         },
         "purge_interval": {
@@ -294,6 +694,14 @@
     "proxy_close_connections": {
       "type": "boolean"
     },
+    "apply_strip_listen_path_to_url_rewrite": {
+      "type": "boolean",
+      "default": false
+    },
+    "allow_unsafe_listen_path_matching": {
+      "type": "boolean",
+      "default": false
+    },
     "close_idle_connections": {
       "type": "boolean"
     },
@@ -312,6 +720,9 @@
         },
         "grpc_authority": {
           "type": "string"
+        },
+        "grpc_round_robin_load_balancing": {
+          "type": "boolean"
         },
         "enable_coprocess": {
           "type": "boolean"
@@ -396,6 +807,12 @@
     "bundle_insecure_skip_verify": {
       "type": "boolean"
     },
+    "skip_verify_existing_plugin_bundle": {
+      "type": "boolean"
+    },
+    "enable_config_inspection": {
+      "type": "boolean"
+    },
     "enable_custom_domains": {
       "type": "boolean"
     },
@@ -409,6 +826,12 @@
       "type": "boolean"
     },
     "enable_redis_rolling_limiter": {
+      "type": "boolean"
+    },
+    "enable_fixed_window_rate_limiter": {
+      "type": "boolean"
+    },
+    "enable_rate_limit_smoothing": {
       "type": "boolean"
     },
     "enable_sentinel_rate_limiter": {
@@ -544,6 +967,12 @@
         "enable_strict_routes": {
           "type": "boolean"
         },
+        "enable_path_prefix_matching": {
+          "type": "boolean"
+        },
+        "enable_path_suffix_matching": {
+          "type": "boolean"
+        },
         "flush_interval": {
           "type": "integer"
         },
@@ -600,11 +1029,26 @@
         },
         "max_request_body_size": {
           "type": "integer"
+        },
+        "max_response_body_size": {
+          "type": "integer"
+        },
+        "xff_depth": {
+          "type": "integer"
+        },
+        "trusted_proxy_cidrs": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
     "legacy_enable_allowance_countdown": {
       "type": "boolean"
+    },
+    "legacy_tls_defaults": {
+      "type": ["boolean", "null"]
     },
     "listen_address": {
       "type": "string",
@@ -631,6 +1075,35 @@
     "log_level": {
       "type": "string",
       "enum": ["", "debug", "info", "warn", "error"]
+    },
+    "log_format": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": ["", "text", "json", "legacy"]
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SinkConfig"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "access_logs": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "template": {
+          "type": ["object", "null"]
+        }
+      }
     },
     "enable_http_profiler": {
       "type": "boolean"
@@ -889,7 +1362,37 @@
         "rpc_global_cache_expiration": {
           "type": "number"
         },
+        "rpc_cert_fetch_max_elapsed_time": {
+          "type": "number"
+        },
+        "rpc_cert_fetch_initial_interval": {
+          "type": "number"
+        },
+        "rpc_cert_fetch_max_interval": {
+          "type": "number"
+        },
+        "rpc_cert_fetch_retry_enabled": {
+          "type": ["boolean", "null"]
+        },
+        "rpc_cert_fetch_max_retries": {
+          "type": ["integer", "null"]
+        },
         "synchroniser_enabled": {
+          "type": "boolean"
+        },
+        "dns_monitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "check_interval": {
+              "type": "integer"
+            }
+          }
+        },
+        "sync_used_certs_only": {
           "type": "boolean"
         }
       }
@@ -990,6 +1493,9 @@
             "type": "object"
           }
         },
+        "allow_unsafe_dynamic_mtls_token": {
+          "type": "boolean"
+        },
         "certificates": {
           "type": ["object", "null"],
           "additionalProperties": false,
@@ -1022,6 +1528,69 @@
               }
             }
           }
+        },
+        "certificate_expiry_monitor": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "warning_threshold_days": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 30
+            },
+            "check_cooldown_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 3600
+            },
+            "event_cooldown_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 86400
+            }
+          }
+        }
+      }
+    },
+    "external_services": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "global": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "http_proxy": {
+              "type": "string"
+            },
+            "https_proxy": {
+              "type": "string"
+            },
+            "bypass_proxy": {
+              "type": "string"
+            }
+          }
+        },
+        "oauth": {
+          "$ref": "#/definitions/ServiceConfig"
+        },
+        "analytics": {
+          "$ref": "#/definitions/ServiceConfig"
+        },
+        "storage": {
+          "$ref": "#/definitions/ServiceConfig"
+        },
+        "webhooks": {
+          "$ref": "#/definitions/ServiceConfig"
+        },
+        "health": {
+          "$ref": "#/definitions/ServiceConfig"
+        },
+        "discovery": {
+          "$ref": "#/definitions/ServiceConfig"
         }
       }
     },
@@ -1055,11 +1624,26 @@
     "regexp_cache_expire": {
       "type": "integer"
     },
+    "regexp_cache_max_entries": {
+      "type": "integer"
+    },
+    "disable_regexp_cache_bound": {
+      "type": "boolean"
+    },
+    "disable_auto_max_procs": {
+      "type": "boolean"
+    },
     "proxy_ssl_disable_renegotiation": {
       "type": "boolean"
     },
     "health_check_endpoint_name": {
       "type": "string"
+    },
+    "readiness_check_endpoint_name": {
+      "type": "string"
+    },
+    "graceful_shutdown_timeout_duration": {
+      "type": "integer"
     },
     "ssl_force_common_name_check": {
       "type": "boolean"
@@ -1141,14 +1725,37 @@
               "type": "integer"
             }
           }
+        },
+        "file": {
+          "type": ["object", "null"],
+          "properties": {
+            "base_path": {
+              "type": "string"
+            }
+          }
+        },
+        "stores": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "type": "string"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "config": {
+                "type": ["object", "null"]
+              }
+            }
+          }
         }
       }
     },
     "secrets": {
       "type": ["array", "null"]
-    },
-    "enable_http_profiler": {
-      "type": "boolean"
     },
     "liveness_check": {
       "type": ["object", "null"],
@@ -1178,6 +1785,66 @@
     "oas_config": {
       "validate_examples": false,
       "validate_schema_defaults": false
+    },
+    "labs": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {}
+    },
+    "jwks": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "cache": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "timeout": {
+              "type": ["integer"],
+              "description": "Cache timeout in seconds",
+              "minimum": 0,
+              "default": 240
+            }
+          }
+        }
+      }
+    },
+    "rate_limit_response_headers": {
+      "description": "Determines the type of data that will be returned in the rate limit headers",
+      "type": ["string"],
+      "enum": ["", "quotas", "rate_limits"],
+      "default": "quotas"
+    },
+    "allow_unsafe_policy_ids": {
+      "type": ["boolean", "null"],
+      "additionalProperties": false
+    },
+    "allow_unsafe_webhook_template_paths": {
+      "type": ["boolean", "null"],
+      "additionalProperties": false
+    },
+    "allow_unsafe_api_ids": {
+      "type": ["boolean", "null"],
+      "additionalProperties": false
+    },
+    "allow_unsafe_body_transform_template_paths": {
+      "type": ["boolean", "null"],
+      "additionalProperties": false
+    },
+    "allow_unsafe_idp_missing_issuer": {
+      "type": ["boolean", "null"],
+      "additionalProperties": false
+    },
+    "allow_unsafe_websocket_origin": {
+      "type": ["boolean", "null"],
+      "additionalProperties": false
+    },
+    "allow_unsafe_no_env_prefix": {
+      "type": ["boolean", "null"],
+      "additionalProperties": false
+    },
+    "error_overrides": {
+      "$ref": "#/definitions/ErrorOverrides"
     }
   }
 }

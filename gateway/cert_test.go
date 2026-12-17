@@ -1,23 +1,31 @@
 package gateway
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io/ioutil"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/mccutchen/go-httpbin/v2/httpbin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/TykTechnologies/tyk/certs/mock"
@@ -36,10 +44,15 @@ import (
 )
 
 const (
-	internalTLSErr          = "tls: unrecognized name"
-	badcertErr              = "tls: bad certificate"
-	certNotMatchErr         = "Client TLS certificate is required"
-	unknownCertAuthorityErr = "unknown certificate authority"
+	internalTLSErr  = "tls: unrecognized name"
+	certNotMatchErr = "Client TLS certificate is required"
+	// Go 1.25 TLS error strings for mutual TLS scenarios:
+	// When ClientCA is announced: no cert → handshake failure, wrong cert → unknown certificate authority
+	// When ClientCA is skipped:   no cert → bad certificate,   wrong cert → bad certificate
+	noCertAnnounceErr        = "tls: handshake failure"
+	wrongCertAnnounceErr     = "tls: unknown certificate authority"
+	noCertSkipAnnounceErr    = "tls: bad certificate"
+	wrongCertSkipAnnounceErr = "tls: bad certificate"
 )
 
 func TestGatewayTLS(t *testing.T) {
@@ -204,7 +217,7 @@ func TestGatewayControlAPIMutualTLS(t *testing.T) {
 			// Should raise error for ControlAPI without certificate
 			{ControlRequest: true, ErrorMatch: unknownErr},
 			// Should raise error for unknown certificate
-			{ControlRequest: true, ErrorMatch: unknownCertAuthorityErr, Client: clientWithCert},
+			{ControlRequest: true, ErrorMatch: wrongCertAnnounceErr, Client: clientWithCert},
 		}...)
 	})
 
@@ -256,7 +269,7 @@ func TestGatewayControlAPIMutualTLS(t *testing.T) {
 
 		// Should fail as no valid cert IDs exist in Certificates.ControlAPI
 		_, _ = ts.Run(t, test.TestCase{
-			Path: "/tyk/certs", Code: http.StatusForbidden, ErrorMatch: unknownCertAuthorityErr, ControlRequest: true, AdminAuth: true, Client: clientWithCert,
+			Path: "/tyk/certs", Code: http.StatusForbidden, ErrorMatch: wrongCertAnnounceErr, ControlRequest: true, AdminAuth: true, Client: clientWithCert,
 		})
 	})
 
@@ -285,6 +298,77 @@ func TestGatewayControlAPIMutualTLS(t *testing.T) {
 			Path: "/tyk/certs", Code: 200, ControlRequest: true, AdminAuth: true, Client: clientWithCert,
 		})
 	})
+
+	t.Run("validate client cert against certificate authority", func(t *testing.T) {
+		rootCertPEM, rootKeyPEM, err := crypto.GenerateRootCertAndKey(t)
+		assert.NoError(t, err)
+
+		serverCertPEM, serverKeyPEM, err := crypto.GenerateServerCertAndKeyChain(t, rootCertPEM, rootKeyPEM)
+		assert.NoError(t, err)
+		combinedPEM := bytes.Join([][]byte{serverCertPEM.Bytes(), serverKeyPEM.Bytes()}, []byte("\n"))
+
+		certID, _, err := certs.GetCertIDAndChainPEM(combinedPEM, "")
+		assert.NoError(t, err)
+
+		rootCertID, _, err := certs.GetCertIDAndChainPEM(rootCertPEM, "")
+		assert.NoError(t, err)
+
+		conf := func(globalConf *config.Config) {
+			globalConf.HttpServerOptions.UseSSL = true
+			globalConf.HttpServerOptions.SSLInsecureSkipVerify = false
+			globalConf.HttpServerOptions.SSLCertificates = []string{"default" + certID}
+			globalConf.SuppressRedisSignalReload = true
+			globalConf.Security.ControlAPIUseMutualTLS = true
+			controlAPICerts := []string{"default" + rootCertID}
+			globalConf.Security.Certificates = config.CertificatesConfig{
+				ControlAPI: controlAPICerts,
+			}
+		}
+		ts := StartTest(conf)
+		defer ts.Close()
+
+		certID, err = ts.Gw.CertificateManager.Add(combinedPEM, "default")
+		assert.NoError(t, err)
+
+		_, err = ts.Gw.CertificateManager.Add(rootCertPEM, "default")
+		assert.NoError(t, err)
+		defer ts.Gw.CertificateManager.Delete(rootCertID, "default")
+
+		ts.ReloadGatewayProxy()
+
+		clientCertPEM, clientKeyPEM, err := crypto.GenerateClientCertAndKeyChain(t, rootCertPEM, rootKeyPEM)
+		assert.NoError(t, err)
+
+		clientCert, _ := tls.X509KeyPair(clientCertPEM.Bytes(), clientKeyPEM.Bytes())
+
+		t.Run("valid client", func(t *testing.T) {
+			validCertClient := GetTLSClient(&clientCert, rootCertPEM)
+			_, _ = ts.Run(t, test.TestCase{
+				ControlRequest: true,
+				AdminAuth:      true,
+				Domain:         "localhost",
+				Client:         validCertClient,
+				Path:           "/tyk/certs",
+				Code:           http.StatusOK,
+			})
+		})
+
+		t.Run("invalid client with different cert authority", func(t *testing.T) {
+			_, _, _, invalidClientCert := crypto.GenCertificate(&x509.Certificate{}, false)
+			tlsConfig := GetTLSConfig(&invalidClientCert, nil)
+			tlsConfig.InsecureSkipVerify = false
+			transport := &http.Transport{TLSClientConfig: tlsConfig}
+
+			invalidClient := &http.Client{Transport: transport}
+			u, err := url.Parse(ts.URL)
+
+			req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://localhost:%s/static-mtls", u.Port()), nil)
+			assert.NoError(t, err)
+			_, err = invalidClient.Do(req)
+			assert.ErrorContains(t, err, "tls: failed to verify certificate: x509: certificate signed by unknown authority")
+		})
+
+	})
 }
 
 // Run 2 times to ensure that both methods backward compatible
@@ -304,9 +388,11 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 	serverCertPem, _, combinedPEM, _ := crypto.GenServerCertificate()
 	certID, _, _ := certs.GetCertIDAndChainPEM(combinedPEM, "")
 
-	expectedCertErr := unknownCertAuthorityErr
+	expectedNoCertErr := noCertAnnounceErr
+	expectedWrongCertErr := wrongCertAnnounceErr
 	if skipCAAnnounce {
-		expectedCertErr = badcertErr
+		expectedNoCertErr = noCertSkipAnnounceErr
+		expectedWrongCertErr = wrongCertSkipAnnounceErr
 	}
 
 	conf := func(globalConf *config.Config) {
@@ -315,6 +401,8 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 		globalConf.HttpServerOptions.SSLCertificates = []string{certID}
 		globalConf.HttpServerOptions.SkipClientCAAnnouncement = skipCAAnnounce
 		globalConf.ControlAPIPort = 1212
+		globalConf.ProxySSLMaxVersion = tls.VersionTLS12
+		globalConf.HttpServerOptions.MaxVersion = tls.VersionTLS12
 	}
 	ts := StartTest(conf)
 	defer ts.Close()
@@ -391,7 +479,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 			})
 
 			_, _ = ts.Run(t, test.TestCase{
-				ErrorMatch: badcertErr,
+				ErrorMatch: expectedNoCertErr,
 				Client:     client,
 				Domain:     "localhost",
 			})
@@ -418,7 +506,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 
 			client = GetTLSClient(&clientCert, serverCertPem)
 			_, _ = ts.Run(t, test.TestCase{
-				Client: client, Domain: "localhost", ErrorMatch: expectedCertErr,
+				Client: client, Domain: "localhost", ErrorMatch: expectedWrongCertErr,
 			})
 		})
 
@@ -437,13 +525,14 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 			})
 
 			_, _ = ts.Run(t, test.TestCase{
-				Client: client, ErrorMatch: expectedCertErr, Domain: "localhost",
+				Client: client, ErrorMatch: expectedWrongCertErr, Domain: "localhost",
 			})
 		})
 	})
 
 	t.Run("Multiple APIs on same domain", func(t *testing.T) {
 		testSameDomain := func(t *testing.T, domain string) {
+			t.Helper()
 			clientCertID, _ := ts.Gw.CertificateManager.Add(clientCertPem, "")
 			defer ts.Gw.CertificateManager.Delete(clientCertID, "")
 
@@ -524,6 +613,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 
 	t.Run("Multiple APIs with Mutual TLS on the same domain", func(t *testing.T) {
 		testSameDomain := func(t *testing.T, domain string) {
+			t.Helper()
 			clientCertID, _ := ts.Gw.CertificateManager.Add(clientCertPem, "")
 			defer ts.Gw.CertificateManager.Delete(clientCertID, "")
 
@@ -557,13 +647,13 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 						Path:       "/with_mutual",
 						Client:     clientWithoutCert,
 						Domain:     domain,
-						ErrorMatch: badcertErr,
+						ErrorMatch: expectedNoCertErr,
 					},
 					{
 						Path:       "/with_mutual_2",
 						Client:     clientWithoutCert,
 						Domain:     domain,
-						ErrorMatch: badcertErr,
+						ErrorMatch: expectedNoCertErr,
 					},
 				}...)
 			})
@@ -577,14 +667,14 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 					Path:       "/with_mutual",
 					Client:     client,
 					Domain:     domain,
-					ErrorMatch: expectedCertErr,
+					ErrorMatch: expectedWrongCertErr,
 				})
 
 				_, _ = ts.Run(t, test.TestCase{
 					Path:       "/with_mutual_2",
 					Client:     client,
 					Domain:     domain,
-					ErrorMatch: expectedCertErr,
+					ErrorMatch: expectedWrongCertErr,
 				})
 			})
 
@@ -637,6 +727,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 
 	t.Run("Multiple APIs, mutual on custom", func(t *testing.T) {
 		testSameDomain := func(t *testing.T, domain string) {
+			t.Helper()
 			clientCertID, _ := ts.Gw.CertificateManager.Add(clientCertPem, "")
 			defer ts.Gw.CertificateManager.Delete(clientCertID, "")
 
@@ -672,7 +763,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 						Path:       "/with_mutual",
 						Client:     clientWithoutCert,
 						Domain:     domain,
-						ErrorMatch: badcertErr,
+						ErrorMatch: expectedNoCertErr,
 					})
 				}
 
@@ -702,7 +793,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 						Path:       "/with_mutual",
 						Client:     client,
 						Domain:     domain,
-						ErrorMatch: expectedCertErr,
+						ErrorMatch: expectedWrongCertErr,
 					})
 				}
 			})
@@ -731,6 +822,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 
 	t.Run("Multiple APIs, mutual on empty", func(t *testing.T) {
 		testSameDomain := func(t *testing.T, domain string) {
+			t.Helper()
 			clientCertID, _ := ts.Gw.CertificateManager.Add(clientCertPem, "")
 			defer ts.Gw.CertificateManager.Delete(clientCertID, "")
 
@@ -764,7 +856,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 					_, _ = ts.Run(t, test.TestCase{
 						Path:       "/with_mutual",
 						Client:     clientWithoutCert,
-						ErrorMatch: badcertErr,
+						ErrorMatch: expectedNoCertErr,
 					})
 				}
 
@@ -793,7 +885,7 @@ func testAPIMutualTLSHelper(t *testing.T, skipCAAnnounce bool) {
 					_, _ = ts.Run(t, test.TestCase{
 						Path:       "/with_mutual",
 						Client:     client,
-						ErrorMatch: expectedCertErr,
+						ErrorMatch: expectedWrongCertErr,
 					})
 				}
 			})
@@ -919,15 +1011,310 @@ func TestUpstreamMutualTLS(t *testing.T) {
 	})
 }
 
+func TestUpstreamCertificateWithPort(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	ts.Gw.dialCtxFn = test.LocalDialer()
+
+	_, _, combinedClientPEM, clientCert := crypto.GenCertificate(&x509.Certificate{}, false)
+	var err error
+	clientCert.Leaf, err = x509.ParseCertificate(clientCert.Certificate[0])
+	require.NoError(t, err)
+
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(200)
+		_, err := w.Write([]byte("success"))
+		require.NoError(t, err)
+	}))
+
+	// Mutual TLS protected upstream
+	pool := x509.NewCertPool()
+	pool.AddCert(clientCert.Leaf)
+	upstream.TLS = &tls.Config{
+		ClientAuth:         tls.RequireAndVerifyClientCert,
+		ClientCAs:          pool,
+		InsecureSkipVerify: true,
+		MaxVersion:         tls.VersionTLS12,
+	}
+
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	upstreamURL, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+
+	globalConf := ts.Gw.GetConfig()
+	globalConf.ProxySSLInsecureSkipVerify = true
+	ts.Gw.SetConfig(globalConf)
+
+	clientCertID, err := ts.Gw.CertificateManager.Add(combinedClientPEM, "")
+	require.NoError(t, err)
+	defer ts.Gw.CertificateManager.Delete(clientCertID, "")
+
+	t.Run("Exact hostname match - config without port, request with port", func(t *testing.T) {
+		// Most common case: certificate configured for "api.example.com"
+		// but actual request goes to "api.example.com:8443"
+		const targetHost = "api.example.com"
+
+		api := BuildAPI(func(spec *APISpec) {
+			spec.Proxy.ListenPath = "/"
+			spec.Proxy.TargetURL = fmt.Sprintf("https://%s:%s/", targetHost, upstreamURL.Port())
+			// Certificate configured WITHOUT port
+			spec.UpstreamCertificates = map[string]string{
+				targetHost: clientCertID,
+			}
+		})[0]
+
+		ts.Gw.LoadAPI(api)
+
+		_, _ = ts.Run(t, test.TestCase{
+			Code:   http.StatusOK,
+			Client: test.NewClientLocal(),
+		})
+	})
+
+	t.Run("Wildcard pattern match - config without port, request with port", func(t *testing.T) {
+		// Certificate configured as "*.example.com" should match "api.example.com:8443"
+		const targetHost = "api.example.com"
+
+		api := BuildAPI(func(spec *APISpec) {
+			spec.Proxy.ListenPath = "/"
+			spec.Proxy.TargetURL = fmt.Sprintf("https://%s:%s/", targetHost, upstreamURL.Port())
+			// Wildcard certificate configured WITHOUT port
+			spec.UpstreamCertificates = map[string]string{
+				"*.example.com": clientCertID,
+			}
+		})[0]
+
+		ts.Gw.LoadAPI(api)
+
+		_, _ = ts.Run(t, test.TestCase{
+			Code:   http.StatusOK,
+			Client: test.NewClientLocal(),
+		})
+	})
+
+	t.Run("Backward compatibility - config with port, request with port", func(t *testing.T) {
+		// Ensure existing configs that include ports still work
+		const targetHost = "api.example.com"
+
+		api := BuildAPI(func(spec *APISpec) {
+			spec.Proxy.ListenPath = "/"
+			spec.Proxy.TargetURL = fmt.Sprintf("https://%s:%s/", targetHost, upstreamURL.Port())
+			// Certificate configured WITH port (backward compatibility)
+			spec.UpstreamCertificates = map[string]string{
+				targetHost + ":" + upstreamURL.Port(): clientCertID,
+			}
+		})[0]
+
+		ts.Gw.LoadAPI(api)
+
+		_, _ = ts.Run(t, test.TestCase{
+			Code:   http.StatusOK,
+			Client: test.NewClientLocal(),
+		})
+	})
+
+	t.Run("Standard HTTPS port - config without port, request on standard port", func(t *testing.T) {
+		// When using standard HTTPS port (443), URL.Host might not include ":443"
+		// but we should still match correctly
+		const targetHost = "api.example.com"
+
+		api := BuildAPI(func(spec *APISpec) {
+			spec.Proxy.ListenPath = "/"
+			spec.Proxy.TargetURL = fmt.Sprintf("https://%s:%s/", targetHost, upstreamURL.Port())
+			spec.UpstreamCertificates = map[string]string{
+				targetHost: clientCertID,
+			}
+		})[0]
+
+		ts.Gw.LoadAPI(api)
+
+		_, _ = ts.Run(t, test.TestCase{
+			Code:   http.StatusOK,
+			Client: test.NewClientLocal(),
+		})
+	})
+}
+
+func TestGetCertificateIDForHost(t *testing.T) {
+	t.Run("Empty certificate maps", func(t *testing.T) {
+		certID := getCertificateIDForHost("example.com", []map[string]string{})
+		assert.Equal(t, "", certID)
+	})
+
+	t.Run("Wildcard match", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"*": "wildcard-cert-id"},
+		}
+		certID := getCertificateIDForHost("example.com", certMaps)
+		assert.Equal(t, "wildcard-cert-id", certID)
+
+		certID = getCertificateIDForHost("api.example.com:8443", certMaps)
+		assert.Equal(t, "wildcard-cert-id", certID)
+	})
+
+	t.Run("Exact hostname match without port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"example.com": "exact-cert-id"},
+		}
+		certID := getCertificateIDForHost("example.com", certMaps)
+		assert.Equal(t, "exact-cert-id", certID)
+	})
+
+	t.Run("Exact hostname match - config without port, request with port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"example.com": "exact-cert-id"},
+		}
+		certID := getCertificateIDForHost("example.com:8443", certMaps)
+		assert.Equal(t, "exact-cert-id", certID, "Should match host without port when request includes port")
+	})
+
+	t.Run("Exact hostname match with port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"example.com:8443": "exact-with-port-cert-id"},
+		}
+		certID := getCertificateIDForHost("example.com:8443", certMaps)
+		assert.Equal(t, "exact-with-port-cert-id", certID)
+	})
+
+	t.Run("Wildcard subdomain pattern without port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"*.example.com": "wildcard-subdomain-cert-id"},
+		}
+
+		certID := getCertificateIDForHost("api.example.com", certMaps)
+		assert.Equal(t, "wildcard-subdomain-cert-id", certID)
+
+		certID = getCertificateIDForHost("test.example.com", certMaps)
+		assert.Equal(t, "wildcard-subdomain-cert-id", certID)
+	})
+
+	t.Run("Wildcard subdomain pattern - config without port, request with port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"*.example.com": "wildcard-subdomain-cert-id"},
+		}
+
+		certID := getCertificateIDForHost("api.example.com:8443", certMaps)
+		assert.Equal(t, "wildcard-subdomain-cert-id", certID, "Should match wildcard pattern even when request includes port")
+
+		certID = getCertificateIDForHost("test.example.com:9000", certMaps)
+		assert.Equal(t, "wildcard-subdomain-cert-id", certID)
+	})
+
+	t.Run("Wildcard subdomain pattern with port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"*.example.com:8443": "wildcard-with-port-cert-id"},
+		}
+
+		certID := getCertificateIDForHost("api.example.com:8443", certMaps)
+		assert.Equal(t, "wildcard-with-port-cert-id", certID)
+	})
+
+	t.Run("Priority - exact match overrides wildcard", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{
+				"*":           "wildcard-cert-id",
+				"example.com": "exact-cert-id",
+			},
+		}
+
+		certID := getCertificateIDForHost("example.com", certMaps)
+		assert.Equal(t, "exact-cert-id", certID, "Exact match should override wildcard")
+	})
+
+	t.Run("Priority - exact with port overrides exact without port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{
+				"example.com":      "exact-no-port-cert-id",
+				"example.com:8443": "exact-with-port-cert-id",
+			},
+		}
+
+		certID := getCertificateIDForHost("example.com:8443", certMaps)
+		assert.Equal(t, "exact-with-port-cert-id", certID, "Exact match with port should override exact without port")
+	})
+
+	t.Run("Priority - wildcard subdomain overrides general wildcard", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{
+				"*":             "wildcard-cert-id",
+				"*.example.com": "wildcard-subdomain-cert-id",
+			},
+		}
+
+		certID := getCertificateIDForHost("api.example.com", certMaps)
+		assert.Equal(t, "wildcard-subdomain-cert-id", certID, "Wildcard subdomain should override general wildcard")
+	})
+
+	t.Run("Priority - wildcard subdomain with port overrides wildcard subdomain without port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{
+				"*.example.com":      "wildcard-no-port-cert-id",
+				"*.example.com:8443": "wildcard-with-port-cert-id",
+			},
+		}
+
+		certID := getCertificateIDForHost("api.example.com:8443", certMaps)
+		assert.Equal(t, "wildcard-with-port-cert-id", certID, "Wildcard subdomain with port should override wildcard subdomain without port (more specific wins)")
+	})
+
+	t.Run("Multiple cert maps - later maps override earlier", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"example.com": "global-cert-id"},
+			{"example.com": "spec-cert-id"},
+		}
+
+		certID := getCertificateIDForHost("example.com", certMaps)
+		assert.Equal(t, "spec-cert-id", certID, "Later cert map (spec) should override earlier (global)")
+	})
+
+	t.Run("No match returns empty string", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"other.com": "other-cert-id"},
+		}
+
+		certID := getCertificateIDForHost("example.com", certMaps)
+		assert.Equal(t, "", certID, "Should return empty string when no match found")
+	})
+
+	t.Run("IPv4 address without port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"192.168.1.1": "ip-cert-id"},
+		}
+
+		certID := getCertificateIDForHost("192.168.1.1", certMaps)
+		assert.Equal(t, "ip-cert-id", certID)
+	})
+
+	t.Run("IPv4 address with port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"192.168.1.1": "ip-cert-id"},
+		}
+
+		certID := getCertificateIDForHost("192.168.1.1:8443", certMaps)
+		assert.Equal(t, "ip-cert-id", certID, "Should match IP without port when request includes port")
+	})
+
+	t.Run("IPv6 address with port", func(t *testing.T) {
+		certMaps := []map[string]string{
+			{"::1": "ipv6-cert-id"},
+		}
+
+		certID := getCertificateIDForHost("[::1]:8443", certMaps)
+		assert.Equal(t, "ipv6-cert-id", certID, "Should handle IPv6 addresses with brackets and port")
+	})
+}
+
 func TestSSLForceCommonName(t *testing.T) {
-	test.Flaky(t) // TODO TT-5112
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	}))
 
 	// generate certificate Common Name as valid hostname and SAN as non-empty value
 	_, _, _, cert := crypto.GenCertificate(&x509.Certificate{
 		EmailAddresses: []string{"test@test.com"},
-		Subject:        pkix.Name{CommonName: "host1.local"},
+		Subject:        pkix.Name{CommonName: "localhost"},
 	}, false)
 
 	upstream.TLS = &tls.Config{
@@ -957,13 +1344,15 @@ func TestSSLForceCommonName(t *testing.T) {
 
 		globalConf := ts.Gw.GetConfig()
 		globalConf.SSLForceCommonNameCheck = true
+		globalConf.ProxySSLInsecureSkipVerify = true
 		ts.Gw.SetConfig(globalConf)
 
-		targetURL := strings.Replace(upstream.URL, "127.0.0.1", "host1.local", 1)
-		ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		targetURL := strings.Replace(upstream.URL, "127.0.0.1", "localhost", 1)
+		api := BuildAPI(func(spec *APISpec) {
 			spec.Proxy.ListenPath = "/"
 			spec.Proxy.TargetURL = targetURL
-		})
+		})[0]
+		ts.Gw.LoadAPI(api)
 
 		_, _ = ts.Run(t, test.TestCase{Code: 200, Client: test.NewClientLocal()})
 	})
@@ -1012,7 +1401,7 @@ func TestKeyWithCertificateTLS(t *testing.T) {
 		client := GetTLSClient(&clientCert, nil)
 
 		t.Run("Cert unknown", func(t *testing.T) {
-			_, _ = ts.Run(t, test.TestCase{Code: 403, Client: client})
+			_, _ = ts.Run(t, test.TestCase{Code: 401, Client: client})
 		})
 
 		t.Run("Cert known", func(t *testing.T) {
@@ -1076,7 +1465,7 @@ func TestKeyWithCertificateTLS(t *testing.T) {
 		t.Run("Cert unknown", func(t *testing.T) {
 			_, _ = ts.Run(t,
 				test.TestCase{Code: 404, Path: "/test1", Client: client},
-				test.TestCase{Code: 403, Path: "/test1", Domain: "localhost", Client: client},
+				test.TestCase{Code: 401, Path: "/test1", Domain: "localhost", Client: client},
 			)
 		})
 
@@ -1117,7 +1506,14 @@ func TestKeyWithCertificateTLS(t *testing.T) {
 					TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 				},
 			}
+			globalConf := ts.Gw.GetConfig()
+			globalConf.Security.AllowUnsafeDynamicMTLSToken = true
+			ts.Gw.SetConfig(globalConf)
 			_, _ = ts.Run(t, test.TestCase{Path: "/test1", Headers: header, Code: http.StatusOK, Domain: "localhost", Client: client})
+
+			globalConf = ts.Gw.GetConfig()
+			globalConf.Security.AllowUnsafeDynamicMTLSToken = false
+			ts.Gw.SetConfig(globalConf)
 		})
 	})
 
@@ -1144,12 +1540,15 @@ func TestKeyWithCertificateTLS(t *testing.T) {
 		)[0]
 
 		client := GetTLSClient(&clientCert, nil)
-		client.Transport = test.NewTransport(test.WithLocalDialer())
+		// Preserve TLS config while using local dialer
+		if transport, ok := client.Transport.(*http.Transport); ok {
+			transport.DialContext = test.LocalDialer()
+		}
 
 		_, _ = ts.Run(t, []test.TestCase{
 			{Code: http.StatusNotFound, Path: "/test1", Client: client},
-			{Code: http.StatusForbidden, Path: "/test1", Domain: "host1", Client: client},
-			{Code: http.StatusForbidden, Path: "/test1", Domain: "host2", Client: client},
+			{Code: http.StatusUnauthorized, Path: "/test1", Domain: "host1", Client: client},
+			{Code: http.StatusUnauthorized, Path: "/test1", Domain: "host2", Client: client},
 		}...)
 
 		_, _ = ts.CreateSession(func(s *user.SessionState) {
@@ -1201,6 +1600,16 @@ func TestKeyWithCertificateTLS(t *testing.T) {
 
 	// check that key has been updated with wrong certificate
 	t.Run("Key has been updated with wrong certificate key", func(t *testing.T) {
+		globalConf := ts.Gw.GetConfig()
+		globalConf.Security.AllowUnsafeDynamicMTLSToken = true
+		ts.Gw.SetConfig(globalConf)
+
+		defer func() {
+			globalConf = ts.Gw.GetConfig()
+			globalConf.Security.AllowUnsafeDynamicMTLSToken = false
+			ts.Gw.SetConfig(globalConf)
+		}()
+
 		clientPEM, _, _, clientCert := crypto.GenCertificate(&x509.Certificate{}, false)
 		clientCertID, err := ts.Gw.CertificateManager.Add(clientPEM, orgId)
 
@@ -1313,8 +1722,6 @@ func TestAPICertificate(t *testing.T) {
 }
 
 func TestCertificateHandlerTLS(t *testing.T) {
-	test.Flaky(t) // TODO: TT-5261
-
 	_, _, combinedServerPEM, serverCert := crypto.GenCertificate(&x509.Certificate{
 		DNSNames:    []string{"localhost", "tyk-gateway"},
 		IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::")},
@@ -1331,10 +1738,34 @@ func TestCertificateHandlerTLS(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()
 
+	// flaky test workaround
+	certIDs := ts.Gw.CertificateManager.ListAllIds("1")
+	for _, certID := range certIDs {
+		ts.Gw.CertificateManager.Delete(certID, "1")
+	}
+
 	t.Run("List certificates, empty", func(t *testing.T) {
 		_, _ = ts.Run(t, test.TestCase{
-			Path: "/tyk/certs?org_id=1", Code: 200, AdminAuth: true, BodyMatch: `{"certs":null}`,
+			Path: "/tyk/certs?org_id=1", Code: 200, AdminAuth: true, BodyMatch: `{"certs":\[\]}`,
 		})
+	})
+
+	rootCertPEM, _, err := crypto.GenerateRootCertAndKey(t)
+	assert.NoError(t, err)
+	rootCertID, _, err := certs.GetCertIDAndChainPEM(rootCertPEM, ts.Gw.GetConfig().Secret)
+	assert.NoError(t, err)
+
+	rootCertBlock, _ := pem.Decode(rootCertPEM)
+	if rootCertBlock == nil || rootCertBlock.Type != "CERTIFICATE" {
+		t.Fatal("error decoding root cert")
+	}
+	rootCert, err := x509.ParseCertificate(rootCertBlock.Bytes)
+	assert.NoError(t, err)
+
+	// add root cert
+	_, _ = ts.Run(t, test.TestCase{
+		Method: http.MethodPost, Path: "/tyk/certs", QueryParams: map[string]string{"org_id": "1"},
+		Data: string(rootCertPEM), AdminAuth: true, Code: 200, BodyMatch: `"id":"1` + rootCertID,
 	})
 
 	t.Run("Should add certificates with and without private keys", func(t *testing.T) {
@@ -1350,6 +1781,7 @@ func TestCertificateHandlerTLS(t *testing.T) {
 		_, _ = ts.Run(t, []test.TestCase{
 			{Method: "GET", Path: "/tyk/certs?org_id=1", AdminAuth: true, Code: 200, BodyMatch: clientCertID},
 			{Method: "GET", Path: "/tyk/certs?org_id=1", AdminAuth: true, Code: 200, BodyMatch: serverCertID},
+			{Method: "GET", Path: "/tyk/certs?org_id=1", AdminAuth: true, Code: 200, BodyMatch: rootCertID},
 		}...)
 	})
 
@@ -1376,11 +1808,21 @@ func TestCertificateHandlerTLS(t *testing.T) {
 							NotAfter:      serverCert.Leaf.NotAfter.UTC().Truncate(time.Second),
 							NotBefore:     serverCert.Leaf.NotBefore.UTC().Truncate(time.Second),
 						},
+						{
+							ID:            "1" + rootCertID,
+							IssuerCN:      rootCert.Issuer.CommonName,
+							SubjectCN:     rootCert.Subject.CommonName,
+							DNSNames:      rootCert.DNSNames,
+							HasPrivateKey: false,
+							NotAfter:      rootCert.NotAfter.UTC().Truncate(time.Second),
+							NotBefore:     rootCert.NotBefore.UTC().Truncate(time.Second),
+							IsCA:          true,
+						},
 					},
 				}
 				apiAllCertificateBasics := APIAllCertificateBasics{}
 				_ = json.Unmarshal(data, &apiAllCertificateBasics)
-				assert.Equal(t, expectedAPICertBasics, apiAllCertificateBasics)
+				assert.ElementsMatch(t, expectedAPICertBasics.Certs, apiAllCertificateBasics.Certs)
 				return true
 			}},
 		}...)
@@ -1395,6 +1837,7 @@ func TestCertificateHandlerTLS(t *testing.T) {
 		_, _ = ts.Run(t, []test.TestCase{
 			{Method: "GET", Path: "/tyk/certs/1" + clientCertID + "?org_id=1", AdminAuth: true, Code: 200, BodyMatch: clientCertMeta},
 			{Method: "GET", Path: "/tyk/certs/1" + serverCertID + "?org_id=1", AdminAuth: true, Code: 200, BodyMatch: serverCertMeta},
+			{Method: "GET", Path: "/tyk/certs/1" + rootCertID + "?org_id=1", AdminAuth: true, Code: 200, BodyMatch: `"is_ca":true`},
 			{Method: "GET", Path: "/tyk/certs/1" + serverCertID + ",1" + clientCertID + "?org_id=1", AdminAuth: true, Code: 200, BodyMatch: `\[` + serverCertMeta},
 			{Method: "GET", Path: "/tyk/certs/1" + serverCertID + ",1" + clientCertID + "?org_id=1", AdminAuth: true, Code: 200, BodyMatch: clientCertMeta},
 		}...)
@@ -1404,7 +1847,8 @@ func TestCertificateHandlerTLS(t *testing.T) {
 		_, _ = ts.Run(t, []test.TestCase{
 			{Method: "DELETE", Path: "/tyk/certs/1" + serverCertID + "?org_id=1", AdminAuth: true, Code: 200},
 			{Method: "DELETE", Path: "/tyk/certs/1" + clientCertID + "?org_id=1", AdminAuth: true, Code: 200},
-			{Method: "GET", Path: "/tyk/certs?org_id=1", AdminAuth: true, Code: 200, BodyMatch: `{"certs":null}`},
+			{Method: "DELETE", Path: "/tyk/certs/1" + rootCertID + "?org_id=1", AdminAuth: true, Code: 200},
+			{Method: "GET", Path: "/tyk/certs?org_id=1", AdminAuth: true, Code: 200, BodyMatch: `{"certs":\[\]}`},
 		}...)
 	})
 }
@@ -1417,7 +1861,11 @@ func TestCipherSuites(t *testing.T) {
 
 	conf := func(globalConf *config.Config) {
 		globalConf.HttpServerOptions.UseSSL = true
-		globalConf.HttpServerOptions.Ciphers = []string{"TLS_RSA_WITH_RC4_128_SHA", "TLS_RSA_WITH_3DES_EDE_CBC_SHA", "TLS_RSA_WITH_AES_128_CBC_SHA"}
+		globalConf.HttpServerOptions.Ciphers = []string{
+			"TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+			"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+			"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+		}
 		globalConf.HttpServerOptions.SSLCertificates = []string{serverCertID}
 	}
 	ts := StartTest(conf)
@@ -1435,7 +1883,7 @@ func TestCipherSuites(t *testing.T) {
 	t.Run("Cipher match", func(t *testing.T) {
 
 		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
-			CipherSuites:       getCipherAliases([]string{"TLS_RSA_WITH_RC4_128_SHA", "TLS_RSA_WITH_3DES_EDE_CBC_SHA", "TLS_RSA_WITH_AES_128_CBC_SHA"}),
+			CipherSuites:       getCipherAliases([]string{"TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"}),
 			InsecureSkipVerify: true,
 			MaxVersion:         tls.VersionTLS12,
 		}}}
@@ -1447,12 +1895,12 @@ func TestCipherSuites(t *testing.T) {
 	t.Run("Cipher non-match", func(t *testing.T) {
 
 		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
-			CipherSuites:       getCipherAliases([]string{"TLS_RSA_WITH_AES_256_CBC_SHA"}), // not matching ciphers
+			CipherSuites:       getCipherAliases([]string{"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"}), // not matching ciphers
 			InsecureSkipVerify: true,
 			MaxVersion:         tls.VersionTLS12,
 		}}}
 
-		_, _ = ts.Run(t, test.TestCase{Client: client, Path: "/", ErrorMatch: "tls: handshake failure"})
+		_, _ = ts.Run(t, test.TestCase{Client: client, Path: "/", ErrorMatch: noCertAnnounceErr})
 	})
 }
 
@@ -1538,6 +1986,8 @@ func TestClientCertificates_WithProtocolTLS(t *testing.T) {
 	ts := StartTest(func(globalConf *config.Config) {
 		globalConf.HttpServerOptions.UseSSL = false
 		globalConf.HttpServerOptions.SSLCertificates = []string{serverCertID}
+		globalConf.ProxySSLMaxVersion = tls.VersionTLS12
+		globalConf.HttpServerOptions.MaxVersion = tls.VersionTLS12
 	})
 	defer ts.Close()
 
@@ -1570,7 +2020,7 @@ func TestClientCertificates_WithProtocolTLS(t *testing.T) {
 	// client
 	t.Run("bad certificate", func(t *testing.T) {
 		_, err := tls.Dial("tcp", apiAddr, mTLSConfig)
-		assert.ErrorContains(t, err, badcertErr)
+		assert.ErrorContains(t, err, noCertAnnounceErr)
 	})
 
 	t.Run("correct certificate", func(t *testing.T) {
@@ -1601,6 +2051,8 @@ func TestStaticMTLSAPI(t *testing.T) {
 			globalConf.HttpServerOptions.SSLInsecureSkipVerify = true
 			globalConf.HttpServerOptions.SSLCertificates = []string{"default" + certID}
 			globalConf.SuppressRedisSignalReload = true
+			globalConf.ProxySSLMaxVersion = tls.VersionTLS12
+			globalConf.HttpServerOptions.MaxVersion = tls.VersionTLS12
 		}
 		ts := StartTest(conf)
 
@@ -1731,5 +2183,479 @@ func TestStaticMTLSAPI(t *testing.T) {
 			Path:      "/tyk/apis",
 			Code:      http.StatusOK,
 		})
+	})
+
+	t.Run("validate client cert against certificate authority", func(t *testing.T) {
+		rootCertPEM, rootKeyPEM, err := crypto.GenerateRootCertAndKey(t)
+		assert.NoError(t, err)
+
+		serverCertPEM, serverKeyPEM, err := crypto.GenerateServerCertAndKeyChain(t, rootCertPEM, rootKeyPEM)
+		assert.NoError(t, err)
+		combinedPEM := bytes.Join([][]byte{serverCertPEM.Bytes(), serverKeyPEM.Bytes()}, []byte("\n"))
+
+		certID, _, err := certs.GetCertIDAndChainPEM(combinedPEM, "")
+		assert.NoError(t, err)
+
+		conf := func(globalConf *config.Config) {
+			globalConf.Security.ControlAPIUseMutualTLS = false
+			globalConf.HttpServerOptions.UseSSL = true
+			globalConf.HttpServerOptions.SSLInsecureSkipVerify = false
+			globalConf.HttpServerOptions.SSLCertificates = []string{"default" + certID}
+			globalConf.SuppressRedisSignalReload = true
+		}
+		ts := StartTest(conf)
+		defer ts.Close()
+
+		certID, err = ts.Gw.CertificateManager.Add(combinedPEM, "default")
+		assert.NoError(t, err)
+		defer ts.Gw.CertificateManager.Delete(certID, "default")
+		ts.ReloadGatewayProxy()
+
+		clientCertPEM, clientKeyPEM, err := crypto.GenerateClientCertAndKeyChain(t, rootCertPEM, rootKeyPEM)
+		assert.NoError(t, err)
+
+		rootCertID, err := ts.Gw.CertificateManager.Add(rootCertPEM, "default")
+		assert.NoError(t, err)
+
+		clientCert, _ := tls.X509KeyPair(clientCertPEM.Bytes(), clientKeyPEM.Bytes())
+
+		ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+			spec.APIID = "apiID-1"
+			spec.UseMutualTLSAuth = true
+			spec.Proxy.ListenPath = "/static-mtls"
+			spec.ClientCertificates = []string{rootCertID}
+		})
+
+		t.Run("valid client", func(t *testing.T) {
+			validCertClient := GetTLSClient(&clientCert, rootCertPEM)
+			_, _ = ts.Run(t, test.TestCase{
+				Domain: "localhost",
+				Client: validCertClient,
+				Path:   "/static-mtls",
+				Code:   http.StatusOK,
+			})
+		})
+
+		t.Run("invalid client with self signed certificate", func(t *testing.T) {
+			_, _, _, invalidClientCert := crypto.GenCertificate(&x509.Certificate{}, false)
+			tlsConfig := GetTLSConfig(&invalidClientCert, nil)
+			tlsConfig.InsecureSkipVerify = false
+			transport := &http.Transport{TLSClientConfig: tlsConfig}
+
+			invalidClient := &http.Client{Transport: transport}
+			u, err := url.Parse(ts.URL)
+
+			req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://localhost:%s/static-mtls", u.Port()), nil)
+			assert.NoError(t, err)
+			_, err = invalidClient.Do(req)
+			assert.ErrorContains(t, err, "tls: failed to verify certificate: x509: certificate signed by unknown authority")
+		})
+
+	})
+
+	t.Run("certificate chain with CA extracted properly for mTLS", func(t *testing.T) {
+		rootCertPEM, rootKeyPEM, err := crypto.GenerateRootCertAndKey(t)
+		assert.NoError(t, err)
+
+		serverCertPEM, serverKeyPEM, err := crypto.GenerateServerCertAndKeyChain(t, rootCertPEM, rootKeyPEM)
+		assert.NoError(t, err)
+		combinedServerPEM := bytes.Join([][]byte{serverCertPEM.Bytes(), serverKeyPEM.Bytes()}, []byte("\n"))
+
+		serverCertID, _, err := certs.GetCertIDAndChainPEM(combinedServerPEM, "")
+		assert.NoError(t, err)
+
+		conf := func(globalConf *config.Config) {
+			globalConf.Security.ControlAPIUseMutualTLS = false
+			globalConf.HttpServerOptions.UseSSL = true
+			globalConf.HttpServerOptions.SSLInsecureSkipVerify = false
+			globalConf.HttpServerOptions.SSLCertificates = []string{"default" + serverCertID}
+			globalConf.SuppressRedisSignalReload = true
+		}
+		ts := StartTest(conf)
+		defer ts.Close()
+
+		serverCertID, err = ts.Gw.CertificateManager.Add(combinedServerPEM, "default")
+		assert.NoError(t, err)
+		defer ts.Gw.CertificateManager.Delete(serverCertID, "default")
+		ts.ReloadGatewayProxy()
+
+		// Generate client certificate with full chain (leaf + CA)
+		clientCertChainPEM, clientKeyPEM, err := crypto.GenerateClientCertAndKeyChain(t, rootCertPEM, rootKeyPEM)
+		assert.NoError(t, err)
+
+		// Combine client cert chain with key for storage
+		combinedClientPEM := bytes.Join([][]byte{clientCertChainPEM.Bytes(), clientKeyPEM.Bytes()}, []byte("\n"))
+
+		// Add the client certificate chain to the certificate manager
+		// This chain includes both the leaf cert and the CA cert
+		clientChainCertID, err := ts.Gw.CertificateManager.Add(combinedClientPEM, "default")
+		assert.NoError(t, err)
+		defer ts.Gw.CertificateManager.Delete(clientChainCertID, "default")
+
+		// Load the client certificate to verify chain structure
+		clientCert, err := tls.X509KeyPair(clientCertChainPEM.Bytes(), clientKeyPEM.Bytes())
+		assert.NoError(t, err)
+
+		// Verify the chain has 2 certificates: [0] = leaf, [1] = CA
+		assert.Equal(t, 2, len(clientCert.Certificate), "Client cert should have chain with 2 certs")
+
+		// Verify index 0 is leaf (not CA)
+		leafCert, err := x509.ParseCertificate(clientCert.Certificate[0])
+		assert.NoError(t, err)
+		assert.False(t, leafCert.IsCA, "Certificate at index 0 should be leaf (not CA)")
+
+		// Verify index 1 is CA
+		caCert, err := x509.ParseCertificate(clientCert.Certificate[1])
+		assert.NoError(t, err)
+		assert.True(t, caCert.IsCA, "Certificate at index 1 should be CA")
+
+		// Configure API to use mTLS with the client certificate chain
+		// The critical part: we're passing the chain cert ID which contains both leaf and CA
+		ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+			spec.APIID = "apiID-mtls-chain-test"
+			spec.UseMutualTLSAuth = true
+			spec.Proxy.ListenPath = "/mtls-chain-test"
+			// Using the chain cert ID - the fix should extract only the CA cert
+			spec.ClientCertificates = []string{clientChainCertID}
+		})
+
+		t.Run("client with certificate chain can connect", func(t *testing.T) {
+			// Create a client with the certificate chain
+			validCertClient := GetTLSClient(&clientCert, rootCertPEM)
+
+			// This should succeed because AddCACertificatesFromChainToPool
+			// properly extracts the CA from the chain
+			_, _ = ts.Run(t, test.TestCase{
+				Domain: "localhost",
+				Client: validCertClient,
+				Path:   "/mtls-chain-test",
+				Code:   http.StatusOK,
+			})
+		})
+
+		t.Run("client without proper CA fails", func(t *testing.T) {
+			// Generate a different client cert with a different CA
+			differentRootCertPEM, differentRootKeyPEM, err := crypto.GenerateRootCertAndKey(t)
+			assert.NoError(t, err)
+
+			differentClientCertPEM, differentClientKeyPEM, err := crypto.GenerateClientCertAndKeyChain(t, differentRootCertPEM, differentRootKeyPEM)
+			assert.NoError(t, err)
+
+			differentClientCert, err := tls.X509KeyPair(differentClientCertPEM.Bytes(), differentClientKeyPEM.Bytes())
+			assert.NoError(t, err)
+
+			tlsConfig := GetTLSConfig(&differentClientCert, nil)
+			tlsConfig.InsecureSkipVerify = false
+			transport := &http.Transport{TLSClientConfig: tlsConfig}
+
+			invalidClient := &http.Client{Transport: transport}
+			u, err := url.Parse(ts.URL)
+			assert.NoError(t, err)
+
+			req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://localhost:%s/mtls-chain-test", u.Port()), nil)
+			assert.NoError(t, err)
+
+			_, err = invalidClient.Do(req)
+			// Should fail because the client cert is signed by a different CA
+			assert.ErrorContains(t, err, "tls: failed to verify certificate")
+		})
+	})
+}
+
+func TestUpstreamMutualTLS_GwCommunication(t *testing.T) {
+	// https://tyktech.atlassian.net/browse/TT-13912
+
+	mtlsCerts := newCertSet(t)
+
+	upstream := httptest.NewServer(httpbin.New())
+	defer upstream.Close()
+
+	combinedClientPEM := append(mtlsCerts.clientCert, []byte("\n")...)
+	combinedClientPEM = append(combinedClientPEM, mtlsCerts.clientKey...)
+
+	gwA := StartTest(func(cnf *config.Config) {
+		cnf.HttpServerOptions.UseSSL = true
+		cnf.HttpServerOptions.Certificates = []config.CertData{{
+			Name:     "localhost",
+			CertFile: mtlsCerts.saveTemp("server.crt", mtlsCerts.servCert),
+			KeyFile:  mtlsCerts.saveTemp("server.key", mtlsCerts.servKey),
+		}}
+	})
+	defer gwA.Close()
+
+	clientCertIDA, err := gwA.Gw.CertificateManager.GetId(combinedClientPEM)
+	require.NoError(t, err)
+
+	gwA.Gw.CertificateManager.Delete(clientCertIDA, "")
+	_, err = gwA.Gw.CertificateManager.Add(combinedClientPEM, "")
+	require.NoError(t, err)
+	defer gwA.Gw.CertificateManager.Delete(clientCertIDA, "")
+
+	gwA.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.Proxy.ListenPath = "/api-a/"
+		spec.Proxy.StripListenPath = true
+		spec.Proxy.TargetURL = upstream.URL
+		spec.UseMutualTLSAuth = true
+		spec.ClientCertificates = []string{clientCertIDA}
+	})
+
+	clientCert, err := tls.X509KeyPair(mtlsCerts.clientCert, mtlsCerts.clientKey)
+	require.NoError(t, err)
+	clientCert.Leaf, err = x509.ParseCertificate(clientCert.Certificate[0])
+	require.NoError(t, err)
+
+	caCertPool := x509.NewCertPool()
+	caCertPool.AppendCertsFromPEM(mtlsCerts.ca)
+
+	clientA := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				Certificates:       []tls.Certificate{clientCert},
+				RootCAs:            caCertPool,
+				InsecureSkipVerify: true,
+				GetClientCertificate: func(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					return &clientCert, nil
+				},
+			},
+		},
+	}
+
+	_, _ = gwA.Run(t, test.TestCase{
+		Path:   "/api-a/uuid",
+		Client: clientA,
+		Code:   http.StatusOK,
+	})
+
+	gwB := StartTest(func(cnf *config.Config) {
+		cnf.HttpServerOptions.UseSSL = true
+		cnf.HttpServerOptions.Certificates = []config.CertData{{
+			Name:     "localhost",
+			CertFile: mtlsCerts.saveTemp("serverB.crt", mtlsCerts.servCert),
+			KeyFile:  mtlsCerts.saveTemp("serverB.key", mtlsCerts.servKey),
+		}}
+		cnf.ProxySSLInsecureSkipVerify = true
+	})
+	defer gwB.Close()
+
+	clientCertIDB, err := gwB.Gw.CertificateManager.GetId(combinedClientPEM)
+	require.NoError(t, err)
+	gwB.Gw.CertificateManager.Delete(clientCertIDB, "")
+	_, err = gwB.Gw.CertificateManager.Add(combinedClientPEM, "")
+	require.NoError(t, err)
+	defer gwB.Gw.CertificateManager.Delete(clientCertIDB, "")
+
+	gwB.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.Proxy.ListenPath = "/api-b/"
+		spec.Proxy.StripListenPath = true
+		spec.Proxy.TargetURL = gwA.URL + "/api-a"
+		spec.UpstreamCertificates = map[string]string{
+			"*": clientCertIDB,
+		}
+	})
+
+	clientB := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+			},
+		},
+	}
+
+	_, _ = gwB.Run(t, test.TestCase{
+		Path:   "/api-b/uuid",
+		Client: clientB,
+		Code:   http.StatusOK,
+	})
+}
+
+type certSet struct {
+	t                                            testing.TB
+	ca, servCert, servKey, clientCert, clientKey []byte
+	tmpDir                                       string
+}
+
+func (c *certSet) saveTemp(name string, data []byte) string {
+	path := filepath.Join(c.tmpDir, name)
+	err := os.WriteFile(path, data, 0644)
+	require.NoError(c.t, err)
+	return path
+}
+
+func newCertSet(tb testing.TB) certSet {
+	tb.Helper()
+
+	dir, err := os.MkdirTemp("", "certs")
+	require.NoError(tb, err)
+
+	tb.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+	})
+
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(tb, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test CA"},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+
+	caDer, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(tb, err)
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDer})
+
+	servKeyPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(tb, err)
+	servTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now(),
+		NotAfter:     time.Now().Add(time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+
+	servDer, err := x509.CreateCertificate(rand.Reader, servTmpl, caTmpl, &servKeyPriv.PublicKey, caKey)
+	require.NoError(tb, err)
+	servCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: servDer})
+	servKey := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(servKeyPriv)})
+
+	clientKeyPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(tb, err)
+	clientTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "client-a"},
+		NotBefore:    time.Now(),
+		NotAfter:     time.Now().Add(time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+
+	clientDer, err := x509.CreateCertificate(rand.Reader, clientTmpl, caTmpl, &clientKeyPriv.PublicKey, caKey)
+	require.NoError(tb, err)
+	clientCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientDer})
+	clientKey := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(clientKeyPriv)})
+
+	return certSet{
+		t:          tb,
+		tmpDir:     dir,
+		ca:         ca,
+		clientCert: clientCert,
+		clientKey:  clientKey,
+		servCert:   servCert,
+		servKey:    servKey,
+	}
+}
+
+// TestCertificateListing_RepeatedCalls covers GET /tyk/certs on a control
+// plane (non-RPC) gateway: repeated calls return the same list, adds and
+// deletes are visible in the next call, and an empty result is [] not null.
+func TestCertificateListing_RepeatedCalls(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	const org = "acorg"
+
+	list := func(path string) []string {
+		t.Helper()
+		resp, err := ts.Run(t, test.TestCase{Path: path, AdminAuth: true, Code: http.StatusOK})
+		require.NoError(t, err)
+		var body struct {
+			Certs []string `json:"certs"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		require.NotNil(t, body.Certs, "certs must be a JSON array, not null")
+		sort.Strings(body.Certs)
+		return body.Certs
+	}
+	same := func(path string, n int) []string {
+		t.Helper()
+		first := list(path)
+		for i := 1; i < n; i++ {
+			assert.Equal(t, first, list(path), "%s call %d", path, i+1)
+		}
+		return first
+	}
+	add := func(cn, orgID string) string {
+		t.Helper()
+		pemData, _, _, _ := crypto.GenCertificate(&x509.Certificate{Subject: pkix.Name{CommonName: cn}}, false)
+		path := "/tyk/certs"
+		if orgID != "" {
+			path += "?org_id=" + orgID
+		}
+		resp, err := ts.Run(t, test.TestCase{Method: http.MethodPost, Path: path, Data: string(pemData), AdminAuth: true, Code: http.StatusOK})
+		require.NoError(t, err)
+		var body struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		return body.ID
+	}
+	del := func(id string) {
+		t.Helper()
+		_, err := ts.Run(t, test.TestCase{Method: http.MethodDelete, Path: "/tyk/certs/" + id, AdminAuth: true, Code: http.StatusOK})
+		require.NoError(t, err)
+	}
+
+	// Start from a gateway with no certificates.
+	for _, id := range ts.Gw.CertificateManager.ListAllIds("") {
+		del(id)
+	}
+
+	t.Run("empty gateway returns an empty array", func(t *testing.T) {
+		for i := 0; i < 3; i++ {
+			_, _ = ts.Run(t,
+				test.TestCase{Path: "/tyk/certs", AdminAuth: true, Code: 200, BodyMatch: `^{"certs":\[\]}`},
+				test.TestCase{Path: "/tyk/certs?org_id=" + org, AdminAuth: true, Code: 200, BodyMatch: `^{"certs":\[\]}`},
+			)
+		}
+	})
+
+	orgCert := add("org-cert", org)
+	noOrgCert := add("no-org-cert", "")
+
+	t.Run("repeated calls without org_id return the same list", func(t *testing.T) {
+		got := same("/tyk/certs", 5)
+		assert.ElementsMatch(t, []string{orgCert, noOrgCert}, got)
+	})
+
+	t.Run("repeated calls with org_id return the same list", func(t *testing.T) {
+		got := same("/tyk/certs?org_id="+org, 5)
+		assert.Equal(t, []string{orgCert}, got)
+	})
+
+	t.Run("added certificate is listed in the next call", func(t *testing.T) {
+		second := add("org-cert-2", org)
+		assert.ElementsMatch(t, []string{orgCert, second}, list("/tyk/certs?org_id="+org))
+		assert.Contains(t, list("/tyk/certs"), second)
+		del(second)
+	})
+
+	t.Run("deleted certificate is omitted from the next call", func(t *testing.T) {
+		del(orgCert)
+		assert.Empty(t, list("/tyk/certs?org_id="+org))
+		assert.NotContains(t, list("/tyk/certs"), orgCert)
+
+		del(noOrgCert)
+		assert.Empty(t, list("/tyk/certs"))
+	})
+
+	t.Run("adding after the org's last certificate was deleted", func(t *testing.T) {
+		again := add("org-cert-3", org)
+		same("/tyk/certs?org_id="+org, 3)
+		assert.Equal(t, []string{again}, list("/tyk/certs?org_id="+org))
+		del(again)
+	})
+
+	t.Run("detailed mode", func(t *testing.T) {
+		id := add("detailed", org)
+		for i := 0; i < 3; i++ {
+			_, _ = ts.Run(t, test.TestCase{Path: "/tyk/certs?mode=detailed&org_id=" + org, AdminAuth: true, Code: 200, BodyMatch: id})
+		}
+		del(id)
+		_, _ = ts.Run(t, test.TestCase{Path: "/tyk/certs?mode=detailed&org_id=" + org, AdminAuth: true, Code: 200, BodyMatch: `^{"certs":\[\]}`})
 	})
 }

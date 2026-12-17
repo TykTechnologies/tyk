@@ -2,19 +2,28 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
+	"time"
 
-	"github.com/TykTechnologies/graphql-go-tools/pkg/graphql"
-	"github.com/TykTechnologies/tyk-pump/analytics"
-	"github.com/TykTechnologies/tyk/test"
-
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/TykTechnologies/graphql-go-tools/pkg/engine/datasource/httpclient"
+	"github.com/TykTechnologies/graphql-go-tools/pkg/graphql"
+
+	"github.com/TykTechnologies/tyk-pump/analytics"
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/config"
 	ctxpkg "github.com/TykTechnologies/tyk/ctx"
-	"github.com/TykTechnologies/tyk/user"
+	"github.com/TykTechnologies/tyk/internal/httpctx"
+	"github.com/TykTechnologies/tyk/internal/mcp"
+	"github.com/TykTechnologies/tyk/test"
 )
 
 type bindContextFunc = func(context.Context) context.Context
@@ -40,80 +49,9 @@ func testAPISpec(binding bindAPIDefFunc) *APISpec {
 	return spec
 }
 
-func TestRecordDetail(t *testing.T) {
-	testcases := []struct {
-		title   string
-		spec    *APISpec
-		binding bindContextFunc
-		expect  bool
-	}{
-		{
-			title:  "empty session",
-			spec:   testAPISpec(nil),
-			expect: false,
-		},
-		{
-			title: "empty session, enabled analytics",
-			spec: testAPISpec(func(spec *APISpec) {
-				spec.EnableDetailedRecording = true
-			}),
-			expect: true,
-		},
-		{
-			title: "empty session, enabled config",
-			spec: testAPISpec(func(spec *APISpec) {
-				spec.GlobalConfig.EnforceOrgDataDetailLogging = false
-				spec.GlobalConfig.AnalyticsConfig.EnableDetailedRecording = true
-			}),
-			expect: true,
-		},
-		{
-			title: "normal session",
-			spec:  testAPISpec(nil),
-			// attach user session
-			binding: func(ctx context.Context) context.Context {
-				session := &user.SessionState{
-					EnableDetailedRecording: true,
-				}
-				return context.WithValue(ctx, ctxpkg.SessionData, session)
-			},
-			expect: true,
-		},
-		{
-			title: "org empty session",
-			spec: testAPISpec(func(spec *APISpec) {
-				spec.GlobalConfig.EnforceOrgDataDetailLogging = true
-			}),
-			expect: false,
-		},
-		{
-			title: "org session",
-			spec: testAPISpec(func(spec *APISpec) {
-				spec.GlobalConfig.EnforceOrgDataDetailLogging = true
-			}),
-			// attach user session
-			binding: func(ctx context.Context) context.Context {
-				session := &user.SessionState{
-					EnableDetailedRecording: true,
-				}
-				return context.WithValue(ctx, ctxpkg.OrgSessionContext, session)
-			},
-			expect: true,
-		},
-	}
-
-	for _, tc := range testcases {
-		t.Run(tc.title, func(t *testing.T) {
-			req := testRequestWithContext(tc.binding)
-			got := recordDetail(req, tc.spec)
-			assert.Equal(t, tc.expect, got)
-		})
-	}
-}
-
 func TestAnalyticRecord_GraphStats(t *testing.T) {
 
-	apiDef := BuildAPI(func(spec *APISpec) {
+	generateApiDefinition := func(spec *APISpec) {
 		spec.Name = "graphql API"
 		spec.APIID = "graphql-api"
 		spec.Proxy.TargetURL = testGraphQLProxyUpstream
@@ -124,7 +62,7 @@ func TestAnalyticRecord_GraphStats(t *testing.T) {
 			Version:       apidef.GraphQLConfigVersion2,
 			Schema:        gqlProxyUpstreamSchema,
 		}
-	})[0]
+	}
 
 	testCases := []struct {
 		name      string
@@ -132,6 +70,7 @@ func TestAnalyticRecord_GraphStats(t *testing.T) {
 		request   graphql.Request
 		checkFunc func(*testing.T, *analytics.AnalyticsRecord)
 		reloadAPI func(*APISpec)
+		headers   map[string]string
 	}{
 		{
 			name: "successfully generate stats",
@@ -140,6 +79,7 @@ func TestAnalyticRecord_GraphStats(t *testing.T) {
 				Query: `{ hello(name: "World") httpMethod }`,
 			},
 			checkFunc: func(t *testing.T, record *analytics.AnalyticsRecord) {
+				t.Helper()
 				assert.True(t, record.GraphQLStats.IsGraphQL)
 				assert.False(t, record.GraphQLStats.HasErrors)
 				assert.ElementsMatch(t, []string{"hello", "httpMethod"}, record.GraphQLStats.RootFields)
@@ -155,6 +95,7 @@ func TestAnalyticRecord_GraphStats(t *testing.T) {
 				Variables: []byte(`{"in":"hello"}`),
 			},
 			checkFunc: func(t *testing.T, record *analytics.AnalyticsRecord) {
+				t.Helper()
 				assert.True(t, record.GraphQLStats.IsGraphQL)
 				assert.False(t, record.GraphQLStats.HasErrors)
 				assert.ElementsMatch(t, []string{"httpMethod", "hello"}, record.GraphQLStats.RootFields)
@@ -175,6 +116,7 @@ func TestAnalyticRecord_GraphStats(t *testing.T) {
 				spec.EnableDetailedRecording = true
 			},
 			checkFunc: func(t *testing.T, record *analytics.AnalyticsRecord) {
+				t.Helper()
 				assert.True(t, record.GraphQLStats.IsGraphQL)
 				assert.True(t, record.GraphQLStats.HasErrors)
 				assert.ElementsMatch(t, []string{"hello", "httpMethod"}, record.GraphQLStats.RootFields)
@@ -197,6 +139,7 @@ func TestAnalyticRecord_GraphStats(t *testing.T) {
 				spec.Proxy.TargetURL = testGraphQLProxyUpstreamError
 			},
 			checkFunc: func(t *testing.T, record *analytics.AnalyticsRecord) {
+				t.Helper()
 				assert.True(t, record.GraphQLStats.IsGraphQL)
 				assert.True(t, record.GraphQLStats.HasErrors)
 				assert.ElementsMatch(t, []string{"hello", "httpMethod"}, record.GraphQLStats.RootFields)
@@ -208,11 +151,29 @@ func TestAnalyticRecord_GraphStats(t *testing.T) {
 				}, record.GraphQLStats.Errors)
 			},
 		},
+		{
+			name: "successfully generate stats for compressed request body",
+			code: http.StatusOK,
+			request: graphql.Request{
+				Query: `{ hello(name: "World") httpMethod }`,
+			},
+			headers: map[string]string{
+				httpclient.AcceptEncodingHeader: "gzip",
+			},
+			checkFunc: func(t *testing.T, record *analytics.AnalyticsRecord) {
+				t.Helper()
+				assert.True(t, record.GraphQLStats.IsGraphQL)
+				assert.False(t, record.GraphQLStats.HasErrors)
+				assert.ElementsMatch(t, []string{"hello", "httpMethod"}, record.GraphQLStats.RootFields)
+				assert.Equal(t, map[string][]string{}, record.GraphQLStats.Types)
+				assert.Equal(t, analytics.OperationQuery, record.GraphQLStats.OperationType)
+			},
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			spec := apiDef
+			spec := BuildAPI(generateApiDefinition)[0]
 			if tc.reloadAPI != nil {
 				tc.reloadAPI(spec)
 			}
@@ -224,10 +185,17 @@ func TestAnalyticRecord_GraphStats(t *testing.T) {
 			ts.Gw.Analytics.mockRecordHit = func(record *analytics.AnalyticsRecord) {
 				tc.checkFunc(t, record)
 			}
+			var headers = map[string]string{
+				httpclient.AcceptEncodingHeader: "",
+			}
+			if tc.headers != nil {
+				headers = tc.headers
+			}
 			_, err := ts.Run(t, test.TestCase{
-				Data:   tc.request,
-				Method: http.MethodPost,
-				Code:   tc.code,
+				Data:    tc.request,
+				Method:  http.MethodPost,
+				Code:    tc.code,
+				Headers: headers,
 			})
 			assert.NoError(t, err)
 		})
@@ -316,4 +284,364 @@ func TestAnalyticsIgnoreSubgraph(t *testing.T) {
 		},
 	)
 	assert.NoError(t, err)
+}
+
+func TestSuccessHandler_addTraceIDTag(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	s := &SuccessHandler{
+		BaseMiddleware: &BaseMiddleware{Gw: ts.Gw},
+	}
+
+	makeCtxWithTrace := func(hex string) context.Context {
+		tid, err := trace.TraceIDFromHex(hex)
+		if err != nil {
+			t.Fatalf("invalid trace id: %v", err)
+		}
+		sc := trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    tid,
+			TraceFlags: trace.FlagsSampled,
+		})
+		return trace.ContextWithSpanContext(context.Background(), sc)
+	}
+
+	tests := map[string]struct {
+		enableOTel bool
+		ctx        context.Context
+		in         []string
+		want       []string
+	}{
+		"enabled_with_trace_appends": {
+			enableOTel: true,
+			ctx:        makeCtxWithTrace("0123456789abcdef0123456789abcdef"),
+			in:         []string{"a", "b"},
+			want:       []string{"a", "b", traceTagPrefix + "0123456789abcdef0123456789abcdef"},
+		},
+		"enabled_without_trace_noop": {
+			enableOTel: true,
+			ctx:        context.Background(),
+			in:         []string{"x"},
+			want:       []string{"x"},
+		},
+		"disabled_with_trace_noop": {
+			enableOTel: false,
+			ctx:        makeCtxWithTrace("ffffffffffffffffffffffffffffffff"),
+			in:         []string{},
+			want:       []string{},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := ts.Gw.GetConfig()
+			cfg.OpenTelemetry.Enabled = tc.enableOTel
+			ts.Gw.SetConfig(cfg)
+
+			tags := make([]string, 0, len(tc.in))
+			tags = append(tags, tc.in...)
+
+			tags = s.addTraceIDTag(tc.ctx, tags)
+
+			want := tc.want
+			if want == nil {
+				want = []string{}
+			}
+
+			if diff := cmp.Diff(tags, want); diff != "" {
+				t.Fatalf("tags mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRecordMCPDetails(t *testing.T) {
+	t.Run("populates MCPStats from context values", func(t *testing.T) {
+		req, err := http.NewRequestWithContext(context.Background(), "POST", "/mcp", nil)
+		assert.NoError(t, err)
+		ctxSetMCPMethod(req, "tools/call")
+		ctxSetMCPPrimitiveType(req, "tool")
+		ctxSetMCPPrimitiveName(req, "my_tool")
+		httpctx.SetMCPProtocolContext(req, mcp.NewProtocolContext("2026-07-28", "", &mcp.RequestEnvelope{Method: "tools/call"}, nil))
+		ctxSetJSONRPCErrorCode(req, -33002)
+
+		var rec analytics.AnalyticsRecord
+		recordMCPDetails(&rec, req)
+
+		assert.True(t, rec.MCPStats.IsMCP)
+		assert.Equal(t, "tools/call", rec.MCPStats.JSONRPCMethod)
+		assert.Equal(t, "tool", rec.MCPStats.PrimitiveType)
+		assert.Equal(t, "my_tool", rec.MCPStats.PrimitiveName)
+		assert.Equal(t, "2026-07-28", rec.MCPStats.EffectiveProtocolVersion)
+		assert.Equal(t, "2026-07-28", rec.MCPStats.DeclaredProtocolVersion)
+		assert.Equal(t, "header", rec.MCPStats.ProtocolVersionSource)
+		assert.EqualValues(t, -33002, rec.MCPStats.JSONRPCErrorCode)
+	})
+
+	t.Run("list operation has empty PrimitiveType and PrimitiveName", func(t *testing.T) {
+		req, err := http.NewRequestWithContext(context.Background(), "POST", "/mcp", nil)
+		assert.NoError(t, err)
+		ctxSetMCPMethod(req, "tools/list")
+
+		var rec analytics.AnalyticsRecord
+		recordMCPDetails(&rec, req)
+
+		assert.True(t, rec.MCPStats.IsMCP)
+		assert.Equal(t, "tools/list", rec.MCPStats.JSONRPCMethod)
+		assert.Empty(t, rec.MCPStats.PrimitiveType)
+		assert.Empty(t, rec.MCPStats.PrimitiveName)
+	})
+
+	t.Run("initialize has empty PrimitiveType and PrimitiveName", func(t *testing.T) {
+		req, err := http.NewRequestWithContext(context.Background(), "POST", "/mcp", nil)
+		assert.NoError(t, err)
+		ctxSetMCPMethod(req, "initialize")
+
+		var rec analytics.AnalyticsRecord
+		recordMCPDetails(&rec, req)
+
+		assert.True(t, rec.MCPStats.IsMCP)
+		assert.Equal(t, "initialize", rec.MCPStats.JSONRPCMethod)
+		assert.Empty(t, rec.MCPStats.PrimitiveType)
+		assert.Empty(t, rec.MCPStats.PrimitiveName)
+	})
+
+	t.Run("no MCP context still tags record as MCP", func(t *testing.T) {
+		req, err := http.NewRequestWithContext(context.Background(), "GET", "/api/users", nil)
+		assert.NoError(t, err)
+
+		original := analytics.AnalyticsRecord{
+			APIID:        "rest-api",
+			Path:         "/api/users",
+			ResponseCode: 200,
+		}
+		rec := original
+		recordMCPDetails(&rec, req)
+
+		assert.True(t, rec.MCPStats.IsMCP)
+		assert.Equal(t, original.Path, rec.Path)
+		assert.Equal(t, original.APIID, rec.APIID)
+		assert.Equal(t, original.ResponseCode, rec.ResponseCode)
+		assert.Empty(t, rec.MCPStats.JSONRPCMethod)
+		assert.Empty(t, rec.MCPStats.PrimitiveType)
+		assert.Empty(t, rec.MCPStats.PrimitiveName)
+	})
+}
+
+func TestSuccessHandler_classifyUpstreamError(t *testing.T) {
+	tests := []struct {
+		name           string
+		statusCode     int
+		urlHost        string
+		specTargetHost string
+		wantClassified bool
+		wantTarget     string
+	}{
+		{
+			name:           "500 Internal Server Error with URL host",
+			statusCode:     500,
+			urlHost:        "api.example.com",
+			specTargetHost: "",
+			wantClassified: true,
+			wantTarget:     "api.example.com",
+		},
+		{
+			name:           "502 Bad Gateway with URL host",
+			statusCode:     502,
+			urlHost:        "backend.example.com",
+			specTargetHost: "",
+			wantClassified: true,
+			wantTarget:     "backend.example.com",
+		},
+		{
+			name:           "503 Service Unavailable with URL host",
+			statusCode:     503,
+			urlHost:        "service.example.com",
+			specTargetHost: "",
+			wantClassified: true,
+			wantTarget:     "service.example.com",
+		},
+		{
+			name:           "504 Gateway Timeout with URL host",
+			statusCode:     504,
+			urlHost:        "upstream.example.com",
+			specTargetHost: "",
+			wantClassified: true,
+			wantTarget:     "upstream.example.com",
+		},
+		{
+			name:           "500 with empty URL host falls back to spec target",
+			statusCode:     500,
+			urlHost:        "",
+			specTargetHost: "fallback.example.com",
+			wantClassified: true,
+			wantTarget:     "fallback.example.com",
+		},
+		{
+			name:           "500 with empty URL host and no spec target",
+			statusCode:     500,
+			urlHost:        "",
+			specTargetHost: "",
+			wantClassified: true,
+			wantTarget:     "",
+		},
+		{
+			name:           "200 OK should not be classified",
+			statusCode:     200,
+			urlHost:        "api.example.com",
+			specTargetHost: "",
+			wantClassified: false,
+			wantTarget:     "",
+		},
+		{
+			name:           "201 Created should not be classified",
+			statusCode:     201,
+			urlHost:        "api.example.com",
+			specTargetHost: "",
+			wantClassified: false,
+			wantTarget:     "",
+		},
+		{
+			name:           "400 Bad Request should not be classified",
+			statusCode:     400,
+			urlHost:        "api.example.com",
+			specTargetHost: "",
+			wantClassified: false,
+			wantTarget:     "",
+		},
+		{
+			name:           "404 Not Found should not be classified",
+			statusCode:     404,
+			urlHost:        "api.example.com",
+			specTargetHost: "",
+			wantClassified: false,
+			wantTarget:     "",
+		},
+		{
+			name:           "499 (boundary) should not be classified",
+			statusCode:     499,
+			urlHost:        "api.example.com",
+			specTargetHost: "",
+			wantClassified: false,
+			wantTarget:     "",
+		},
+		{
+			name:           "599 (max 5xx) should be classified",
+			statusCode:     599,
+			urlHost:        "api.example.com",
+			specTargetHost: "",
+			wantClassified: true,
+			wantTarget:     "api.example.com",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Create request with URL
+			req, err := http.NewRequest("GET", "/test", nil)
+			assert.NoError(t, err)
+
+			req.URL.Host = tc.urlHost
+
+			// Create spec with optional target
+			spec := &APISpec{
+				APIDefinition: &apidef.APIDefinition{},
+			}
+			if tc.specTargetHost != "" {
+				spec.target = &url.URL{Host: tc.specTargetHost}
+			}
+
+			// Create handler
+			handler := &SuccessHandler{
+				BaseMiddleware: &BaseMiddleware{
+					Spec: spec,
+				},
+			}
+
+			// Call the method
+			handler.classifyUpstreamError(req, tc.statusCode)
+
+			// Verify the result
+			errClass := ctxpkg.GetErrorClassification(req)
+
+			if tc.wantClassified {
+				assert.NotNil(t, errClass, "expected error classification to be set")
+				if errClass != nil {
+					assert.Equal(t, tc.wantTarget, errClass.Target, "target mismatch")
+				}
+			} else {
+				assert.Nil(t, errClass, "expected no error classification")
+			}
+		})
+	}
+}
+
+type mockReturningHttpHandler struct {
+	serveHTTPCalled         bool
+	serveHTTPForCacheCalled bool
+}
+
+func (m *mockReturningHttpHandler) ServeHTTP(_ http.ResponseWriter, _ *http.Request) ProxyResponse {
+	m.serveHTTPCalled = true
+	return ProxyResponse{}
+}
+
+func (m *mockReturningHttpHandler) ServeHTTPForCache(_ http.ResponseWriter, _ *http.Request) ProxyResponse {
+	m.serveHTTPForCacheCalled = true
+	return ProxyResponse{}
+}
+
+func (m *mockReturningHttpHandler) CopyResponse(_ io.Writer, _ io.Reader, _ time.Duration) error {
+	return nil
+}
+
+func TestSuccessHandler_ServeHTTP_Branching(t *testing.T) {
+	tests := []struct {
+		name                    string
+		graphqlEnabled          bool
+		expectServeHTTP         bool
+		expectServeHTTPForCache bool
+	}{
+		{
+			name:                    "GraphQL disabled calls ServeHTTP",
+			graphqlEnabled:          false,
+			expectServeHTTP:         true,
+			expectServeHTTPForCache: false,
+		},
+		{
+			name:                    "GraphQL enabled calls ServeHTTPForCache",
+			graphqlEnabled:          true,
+			expectServeHTTP:         false,
+			expectServeHTTPForCache: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockProxy := &mockReturningHttpHandler{}
+
+			spec := &APISpec{
+				APIDefinition: &apidef.APIDefinition{
+					GraphQL: apidef.GraphQLConfig{
+						Enabled: tt.graphqlEnabled,
+					},
+				},
+			}
+
+			handler := &SuccessHandler{
+				BaseMiddleware: &BaseMiddleware{
+					Spec:  spec,
+					Proxy: mockProxy,
+				},
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			assert.Equal(t, tt.expectServeHTTP, mockProxy.serveHTTPCalled)
+			assert.Equal(t, tt.expectServeHTTPForCache, mockProxy.serveHTTPForCacheCalled)
+		})
+	}
 }

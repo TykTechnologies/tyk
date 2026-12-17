@@ -74,21 +74,36 @@ func (g graphqlGoToolsV1) handleIntrospection(schema *graphql.Schema) (res *http
 
 func (g graphqlGoToolsV1) headerModifier(outreq *http.Request, additionalHeaders http.Header, variableReplacer TykVariableReplacer) postprocess.HeaderModifier {
 	return func(header http.Header) {
-		for key := range additionalHeaders {
+		for key, values := range additionalHeaders {
+			// Assigned rather than Set so that a header with more than one value keeps
+			// all of them: the connection key of a subscription is built from every
+			// value, see connectionKey in the graphql-go-tools subscription client.
+			// Set would collapse them to the first one. The key has to be canonicalised
+			// by hand because a direct map write does not do it, while the Get above
+			// does.
 			if header.Get(key) == "" {
-				header.Set(key, additionalHeaders.Get(key))
+				header[http.CanonicalHeaderKey(key)] = append([]string(nil), values...)
 			}
 		}
 
-		for key := range header {
-			val := variableReplacer(outreq, header.Get(key), false)
-			header.Set(key, val)
+		// A nil replacer means the caller wants the additional headers merged and nothing
+		// resolved. EngineV1 has no header modifier at all, so this only guards a
+		// partially injected EngineV2.
+		if variableReplacer == nil {
+			return
+		}
+		for key, values := range header {
+			replaced := make([]string, len(values))
+			for index, value := range values {
+				replaced[index] = variableReplacer(outreq, value, false)
+			}
+			header[key] = replaced
 		}
 	}
 }
 
-func (g graphqlGoToolsV1) returnErrorsFromUpstream(proxyOnlyCtx *GraphQLProxyOnlyContext, resultWriter *graphql.EngineResultWriter, seekReadCloser SeekReadCloserFunc) error {
-	body, err := seekReadCloser(proxyOnlyCtx.upstreamResponse.Body)
+func (g graphqlGoToolsV1) returnErrorsFromUpstream(proxyOnlyCtx *GraphQLProxyOnlyContextValues, resultWriter *graphql.EngineResultWriter, seekReadCloser SeekReadCloserFunc) error {
+	body, err := seekReadCloser(proxyOnlyCtx.getUpstreamResponse().Body)
 	if body == nil {
 		// Response body already read by graphql-go-tools, and it's not re-readable. Quit silently.
 		return nil
@@ -213,7 +228,7 @@ func (g *graphqlRequestProcessorV1) ProcessRequest(ctx context.Context, w http.R
 	}
 
 	if normalizationResult.Errors != nil && normalizationResult.Errors.Count() > 0 {
-		return writeGraphQLError(g.logger, w, normalizationResult.Errors)
+		return wrapGraphQLErrorAndLog(g.logger, normalizationResult.Errors)
 	}
 
 	validationResult, err := gqlRequest.ValidateForSchema(g.schema)
@@ -223,7 +238,7 @@ func (g *graphqlRequestProcessorV1) ProcessRequest(ctx context.Context, w http.R
 	}
 
 	if validationResult.Errors != nil && validationResult.Errors.Count() > 0 {
-		return writeGraphQLError(g.logger, w, validationResult.Errors)
+		return wrapGraphQLErrorAndLog(g.logger, validationResult.Errors)
 	}
 
 	inputValidationResult, err := gqlRequest.ValidateInput(g.schema)
@@ -232,7 +247,7 @@ func (g *graphqlRequestProcessorV1) ProcessRequest(ctx context.Context, w http.R
 		return ProxyingRequestFailedErr, http.StatusInternalServerError
 	}
 	if inputValidationResult.Errors != nil && inputValidationResult.Errors.Count() > 0 {
-		return writeGraphQLError(g.logger, w, inputValidationResult.Errors)
+		return wrapGraphQLErrorAndLog(g.logger, inputValidationResult.Errors)
 	}
 	return nil, http.StatusOK
 }
@@ -259,7 +274,7 @@ func (g *graphqlRequestProcessorWithOTelV1) ProcessRequest(ctx context.Context, 
 		g.logger.Error("error while normalizing GraphqlRequest", abstractlogger.Error(err))
 		var reqErr graphql.RequestErrors
 		if errors.As(err, &reqErr) {
-			return writeGraphQLError(g.logger, w, reqErr)
+			return wrapGraphQLErrorAndLog(g.logger, reqErr)
 		}
 		return ProxyingRequestFailedErr, http.StatusInternalServerError
 	}
@@ -270,7 +285,7 @@ func (g *graphqlRequestProcessorWithOTelV1) ProcessRequest(ctx context.Context, 
 		g.logger.Error("error while validating GraphQL request", abstractlogger.Error(err))
 		var reqErr graphql.RequestErrors
 		if errors.As(err, &reqErr) {
-			return writeGraphQLError(g.logger, w, reqErr)
+			return wrapGraphQLErrorAndLog(g.logger, reqErr)
 		}
 		return ProxyingRequestFailedErr, http.StatusInternalServerError
 	}
@@ -281,7 +296,7 @@ func (g *graphqlRequestProcessorWithOTelV1) ProcessRequest(ctx context.Context, 
 		g.logger.Error("error while validating variables for request", abstractlogger.Error(err))
 		var reqErr graphql.RequestErrors
 		if errors.As(err, &reqErr) {
-			return writeGraphQLError(g.logger, w, reqErr)
+			return wrapGraphQLErrorAndLog(g.logger, reqErr)
 		}
 		return ProxyingRequestFailedErr, http.StatusInternalServerError
 	}
@@ -458,7 +473,7 @@ func (g *granularAccessCheckerV1) validateFieldRestrictions(gqlRequest *graphql.
 	}
 
 	if !result.Valid || (result.Errors != nil && result.Errors.Count() > 0) {
-		return GraphQLGranularAccessResult{FailReason: GranularAccessFailReasonValidationError, ValidationError: result.Errors, writeErrorResponse: g.writeErrorResponse}
+		return GraphQLGranularAccessResult{FailReason: GranularAccessFailReasonValidationError, ValidationError: result.Errors}
 	}
 	return GraphQLGranularAccessResult{FailReason: GranularAccessFailReasonNone}
 }
@@ -474,10 +489,6 @@ func (g *granularAccessCheckerV1) convertGranularAccessTypeToGraphQLType(accessT
 	return types
 }
 
-func (g *granularAccessCheckerV1) writeErrorResponse(w io.Writer, providedErr error) (n int, err error) {
-	return graphql.RequestErrorsFromError(providedErr).WriteResponse(w)
-}
-
 type reverseProxyPreHandlerV1 struct {
 	ctxRetrieveGraphQLRequest ContextRetrieveRequestV1Func
 	apiDefinition             *apidef.APIDefinition
@@ -486,18 +497,18 @@ type reverseProxyPreHandlerV1 struct {
 }
 
 func (r *reverseProxyPreHandlerV1) PreHandle(params ReverseProxyParams) (reverseProxyType ReverseProxyType, err error) {
-	r.httpClient.Transport = NewGraphQLEngineTransport(
-		DetermineGraphQLEngineTransportType(r.apiDefinition),
-		params.RoundTripper,
-		r.newReusableBodyReadCloser,
-	)
+	// EngineV1 is the only engine that needs this. Its data sources drop the execution
+	// context, so the request scoped round tripper below never reaches them and a tyk://
+	// internal data source has nothing that can route it. See fallbackRoundTripper.
+	if transport, ok := r.httpClient.Transport.(*GraphQLEngineTransport); ok {
+		transport.setFallbackRoundTripper(params.RoundTripper)
+	}
+	requestContext := SetGraphQLEngineTransportContextValue(params.OutRequest.Context(), params.RoundTripper, params.HeadersConfig)
+	*params.OutRequest = *params.OutRequest.WithContext(requestContext)
 
 	switch {
 	case params.IsCORSPreflight:
-		if params.NeedsEngine {
-			err = errors.New("options passthrough not allowed")
-			return ReverseProxyTypeNone, err
-		}
+		return ReverseProxyTypePreFlight, nil
 	case params.IsWebSocketUpgrade:
 		if params.NeedsEngine {
 			return ReverseProxyTypeWebsocketUpgrade, nil

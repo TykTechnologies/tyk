@@ -7,7 +7,7 @@ import (
 	"github.com/TykTechnologies/exp/pkg/limiters"
 )
 
-func (l *Limiter) SlidingWindow(ctx context.Context, key string, rate float64, per float64) error {
+func (l *Limiter) SlidingWindow(ctx context.Context, key string, rate float64, per float64) (time.Duration, error) {
 	var (
 		storage limiters.SlidingWindowIncrementer
 
@@ -15,12 +15,10 @@ func (l *Limiter) SlidingWindow(ctx context.Context, key string, rate float64, p
 		ttl      = time.Duration(per * float64(time.Second))
 	)
 
-	rateLimitPrefix := Prefix(l.prefix, key)
-
 	if l.redis != nil {
-		storage = limiters.NewSlidingWindowRedis(l.redis, rateLimitPrefix)
+		storage = limiters.NewSlidingWindowRedis(l.redis, key)
 	} else {
-		storage = limiters.LocalSlidingWindow(rateLimitPrefix)
+		storage = limiters.LocalSlidingWindow(key)
 	}
 
 	// TODO: when doing rate sliding rate limits, the counts for two windows are
@@ -32,6 +30,5 @@ func (l *Limiter) SlidingWindow(ctx context.Context, key string, rate float64, p
 	limiter := limiters.NewSlidingWindow(capacity, ttl, storage, l.clock, 0)
 
 	// Rate limiter returns a zero duration and a possible ErrLimitExhausted when no tokens are available.
-	_, err := limiter.Limit(ctx)
-	return err
+	return limiter.Limit(ctx)
 }

@@ -2,53 +2,51 @@ package gateway
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	htmlTemplate "html/template"
+	htmltemplate "html/template"
 	"io/ioutil"
-	stdlog "log"
 	"log/syslog"
 	"net"
 	"net/http"
-	pprof_http "net/http/pprof"
+	pprofhttp "net/http/pprof"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
-
 	"sync/atomic"
-	textTemplate "text/template"
+	"syscall"
+	texttemplate "text/template"
 	"time"
 
-	"github.com/TykTechnologies/tyk/internal/crypto"
-	"github.com/TykTechnologies/tyk/internal/httputil"
-	"github.com/TykTechnologies/tyk/internal/otel"
-	"github.com/TykTechnologies/tyk/internal/scheduler"
-	"github.com/TykTechnologies/tyk/test"
-
-	logstashHook "github.com/bshuster-repo/logrus-logstash-hook"
-	"github.com/evalphobia/logrus_sentry"
-	graylogHook "github.com/gemnasium/logrus-graylog-hook"
+	logstashhook "github.com/bshuster-repo/logrus-logstash-hook"
+	"github.com/cenkalti/backoff/v4"
+	logrussentry "github.com/evalphobia/logrus_sentry"
+	grayloghook "github.com/gemnasium/logrus-graylog-hook"
 	"github.com/gorilla/mux"
 	"github.com/lonelycode/osin"
-	newrelic "github.com/newrelic/go-agent"
+	"github.com/rs/cors"
+	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
-	logrus_syslog "github.com/sirupsen/logrus/hooks/syslog"
-
-	"github.com/TykTechnologies/tyk/internal/uuid"
+	logrussyslog "github.com/sirupsen/logrus/hooks/syslog"
 
 	"github.com/TykTechnologies/again"
 	"github.com/TykTechnologies/drl"
 	gas "github.com/TykTechnologies/goautosocket"
 	"github.com/TykTechnologies/gorpc"
 	"github.com/TykTechnologies/goverify"
-	"github.com/TykTechnologies/tyk-pump/serializer"
+	"github.com/TykTechnologies/storage/kv/registry"
+	"github.com/TykTechnologies/storage/kv/resolver"
+	persistentmodel "github.com/TykTechnologies/storage/persistent/model"
 
+	"github.com/TykTechnologies/tyk-pump/serializer"
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/certs"
 	"github.com/TykTechnologies/tyk/checkup"
@@ -56,25 +54,43 @@ import (
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/dnscache"
 	"github.com/TykTechnologies/tyk/header"
-	logger "github.com/TykTechnologies/tyk/log"
+	"github.com/TykTechnologies/tyk/internal/cache"
+	"github.com/TykTechnologies/tyk/internal/compression"
+	"github.com/TykTechnologies/tyk/internal/crypto"
+	"github.com/TykTechnologies/tyk/internal/dnsdiscovery"
+	"github.com/TykTechnologies/tyk/internal/httputil"
+	"github.com/TykTechnologies/tyk/internal/mcp"
+	mcpaggregator "github.com/TykTechnologies/tyk/internal/mcp/aggregator"
+	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
+	"github.com/TykTechnologies/tyk/internal/model"
+	"github.com/TykTechnologies/tyk/internal/netutil"
+	"github.com/TykTechnologies/tyk/internal/otel"
+	"github.com/TykTechnologies/tyk/internal/rate"
+	"github.com/TykTechnologies/tyk/internal/scheduler"
+	"github.com/TykTechnologies/tyk/internal/service/newrelic"
+	"github.com/TykTechnologies/tyk/internal/uuid"
+	tyklog "github.com/TykTechnologies/tyk/log"
+	"github.com/TykTechnologies/tyk/pkg/osutil"
+	"github.com/TykTechnologies/tyk/pkg/validator"
 	"github.com/TykTechnologies/tyk/regexp"
+	"github.com/TykTechnologies/tyk/request"
 	"github.com/TykTechnologies/tyk/rpc"
 	"github.com/TykTechnologies/tyk/storage"
-	"github.com/TykTechnologies/tyk/storage/kv"
+	"github.com/TykTechnologies/tyk/tcp"
+	"github.com/TykTechnologies/tyk/test"
 	"github.com/TykTechnologies/tyk/trace"
 	"github.com/TykTechnologies/tyk/user"
-
-	"github.com/TykTechnologies/tyk/internal/cache"
 )
 
 var (
-	log       = logger.Get()
+	globalMu sync.Mutex
+
+	log = tyklog.Get()
+
 	mainLog   = log.WithField("prefix", "main")
 	pubSubLog = log.WithField("prefix", "pub-sub")
-	rawLog    = logger.GetRaw()
 
-	memProfFile         *os.File
-	NewRelicApplication newrelic.Application
+	memProfFile *os.File
 
 	// confPaths is the series of paths to try to use as config files. The
 	// first one to exist will be used. If none exists, a default config
@@ -90,12 +106,23 @@ var (
 	ErrSyncResourceNotKnown = errors.New("unknown resource to sync")
 )
 
-const appName = "tyk-gateway"
+const (
+	appName = "tyk-gateway"
+
+	// externalOAuthJWKCacheExpiration
+	externalOAuthJWKCacheExpiration = 240
+
+	// externalOAuthJWKCacheCleanupInterval
+	externalOAuthJWKCacheCleanupInterval = 30
+)
 
 type Gateway struct {
-	DefaultProxyMux *proxyMux
-	config          atomic.Value
-	configMu        sync.Mutex
+	DefaultProxyMux   *proxyMux
+	config            atomic.Value
+	configMu          sync.Mutex
+	configViewerCache *configViewerCache
+
+	kvResolvers []func() error
 
 	ctx context.Context
 
@@ -105,6 +132,10 @@ type Gateway struct {
 	drlOnce    sync.Once
 	DRLManager *drl.DRL
 	reloadMu   sync.Mutex
+
+	// Keyed by hostname, so query volume scales with upstreams, not APIs.
+	upstreamDNS   dnsdiscovery.Scheduler
+	upstreamConns upstreamConnRegistries
 
 	Analytics            RedisAnalyticsHandler
 	GlobalEventsJSVM     JSVM
@@ -116,11 +147,13 @@ type Gateway struct {
 	RPCListener          RPCStorageHandler
 	DashService          DashboardServiceSender
 	CertificateManager   certs.CertificateManager
-	GlobalHostChecker    HostCheckerManager
+	GlobalHostChecker    *HostCheckerManager
 	ConnectionWatcher    *httputil.ConnectionWatcher
 	HostCheckTicker      chan struct{}
 	HostCheckerClient    *http.Client
 	TracerProvider       otel.TracerProvider
+	MetricInstruments    *otel.MetricInstruments
+	NewRelicApplication  *newrelic.Application
 
 	keyGen DefaultKeyGenerator
 
@@ -133,6 +166,9 @@ type Gateway struct {
 	RPCCertCache cache.Repository
 	// key session memory cache
 	SessionCache cache.Repository
+	// OrgSessionCache holds organisation quota sessions apart from SessionCache,
+	// so an organisation ID presented as a token can never match one.
+	OrgSessionCache cache.Repository
 	// org session memory cache
 	ExpiryCache cache.Repository
 	// memory cache to store arbitrary items
@@ -148,22 +184,42 @@ type Gateway struct {
 	apiSpecs        []*APISpec
 	apisByID        map[string]*APISpec
 	apisHandlesByID *sync.Map
+	mcpPairingIndex pairing.Index
 
-	policiesMu   sync.RWMutex
-	policiesByID map[string]user.Policy
+	mcpAggregatorIndex mcpaggregator.Index
+	// mcpAggregatorWrites holds the MCP proxy definitions the Gateway API has
+	// written since the last reload, which mcpAggregatorIndex does not show yet.
+	mcpAggregatorWrites mcpAggregatorWrites
+	// apiDefinitionsReadAt is when the last reload started reading API
+	// definitions from the app path, in Unix nanoseconds; zero until then.
+	apiDefinitionsReadAt atomic.Int64
+	// mcpAggregatorWarnings throttles the aggregator warnings every
+	// tools/list would otherwise repeat.
+	mcpAggregatorWarnings mcpAggregatorWarningThrottle
+
+	// prmCache memoises upstream Protected Resource Metadata (RFC 9728) docs
+	// for MCP APIs running in mirror mode. Lazily initialised on first use.
+	prmCacheOnce sync.Once
+	prmCache     *mcp.PRMCache
+
+	policies *model.Policies
+
+	certUsageTracker *certUsageTracker
+	pendingCerts     sync.Map // certID -> struct{}, certs skipped due to tracker miss
 
 	dnsCacheManager dnscache.IDnsCacheManager
 
-	consulKVStore kv.Store
-	vaultKVStore  kv.Store
-
-	NotificationVerifier goverify.Verifier
+	// signatureVerifier is used to verify signatures with config.PublicKeyPath.
+	signatureVerifier atomic.Pointer[goverify.Verifier]
 
 	RedisPurgeOnce sync.Once
 	RpcPurgeOnce   sync.Once
 
 	// OnConnect this is a callback which is called whenever we transition redis Disconnected to connected
 	OnConnect func()
+
+	// shuttingDown tracks whether the gateway has received a termination signal and is initiating its graceful shutdown sequence.
+	shuttingDown atomic.Bool
 
 	// SessionID is the unique session id which is used while connecting to dashboard to prevent multiple node allocation.
 	SessionID string
@@ -174,6 +230,13 @@ type Gateway struct {
 	// reloadQueue is used by reloadURLStructure to queue a reload. It's not
 	// buffered, as reloadQueueLoop should pick these up immediately.
 	reloadQueue chan func()
+	// performedSuccessfulReload is used to know whether a successful reload happened
+	performedSuccessfulReload bool
+
+	// reloadRetryBackoff optionally returns a custom backoff strategy for
+	// DoReloadWithRetry. Production code leaves this nil (default exponential
+	// backoff is used). Tests set it to return a fast constant backoff.
+	reloadRetryBackoff func() backoff.BackOff
 
 	requeueLock sync.Mutex
 
@@ -188,27 +251,61 @@ type Gateway struct {
 	TestBundles  map[string]map[string]string
 	TestBundleMu sync.Mutex
 
-	templates    *htmlTemplate.Template
-	templatesRaw *textTemplate.Template
+	templates    *htmltemplate.Template
+	templatesRaw *texttemplate.Template
 
 	// RedisController keeps track of redis connection and singleton
 	StorageConnectionHandler *storage.ConnectionHandler
-	hostDetails              hostDetails
+	hostDetails              model.HostDetails
 
 	healthCheckInfo atomic.Value
 
 	dialCtxFn test.DialContext
-}
 
-type hostDetails struct {
-	Hostname string
-	PID      int
+	// jwkCache cache
+	jwkCache cache.Repository
+
+	// apiJWKCaches cache per api entity
+	apiJWKCaches sync.Map
+
+	// idpRegistry is the in-memory client-IdP registry, a sibling dataset of the
+	// API definitions consulted only as a last fallback in the JWT path.
+	idpRegistry *IdPRegistry
+
+	limitHeaderFactory rate.HeaderSenderFactory
+
+	BundleChecksumVerifier bundleChecksumVerifyFunction
+
+	validator validator.Validator
+
+	// compiledErrorOverrides holds the indexed error override rules for O(1) lookup.
+	// Built from apidef.ErrorOverrides during gateway startup.
+	compiledErrorOverrides atomic.Pointer[CompiledErrorOverrides]
+
+	// kvRegistry holds the initialized KV provider stores (env, inline, file,
+	// and — outside test mode — vault/consul and any enterprise providers) that
+	// back secret resolution. In a real startup it is the registry returned by
+	// config.LoadAndInitKVRegistry and owned by the gateway, which closes it on
+	// shutdown. In test mode, where LoadAndInitKVRegistry never runs,
+	// NewGateway installs a minimal local-only registry instead. It is
+	// guaranteed non-nil after construction.
+	kvRegistry *registry.Registry
+
+	// kvResolver resolves kv:// and $kv{} references against kvRegistry. It is
+	// the single entry point the resolution contexts use, so legacy-syntax
+	// shims and new-syntax references share one code path. Guaranteed non-nil
+	// after construction, alongside kvRegistry.
+	kvResolver resolver.Resolver
+
+	// manage safe file paths
+	OSRoot *osutil.Root
 }
 
 func NewGateway(config config.Config, ctx context.Context) *Gateway {
 	gw := &Gateway{
 		DefaultProxyMux: &proxyMux{
-			again: again.New(),
+			again:        again.New(),
+			track404Logs: config.Track404Logs,
 		},
 		ctx: ctx,
 	}
@@ -226,21 +323,20 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 	}
 	gw.ConnectionWatcher = httputil.NewConnectionWatcher()
 
-	gw.SessionCache = cache.New(10, 5)
-	gw.ExpiryCache = cache.New(600, 10*60)
-	gw.UtilCache = cache.New(3600, 10*60)
-
-	var timeout = int64(config.ServiceDiscovery.DefaultCacheTimeout)
-	if timeout <= 0 {
-		timeout = 120 // 2 minutes
-	}
-
-	gw.ServiceCache = cache.New(timeout, 15)
+	gw.cacheCreate()
 
 	gw.apisByID = map[string]*APISpec{}
 	gw.apisHandlesByID = new(sync.Map)
 
-	gw.policiesByID = map[string]user.Policy{}
+	gw.policies = model.NewPolicies(
+		model.WithInternalCollision(func(customId string, ids []persistentmodel.ObjectID) {
+			log.Warnf(
+				"Policies should not share the same ID. %q is used for multiple policies: %q.",
+				customId,
+				ids,
+			)
+		}),
+	)
 
 	// reload
 	gw.reloadQueue = make(chan func())
@@ -252,8 +348,146 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 
 	gw.SetNodeID("solo-" + uuid.New())
 	gw.SessionID = uuid.New()
+	gw.limitHeaderFactory = rate.NewSenderFactory(config.RateLimitResponseHeaders)
+
+	gw.certUsageTracker = newUsageTracker()
+
+	gw.jwkCache = buildJWKSCache(config)
+	gw.idpRegistry = newIdPRegistry(gw)
+	gw.BundleChecksumVerifier = defaultBundleVerifyFunction
+
+	// Establish the "kvRegistry and kvResolver are never nil" invariant at
+	// construction. Every resolution context (kvStore, ReplaceTykVariables,
+	// replaceSecrets) dereferences these without a nil check, so a nil here
+	// would turn the first secret lookup into a panic deep in request or
+	// startup paths rather than a clear failure. We Fatal instead of returning
+	// the error because NewGateway has no error return and a gateway that
+	// cannot even build its local stores is unusable.
+	if err := gw.ensureKVRegistry(config); err != nil {
+		log.WithError(err).Fatal("could not initialize KV registry")
+	}
+
+	// Initialize the OSRoot with your desired base path
+	if root, err := osutil.NewRoot(config.TemplatePath); err == nil {
+		gw.OSRoot = root
+	} else {
+		log.WithError(err).Error("Failed to initialize Gateway OSRoot")
+	}
 
 	return gw
+}
+
+// cacheCreate will create the caches in *Gateway.
+// PRMCache returns the gateway-wide Protected Resource Metadata cache used
+// by MCP mirror-mode PRM serving. Constructed lazily on first call.
+func (gw *Gateway) PRMCache() *mcp.PRMCache {
+	gw.prmCacheOnce.Do(func() {
+		gw.prmCache = mcp.NewPRMCache(0)
+	})
+	return gw.prmCache
+}
+
+func (gw *Gateway) cacheCreate() {
+	conf := gw.GetConfig()
+
+	gw.SessionCache = cache.New(10, 5)
+	gw.OrgSessionCache = cache.New(10, 5)
+	gw.ExpiryCache = cache.New(600, 10*60)
+	gw.UtilCache = cache.New(3600, 10*60)
+
+	var timeout = int64(conf.ServiceDiscovery.DefaultCacheTimeout)
+	if timeout <= 0 {
+		timeout = 120 // 2 minutes
+	}
+	gw.ServiceCache = cache.New(timeout, 15)
+
+	gw.RPCGlobalCache = cache.New(int64(conf.SlaveOptions.RPCGlobalCacheExpiration), 15)
+	gw.RPCCertCache = cache.New(int64(conf.SlaveOptions.RPCCertCacheExpiration), 15)
+}
+
+// cacheClose will close the caches in *Gateway, cleaning up the goroutines.
+func (gw *Gateway) cacheClose() {
+	gw.SessionCache.Close()
+	gw.OrgSessionCache.Close()
+	gw.ServiceCache.Close()
+	gw.ExpiryCache.Close()
+	gw.UtilCache.Close()
+	gw.RPCGlobalCache.Close()
+	gw.RPCCertCache.Close()
+}
+
+func (gw *Gateway) saveApi(spec *APISpec) {
+	gw.apisMu.Lock()
+	defer gw.apisMu.Unlock()
+
+	if gw.apisByID == nil {
+		gw.apisByID = map[string]*APISpec{}
+	}
+
+	gw.apisByID[spec.APIID] = spec
+	gw.apiSpecs = append(gw.apiSpecs, spec)
+}
+
+func (gw *Gateway) deleteApi(spec *APISpec) {
+	gw.apisMu.Lock()
+	defer gw.apisMu.Unlock()
+
+	if gw.apisByID == nil {
+		gw.apisByID = map[string]*APISpec{}
+	}
+
+	delete(gw.apisByID, spec.APIID)
+	gw.apiSpecs = lo.Filter(gw.apiSpecs, func(item *APISpec, _ int) bool {
+		return item.APIID != spec.APIID
+	})
+}
+
+// SetupNewRelic creates new newrelic.Application instance.
+func (gw *Gateway) SetupNewRelic() (app *newrelic.Application) {
+	var (
+		err      error
+		gwConfig = gw.GetConfig()
+	)
+
+	log := log.WithFields(logrus.Fields{"prefix": "newrelic"})
+
+	cfg := []newrelic.ConfigOption{
+		newrelic.ConfigAppName(gwConfig.NewRelic.AppName),
+		newrelic.ConfigLicense(gwConfig.NewRelic.LicenseKey),
+		newrelic.ConfigEnabled(gwConfig.NewRelic.AppName != ""),
+		newrelic.ConfigDistributedTracerEnabled(gwConfig.NewRelic.EnableDistributedTracing),
+		newrelic.ConfigLogger(newrelic.NewLogger(log)),
+	}
+
+	if app, err = newrelic.NewApplication(cfg...); err != nil {
+		log.Warn("Error initializing NewRelic, skipping... ", err)
+		return
+	}
+
+	instrument.AddSink(newrelic.NewSink(app))
+
+	return
+}
+
+// InitOpenTelemetryInstruments initializes the OpenTelemetry tracer provider
+// and metric instruments from the current gateway configuration.
+func (gw *Gateway) InitOpenTelemetryInstruments() {
+	cfg := gw.GetConfig()
+	gw.TracerProvider = otel.InitOpenTelemetry(gw.ctx, mainLog.Logger, &cfg.OpenTelemetry,
+		gw.GetNodeID(),
+		VERSION,
+		cfg.SlaveOptions.UseRPC,
+		cfg.SlaveOptions.GroupID,
+		cfg.DBAppConfOptions.NodeIsSegmented,
+		cfg.DBAppConfOptions.Tags)
+
+	gw.MetricInstruments = otel.InitOpenTelemetryMetrics(gw.ctx, mainLog.Logger, &cfg.OpenTelemetry,
+		gw.GetNodeID(),
+		VERSION,
+		cfg.SlaveOptions.UseRPC,
+		cfg.SlaveOptions.GroupID,
+		cfg.DBAppConfOptions.NodeIsSegmented,
+		cfg.DBAppConfOptions.Tags)
 }
 
 func (gw *Gateway) UnmarshalJSON(data []byte) error {
@@ -261,12 +495,6 @@ func (gw *Gateway) UnmarshalJSON(data []byte) error {
 }
 func (gw *Gateway) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct{}{})
-}
-
-func (gw *Gateway) InitializeRPCCache() {
-	conf := gw.GetConfig()
-	gw.RPCGlobalCache = cache.New(int64(conf.SlaveOptions.RPCGlobalCacheExpiration), 15)
-	gw.RPCCertCache = cache.New(int64(conf.SlaveOptions.RPCCertCacheExpiration), 15)
 }
 
 // SetNodeID writes NodeID safely.
@@ -312,19 +540,6 @@ func (gw *Gateway) getAPIDefinition(apiID string) (*apidef.APIDefinition, error)
 	return apiSpec.APIDefinition, nil
 }
 
-func (gw *Gateway) getPolicy(polID string) user.Policy {
-	gw.policiesMu.RLock()
-	pol := gw.policiesByID[polID]
-	gw.policiesMu.RUnlock()
-	return pol
-}
-
-func (gw *Gateway) policiesByIDLen() int {
-	gw.policiesMu.RLock()
-	defer gw.policiesMu.RUnlock()
-	return len(gw.policiesByID)
-}
-
 func (gw *Gateway) apisByIDLen() int {
 	gw.apisMu.RLock()
 	defer gw.apisMu.RUnlock()
@@ -333,15 +548,20 @@ func (gw *Gateway) apisByIDLen() int {
 
 // Create all globals and init connection handlers
 func (gw *Gateway) setupGlobals() {
-	gw.reloadMu.Lock()
-	defer gw.reloadMu.Unlock()
-
 	defaultTykErrors()
 
 	gwConfig := gw.GetConfig()
 	checkup.Run(&gwConfig)
 
 	gw.SetConfig(gwConfig)
+
+	// Initialize the Global function in the request package to access the gateway config
+	request.Global = gw.GetConfig
+
+	if gwConfig.Storage.MaxDecompressedSize > 0 {
+		compression.SetMaxDecompressedSize(uint64(gwConfig.Storage.MaxDecompressedSize))
+	}
+
 	gw.dnsCacheManager = dnscache.NewDnsCacheManager(gwConfig.DnsCache.MultipleIPsHandleStrategy)
 
 	if gwConfig.DnsCache.Enabled {
@@ -360,17 +580,22 @@ func (gw *Gateway) setupGlobals() {
 			mainLog.Warn("Running Uptime checks in a management node.")
 		}
 
-		healthCheckStore := storage.RedisCluster{KeyPrefix: "host-checker:", IsAnalytics: true, ConnectionHandler: gw.StorageConnectionHandler}
-		gw.InitHostCheckManager(gw.ctx, &healthCheckStore)
+		healthCheckStore := &storage.RedisCluster{KeyPrefix: "host-checker:", IsAnalytics: true, ConnectionHandler: gw.StorageConnectionHandler}
+		healthCheckStore.Connect()
+
+		gw.InitHostCheckManager(gw.ctx, healthCheckStore)
 	}
 
 	gw.initHealthCheck(gw.ctx)
 
-	redisStore := storage.RedisCluster{KeyPrefix: "apikey-", HashKeys: gwConfig.HashKeys, ConnectionHandler: gw.StorageConnectionHandler}
-	gw.GlobalSessionManager.Init(&redisStore)
+	redisStore := &storage.RedisCluster{KeyPrefix: "apikey-", HashKeys: gwConfig.HashKeys, ConnectionHandler: gw.StorageConnectionHandler}
+	redisStore.Connect()
 
-	versionStore := storage.RedisCluster{KeyPrefix: "version-check-", ConnectionHandler: gw.StorageConnectionHandler}
+	gw.GlobalSessionManager.Init(redisStore)
+
+	versionStore := &storage.RedisCluster{KeyPrefix: "version-check-", ConnectionHandler: gw.StorageConnectionHandler}
 	versionStore.Connect()
+
 	err := versionStore.SetKey("gateway", VERSION, 0)
 
 	if err != nil {
@@ -383,12 +608,16 @@ func (gw *Gateway) setupGlobals() {
 		gw.SetConfig(Conf)
 		mainLog.Debug("Setting up analytics DB connection")
 
-		analyticsStore := storage.RedisCluster{KeyPrefix: "analytics-", IsAnalytics: true, ConnectionHandler: gw.StorageConnectionHandler}
-		gw.Analytics.Store = &analyticsStore
+		analyticsStore := &storage.RedisCluster{KeyPrefix: "analytics-", IsAnalytics: true, ConnectionHandler: gw.StorageConnectionHandler}
+		analyticsStore.Connect()
+
+		gw.Analytics.Store = analyticsStore
 		gw.Analytics.Init()
 
-		store := storage.RedisCluster{KeyPrefix: "analytics-", IsAnalytics: true, ConnectionHandler: gw.StorageConnectionHandler}
-		redisPurger := RedisPurger{Store: &store, Gw: gw}
+		store := &storage.RedisCluster{KeyPrefix: "analytics-", IsAnalytics: true, ConnectionHandler: gw.StorageConnectionHandler}
+		store.Connect()
+
+		redisPurger := RedisPurger{Store: store, Gw: gw}
 		go redisPurger.PurgeLoop(gw.ctx)
 
 		if gw.GetConfig().AnalyticsConfig.Type == "rpc" {
@@ -397,11 +626,14 @@ func (gw *Gateway) setupGlobals() {
 			} else {
 				mainLog.Debug("Using RPC cache purge")
 
-				store := storage.RedisCluster{KeyPrefix: "analytics-", IsAnalytics: true, ConnectionHandler: gw.StorageConnectionHandler}
+				store := &storage.RedisCluster{KeyPrefix: "analytics-", IsAnalytics: true, ConnectionHandler: gw.StorageConnectionHandler}
+				store.Connect()
+
 				purger := rpc.Purger{
-					Store: &store,
+					Store: store,
 				}
 				purger.Connect()
+
 				go purger.PurgeLoop(gw.ctx, time.Duration(gw.GetConfig().AnalyticsConfig.PurgeInterval))
 			}
 
@@ -410,16 +642,17 @@ func (gw *Gateway) setupGlobals() {
 	}
 
 	// Load all the files that have the "error" prefix.
-	//	gwConfig.TemplatePath = "/Users/sredny/go/src/github.com/TykTechnologies/tyk/templates"
 	templatesDir := filepath.Join(gwConfig.TemplatePath, "error*")
-	gw.templates = htmlTemplate.Must(htmlTemplate.ParseGlob(templatesDir))
-	gw.templatesRaw = textTemplate.Must(textTemplate.ParseGlob(templatesDir))
+	gw.templates = htmltemplate.Must(htmltemplate.ParseGlob(templatesDir))
+	gw.templatesRaw = texttemplate.Must(texttemplate.ParseGlob(templatesDir))
 	gw.CoProcessInit()
 
 	// Get the notifier ready
 	mainLog.Debug("Notifier will not work in hybrid mode")
+
 	mainNotifierStore := &storage.RedisCluster{ConnectionHandler: gw.StorageConnectionHandler}
 	mainNotifierStore.Connect()
+
 	gw.MainNotifier = RedisNotifier{mainNotifierStore, RedisPubSubChannel, gw}
 
 	if gwConfig.Monitor.EnableTriggerMonitors {
@@ -443,18 +676,61 @@ func (gw *Gateway) setupGlobals() {
 	}
 
 	storeCert := &storage.RedisCluster{KeyPrefix: "cert-", HashKeys: false, ConnectionHandler: gw.StorageConnectionHandler}
-	gw.CertificateManager = certs.NewCertificateManager(storeCert, certificateSecret, log, !gw.GetConfig().Cloud)
+	storeCert.Connect()
+
+	conf := gw.GetConfig()
+
+	// Safely dereference pointer config fields with defaults
+	retryEnabled := certs.DefaultRPCCertFetchRetryEnabled
+	if conf.SlaveOptions.RPCCertFetchRetryEnabled != nil {
+		retryEnabled = *conf.SlaveOptions.RPCCertFetchRetryEnabled
+	}
+
+	maxRetries := certs.DefaultRPCCertFetchMaxRetries
+	if conf.SlaveOptions.RPCCertFetchMaxRetries != nil {
+		maxRetries = *conf.SlaveOptions.RPCCertFetchMaxRetries
+	}
+
+	gw.CertificateManager = certs.NewCertificateManager(
+		storeCert,
+		certificateSecret,
+		log,
+		!conf.Cloud,
+		certs.WithRetryEnabled(retryEnabled),
+		certs.WithMaxRetries(maxRetries),
+		certs.WithBackoffIntervals(
+			time.Duration(conf.SlaveOptions.RPCCertFetchMaxElapsedTime)*time.Second,
+			time.Duration(conf.SlaveOptions.RPCCertFetchInitialInterval)*time.Second,
+			time.Duration(conf.SlaveOptions.RPCCertFetchMaxInterval)*time.Second,
+		),
+	)
+
 	if gw.GetConfig().SlaveOptions.UseRPC {
 		rpcStore := &RPCStorageHandler{
 			KeyPrefix: "cert-",
 			HashKeys:  false,
 			Gw:        gw,
 		}
-		gw.CertificateManager = certs.NewSlaveCertManager(storeCert, rpcStore, certificateSecret, log, !gw.GetConfig().Cloud)
+		slaveCM := certs.NewSlaveCertManager(
+			storeCert,
+			rpcStore,
+			certificateSecret,
+			log,
+			!gw.GetConfig().Cloud,
+			certs.WithRetryEnabled(retryEnabled),
+			certs.WithMaxRetries(maxRetries),
+			certs.WithBackoffIntervals(
+				time.Duration(conf.SlaveOptions.RPCCertFetchMaxElapsedTime)*time.Second,
+				time.Duration(conf.SlaveOptions.RPCCertFetchInitialInterval)*time.Second,
+				time.Duration(conf.SlaveOptions.RPCCertFetchMaxInterval)*time.Second,
+			),
+		)
+
+		gw.CertificateManager = slaveCM
 	}
 
 	if gw.GetConfig().NewRelic.AppName != "" {
-		NewRelicApplication = gw.SetupNewRelic()
+		gw.NewRelicApplication = gw.SetupNewRelic()
 	}
 
 	gw.readGraphqlPlaygroundTemplate()
@@ -477,6 +753,7 @@ func (gw *Gateway) buildDashboardConnStr(resource string) string {
 
 func (gw *Gateway) syncAPISpecs() (int, error) {
 	loader := APIDefinitionLoader{Gw: gw}
+	gw.mcpAggregatorWrites.definitionsRead()
 
 	var s []*APISpec
 	if gw.GetConfig().UseDBAppConfigs {
@@ -503,6 +780,7 @@ func (gw *Gateway) syncAPISpecs() (int, error) {
 			return 0, err
 		}
 	} else {
+		gw.apiDefinitionsReadAt.Store(time.Now().UnixNano())
 		s = loader.FromDir(gw.GetConfig().AppPath)
 	}
 
@@ -522,7 +800,7 @@ func (gw *Gateway) syncAPISpecs() (int, error) {
 	var filter []*APISpec
 	for _, v := range s {
 		if err := v.Validate(gw.GetConfig().OAS); err != nil {
-			mainLog.WithError(err).WithField("spec", v.Name).Error("Skipping loading spec because it failed validation")
+			mainLog.WithError(err).WithField("spec", v.Name).WithField("api_id", v.APIID).Error("Skipping loading spec because it failed validation")
 			continue
 		}
 		filter = append(filter, v)
@@ -538,12 +816,12 @@ func (gw *Gateway) syncAPISpecs() (int, error) {
 }
 
 func (gw *Gateway) syncPolicies() (count int, err error) {
-	var pols map[string]user.Policy
+	var pols []user.Policy
 
 	mainLog.Info("Loading policies")
 
 	switch gw.GetConfig().Policies.PolicySource {
-	case "service":
+	case config.PolicySourceService:
 		if gw.GetConfig().Policies.PolicyConnectionString == "" {
 			mainLog.Fatal("No connection string or node ID present. Failing.")
 		}
@@ -552,19 +830,18 @@ func (gw *Gateway) syncPolicies() (count int, err error) {
 
 		mainLog.Info("Using Policies from Dashboard Service")
 
-		pols, err = gw.LoadPoliciesFromDashboard(connStr, gw.GetConfig().NodeSecret, gw.GetConfig().Policies.AllowExplicitPolicyID)
-	case "rpc":
+		pols, err = gw.LoadPoliciesFromDashboard(connStr, gw.GetConfig().NodeSecret)
+	case config.PolicySourceRpc:
 		mainLog.Debug("Using Policies from RPC")
 		dataLoader := &RPCStorageHandler{
 			Gw:       gw,
 			DoReload: gw.DoReload,
 		}
-		pols, err = gw.LoadPoliciesFromRPC(dataLoader, gw.GetConfig().SlaveOptions.RPCKey, gw.GetConfig().Policies.AllowExplicitPolicyID)
+		pols, err = gw.LoadPoliciesFromRPC(dataLoader, gw.GetConfig().SlaveOptions.RPCKey)
 	default:
 		//if policy path defined we want to allow use of the REST API
 		if gw.GetConfig().Policies.PolicyPath != "" {
 			pols, err = LoadPoliciesFromDir(gw.GetConfig().Policies.PolicyPath)
-
 		} else if gw.GetConfig().Policies.PolicyRecordName == "" {
 			// old way of doing things before REST Api added
 			// this is the only case now where we need a policy record name
@@ -575,17 +852,17 @@ func (gw *Gateway) syncPolicies() (count int, err error) {
 		}
 	}
 	mainLog.Infof("Policies found (%d total):", len(pols))
-	for id := range pols {
-		mainLog.Debugf(" - %s", id)
+	for _, pol := range pols {
+		mainLog.Debugf(" - %s", pol.ID)
 	}
 
-	gw.policiesMu.Lock()
-	defer gw.policiesMu.Unlock()
-	if len(pols) > 0 {
-		gw.policiesByID = pols
+	if err != nil {
+		return len(pols), err
 	}
 
-	return len(pols), err
+	gw.policies.Reload(pols...)
+
+	return len(pols), nil
 }
 
 // stripSlashes removes any trailing slashes from the request's URL
@@ -617,6 +894,21 @@ func (gw *Gateway) controlAPICheckClientCertificate(certLevel string, next http.
 	})
 }
 
+// loadConfigInspectionEndpoints registers the /config and /env endpoints for troubleshooting.
+// These endpoints are only enabled when EnableConfigInspection is true and Secret is set.
+func (gw *Gateway) loadConfigInspectionEndpoints(muxer *mux.Router) {
+	if !gw.GetConfig().EnableConfigInspection {
+		return
+	}
+	if gw.GetConfig().Secret == "" {
+		mainLog.Error("Cannot enable config inspection: secret not set")
+		return
+	}
+	muxer.Handle("/config", gw.checkIsAPIOwner(http.HandlerFunc(gw.configHandler)))
+	muxer.Handle("/env", gw.checkIsAPIOwner(http.HandlerFunc(gw.envHandler)))
+	mainLog.Info("Config inspection endpoints enabled: /config, /env")
+}
+
 // loadControlAPIEndpoints loads the endpoints used for controlling the Gateway.
 func (gw *Gateway) loadControlAPIEndpoints(muxer *mux.Router) {
 	hostname := gw.GetConfig().HostName
@@ -636,6 +928,7 @@ func (gw *Gateway) loadControlAPIEndpoints(muxer *mux.Router) {
 	}
 
 	muxer.HandleFunc("/"+gw.GetConfig().HealthCheckEndpointName, gw.liveCheckHandler)
+	muxer.HandleFunc("/"+gw.GetConfig().ReadinessCheckEndpointName, gw.readinessHandler)
 
 	r := mux.NewRouter()
 	muxer.PathPrefix("/tyk/").Handler(http.StripPrefix("/tyk",
@@ -648,9 +941,11 @@ func (gw *Gateway) loadControlAPIEndpoints(muxer *mux.Router) {
 	}
 
 	if *cli.HTTPProfile || gw.GetConfig().HTTPProfile {
-		muxer.HandleFunc("/debug/pprof/profile", pprof_http.Profile)
-		muxer.HandleFunc("/debug/pprof/{_:.*}", pprof_http.Index)
+		muxer.HandleFunc("/debug/pprof/profile", pprofhttp.Profile)
+		muxer.HandleFunc("/debug/pprof/{_:.*}", pprofhttp.Index)
 	}
+
+	gw.loadConfigInspectionEndpoints(muxer)
 
 	r.MethodNotAllowedHandler = MethodNotAllowedHandler{}
 
@@ -683,6 +978,13 @@ func (gw *Gateway) loadControlAPIEndpoints(muxer *mux.Router) {
 		r.HandleFunc("/apis/oas/{apiID}", gw.blockInDashboardMode(gw.apiHandler)).Methods(http.MethodDelete)
 		r.HandleFunc("/apis/oas/{apiID}/versions", versionsHandler.ServeHTTP).Methods(http.MethodGet)
 		r.HandleFunc("/apis/oas/{apiID}/export", gw.apiOASExportHandler).Methods("GET")
+
+		// MCP Proxy routes
+		r.HandleFunc("/mcps", gw.mcpListHandler).Methods(http.MethodGet)
+		r.HandleFunc("/mcps", gw.validateMCP(gw.mcpCreateHandler)).Methods(http.MethodPost)
+		r.HandleFunc("/mcps/{apiID}", gw.mcpGetHandler).Methods(http.MethodGet)
+		r.HandleFunc("/mcps/{apiID}", gw.validateMCP(gw.mcpUpdateHandler)).Methods(http.MethodPut)
+		r.HandleFunc("/mcps/{apiID}", gw.mcpDeleteHandler).Methods(http.MethodDelete)
 		r.HandleFunc("/health", gw.healthCheckhandler).Methods("GET")
 		r.HandleFunc("/policies", gw.polHandler).Methods("GET", "POST", "PUT", "DELETE")
 		r.HandleFunc("/policies/{polID}", gw.polHandler).Methods("GET", "POST", "PUT", "DELETE")
@@ -699,6 +1001,9 @@ func (gw *Gateway) loadControlAPIEndpoints(muxer *mux.Router) {
 	}
 
 	r.HandleFunc("/debug", gw.traceHandler).Methods("POST")
+	r.HandleFunc("/plugins/test", gw.pluginTestHandler).Methods("POST")
+	r.HandleFunc("/cache/jwks/{apiID}", gw.invalidateJWKSCacheForAPIID).Methods("DELETE")
+	r.HandleFunc("/cache/jwks", gw.invalidateJWKSCacheForAllAPIs).Methods("DELETE")
 	r.HandleFunc("/cache/{apiID}", gw.invalidateCacheHandler).Methods("DELETE")
 	r.HandleFunc("/keys", gw.keyHandler).Methods("POST", "PUT", "GET", "DELETE")
 	r.HandleFunc("/keys/preview", gw.previewKeyHandler).Methods("POST")
@@ -721,9 +1026,14 @@ func (gw *Gateway) loadControlAPIEndpoints(muxer *mux.Router) {
 // never be made public!
 func (gw *Gateway) checkIsAPIOwner(next http.Handler) http.Handler {
 	secret := gw.GetConfig().Secret
+	// A secret that fails validateSecret must never authorise a request: an
+	// empty one would match a missing header, and the published default is
+	// known to anyone. Startup already refuses both; this is defence in depth
+	// for paths that skip that check, such as tests and embedders.
+	secretUsable := validateSecret(config.Config{Secret: secret}) == nil
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tykAuthKey := r.Header.Get(header.XTykAuthorization)
-		if tykAuthKey != secret {
+		if !secretUsable || subtle.ConstantTimeCompare([]byte(tykAuthKey), []byte(secret)) != 1 {
 			// Error
 			mainLog.Warning("Attempted administrative access with invalid or missing key!")
 
@@ -763,10 +1073,14 @@ func (gw *Gateway) addOAuthHandlers(spec *APISpec, muxer *mux.Router) *OAuthMana
 	prefix := generateOAuthPrefix(spec.APIID)
 	storageManager := gw.getGlobalMDCBStorageHandler(prefix, false)
 	storageManager.Connect()
+
+	storageDriver := &storage.RedisCluster{KeyPrefix: prefix, HashKeys: false, ConnectionHandler: gw.StorageConnectionHandler}
+	storageDriver.Connect()
+
 	osinStorage := &RedisOsinStorageInterface{
 		storageManager,
 		gw.GlobalSessionManager,
-		&storage.RedisCluster{KeyPrefix: prefix, HashKeys: false, ConnectionHandler: gw.StorageConnectionHandler},
+		storageDriver,
 		spec.OrgID,
 		gw,
 	}
@@ -776,11 +1090,13 @@ func (gw *Gateway) addOAuthHandlers(spec *APISpec, muxer *mux.Router) *OAuthMana
 	oauthManager := OAuthManager{spec, osinServer, gw}
 	oauthHandlers := OAuthHandlers{oauthManager}
 
+	wrapWithCORS := createCORSWrapper(spec)
+
 	muxer.Handle(apiAuthorizePath, gw.checkIsAPIOwner(allowMethods(oauthHandlers.HandleGenerateAuthCodeData, "POST")))
-	muxer.HandleFunc(clientAuthPath, allowMethods(oauthHandlers.HandleAuthorizePassthrough, "GET", "POST"))
-	muxer.HandleFunc(clientAccessPath, addSecureAndCacheHeaders(allowMethods(oauthHandlers.HandleAccessRequest, "GET", "POST")))
-	muxer.HandleFunc(revokeToken, oauthHandlers.HandleRevokeToken)
-	muxer.HandleFunc(revokeAllTokens, oauthHandlers.HandleRevokeAllTokens)
+	muxer.HandleFunc(clientAuthPath, wrapWithCORS(allowMethods(oauthHandlers.HandleAuthorizePassthrough, "GET", "POST")))
+	muxer.HandleFunc(clientAccessPath, wrapWithCORS(addSecureAndCacheHeaders(allowMethods(oauthHandlers.HandleAccessRequest, "GET", "POST"))))
+	muxer.HandleFunc(revokeToken, wrapWithCORS(oauthHandlers.HandleRevokeToken))
+	muxer.HandleFunc(revokeAllTokens, wrapWithCORS(oauthHandlers.HandleRevokeAllTokens))
 	return &oauthManager
 }
 
@@ -802,7 +1118,7 @@ func (gw *Gateway) loadCustomMiddleware(spec *APISpec) ([]string, apidef.Middlew
 	// Set AuthCheck hook
 	if !spec.CustomMiddleware.AuthCheck.Disabled && spec.CustomMiddleware.AuthCheck.Name != "" {
 		mwAuthCheckFunc = spec.CustomMiddleware.AuthCheck
-		if spec.CustomMiddleware.AuthCheck.Path != "" {
+		if spec.CustomMiddleware.AuthCheck.Code == "" && spec.CustomMiddleware.AuthCheck.Path != "" {
 			// Feed a JS file to Otto
 			mwPaths = append(mwPaths, spec.CustomMiddleware.AuthCheck.Path)
 		}
@@ -814,7 +1130,9 @@ func (gw *Gateway) loadCustomMiddleware(spec *APISpec) ([]string, apidef.Middlew
 			continue
 		}
 
-		mwPaths = append(mwPaths, mwObj.Path)
+		if mwObj.Code == "" {
+			mwPaths = append(mwPaths, mwObj.Path)
+		}
 		mwPreFuncs = append(mwPreFuncs, mwObj)
 		mainLog.Debug("Loading custom PRE-PROCESSOR middleware: ", mwObj.Name)
 	}
@@ -823,7 +1141,9 @@ func (gw *Gateway) loadCustomMiddleware(spec *APISpec) ([]string, apidef.Middlew
 			continue
 		}
 
-		mwPaths = append(mwPaths, mwObj.Path)
+		if mwObj.Code == "" {
+			mwPaths = append(mwPaths, mwObj.Path)
+		}
 		mwPostFuncs = append(mwPostFuncs, mwObj)
 		mainLog.Debug("Loading custom POST-PROCESSOR middleware: ", mwObj.Name)
 	}
@@ -891,6 +1211,9 @@ func (gw *Gateway) loadCustomMiddleware(spec *APISpec) ([]string, apidef.Middlew
 			continue
 		}
 
+		if mw.Path != "" {
+			mwPaths = append(mwPaths, mw.Path)
+		}
 		mwResponseFuncs = append(mwResponseFuncs, mw)
 	}
 
@@ -899,15 +1222,23 @@ func (gw *Gateway) loadCustomMiddleware(spec *APISpec) ([]string, apidef.Middlew
 }
 
 // Create the response processor chain
-func (gw *Gateway) createResponseMiddlewareChain(spec *APISpec, responseFuncs []apidef.MiddlewareDefinition) {
+func (gw *Gateway) createResponseMiddlewareChain(
+	spec *APISpec,
+	middlewares []apidef.MiddlewareDefinition,
+	log *logrus.Entry,
+) []TykResponseHandler {
+
 	var (
 		responseMWChain []TykResponseHandler
-		baseHandler     = BaseTykResponseHandler{Spec: spec, Gw: gw}
+		baseHandler     = BaseTykResponseHandler{Spec: spec, Gw: gw, log: log}
 	)
-	gw.responseMWAppendEnabled(&responseMWChain, &ResponseTransformMiddleware{BaseTykResponseHandler: baseHandler})
+	decorate := makeDefaultDecorator(log)
 
-	headerInjector := &HeaderInjector{BaseTykResponseHandler: baseHandler}
+	gw.responseMWAppendEnabled(&responseMWChain, decorate(&MCPListFilterResponseHandler{BaseTykResponseHandler: baseHandler}))
+	gw.responseMWAppendEnabled(&responseMWChain, decorate(&ResponseTransformMiddleware{BaseTykResponseHandler: baseHandler}))
+	headerInjector := decorate(&HeaderInjector{BaseTykResponseHandler: baseHandler})
 	headerInjectorAdded := gw.responseMWAppendEnabled(&responseMWChain, headerInjector)
+
 	for _, processorDetail := range spec.ResponseProcessors {
 		// This if statement will be removed in 5.4 as header_injector response processor will be removed
 		if processorDetail.Name == "header_injector" {
@@ -916,7 +1247,7 @@ func (gw *Gateway) createResponseMiddlewareChain(spec *APISpec, responseFuncs []
 			}
 
 			if err := headerInjector.Init(processorDetail.Options, spec); err != nil {
-				mainLog.Debug("Failed to init header injector processor: ", err)
+				log.Debug("Failed to init header injector processor: ", err)
 			}
 
 			continue
@@ -924,52 +1255,60 @@ func (gw *Gateway) createResponseMiddlewareChain(spec *APISpec, responseFuncs []
 
 		processor := gw.responseProcessorByName(processorDetail.Name, baseHandler)
 		if processor == nil {
-			mainLog.Error("No such processor: ", processorDetail.Name)
+			log.Error("No such processor: ", processorDetail.Name)
 			continue
 		}
 
+		processor = decorate(processor)
+
 		if err := processor.Init(processorDetail.Options, spec); err != nil {
-			mainLog.Debug("Failed to init processor: ", err)
+			log.Debug("Failed to init processor: ", err)
 		}
-		mainLog.Debug("Loading Response processor: ", processorDetail.Name)
+		log.Debug("Loading Response processor: ", processorDetail.Name)
 
 		responseMWChain = append(responseMWChain, processor)
 	}
 
-	for _, mw := range responseFuncs {
+	for _, mw := range middlewares {
 		var processor TykResponseHandler
 		//is it goplugin or other middleware
 		if strings.HasSuffix(mw.Path, ".so") {
 			processor = gw.responseProcessorByName("goplugin_res_hook", baseHandler)
+		} else if isJSDriver(spec.CustomMiddleware.Driver) {
+			processor = gw.responseProcessorByName("custom_mw_js_res_hook", baseHandler)
 		} else {
 			processor = gw.responseProcessorByName("custom_mw_res_hook", baseHandler)
 		}
 
 		// TODO: perhaps error when plugin support is disabled?
 		if processor == nil {
-			mainLog.Error("Couldn't find custom middleware processor")
-			return
+			log.Errorf("Couldn't find custom middleware processor: %#v", mw)
+			continue
 		}
 
+		processor = decorate(processor)
+
 		if err := processor.Init(mw, spec); err != nil {
-			mainLog.WithError(err).Debug("Failed to init processor")
+			log.WithError(err).Debug("Failed to init processor")
 		}
 		responseMWChain = append(responseMWChain, processor)
 	}
+
+	// Add error override handler (before cache) - intercepts upstream 4xx/5xx
+	gw.responseMWAppendEnabled(&responseMWChain,
+		decorate(&ResponseErrorOverrideMiddleware{BaseTykResponseHandler: baseHandler}))
 
 	keyPrefix := "cache-" + spec.APIID
 	cacheStore := &storage.RedisCluster{KeyPrefix: keyPrefix, IsCache: true, ConnectionHandler: gw.StorageConnectionHandler}
 	cacheStore.Connect()
 
 	// Add cache writer as the final step of the response middleware chain
-	processor := &ResponseCacheMiddleware{BaseTykResponseHandler: baseHandler, store: cacheStore}
+	processor := decorate(&ResponseCacheMiddleware{BaseTykResponseHandler: baseHandler, store: cacheStore})
 	if err := processor.Init(nil, spec); err != nil {
-		mainLog.WithError(err).Debug("Failed to init processor")
+		log.WithError(err).Debug("Failed to init processor")
 	}
 
-	responseMWChain = append(responseMWChain, processor)
-
-	spec.ResponseChain = responseMWChain
+	return append(responseMWChain, processor)
 }
 
 func (gw *Gateway) isRPCMode() bool {
@@ -985,38 +1324,172 @@ func (gw *Gateway) rpcReloadLoop(rpcKey string) {
 	}
 }
 
-func (gw *Gateway) DoReload() {
+// idpReloadLoop long-polls the dedicated CheckIdPReload RPC. It runs parallel to
+// rpcReloadLoop so a client-IdP change refreshes ONLY the registry (one
+// GetClientIdPs RPC) without a full API/policy resync. Exits on shutdown.
+func (gw *Gateway) idpReloadLoop(rpcKey string) {
+	for {
+		if !gw.RPCListener.CheckForIdPReload(rpcKey) {
+			return
+		}
+	}
+}
+
+// DoReloadWithError performs a full reload of APIs and policies, returning any
+// sync error that prevented a successful reload. The reloadMu mutex is acquired
+// for the duration of the reload, so each call is safe to make concurrently.
+func (gw *Gateway) DoReloadWithError() error {
 	gw.reloadMu.Lock()
 	defer gw.reloadMu.Unlock()
+
+	start := time.Now()
+
+	// Always record the current config state (loaded API and policy counts)
+	// even if the reload fails partway through. This ensures gauges report 0
+	// rather than emitting no data when e.g. MDCB is unreachable.
+	defer func() {
+		gw.MetricInstruments.RecordConfigState(gw.ctx, gw.apisByIDLen(), gw.policies.PolicyCount())
+	}()
+
+	for _, resolve := range gw.kvResolvers {
+		if err := resolve(); err != nil {
+			mainLog.WithError(err).Error("Failed to re-resolve KV value on reload")
+		}
+	}
 
 	// Initialize/reset the JSVM
 	if gw.GetConfig().EnableJSVM {
 		gw.GlobalEventsJSVM.DeInit()
-		gw.GlobalEventsJSVM.Init(nil, logrus.NewEntry(log), gw)
+		gw.GlobalEventsJSVM.Init(nil, log.NewEntry(), gw)
 	}
+
+	// Re-initialize global event handlers to ensure they persist across reloads
+	gw.initGenericEventHandlers()
 
 	// Load the API Policies
 	if _, err := syncResourcesWithReload("policies", gw.GetConfig(), gw.syncPolicies); err != nil {
 		mainLog.Error("Error during syncing policies")
-		return
+		return err
 	}
 
 	// load the specs
 	if count, err := syncResourcesWithReload("apis", gw.GetConfig(), gw.syncAPISpecs); err != nil {
 		mainLog.Error("Error during syncing apis")
-		return
+		return err
 	} else {
 		// skip re-loading only if dashboard service reported 0 APIs
 		// and current registry had 0 APIs
 		if count == 0 && gw.apisByIDLen() == 0 {
 			mainLog.Warning("No API Definitions found, not reloading")
-			return
+			// The Gateway configuration can still use certificates.
+			gw.updateCertUsage(nil)
+			gw.reportCertificatesToDashboard()
+			gw.performedSuccessfulReload = true
+			return nil
 		}
 	}
 
 	gw.loadGlobalApps()
 
+	// Refresh the client-IdP registry AFTER loadGlobalApps populates apisByID.
+	// The segment-aware backstop indexes only bindings whose api_id is present
+	// in apisByID — sequencing this before loadGlobalApps would drop every
+	// binding and 401 registry-only APIs from boot. Every DoReload (startup,
+	// reloadLoop drain, /tyk/reload, RPC NoticeGroupReload) refreshes the
+	// registry as a side effect, giving operators IdP refresh "for free".
+	if gw.idpRegistry != nil {
+		if err := gw.idpRegistry.doRefresh(); err != nil {
+			mainLog.WithError(err).Warn("IdP registry refresh failed during reload — keeping previous snapshot")
+		}
+	}
+
+	gw.MetricInstruments.RecordReload(gw.ctx, time.Since(start))
+
+	gw.reportCertificatesToDashboard()
+
+	gw.performedSuccessfulReload = true
 	mainLog.Info("API reload complete")
+	return nil
+}
+
+// DoReload preserves the func() signature required by RPCStorageHandler,
+// rpc.Connect, reloadLoop, gracefulShutdown, and all test callers.
+// Changing DoReload to return an error would break the stored func() field
+// in RPCStorageHandler and the emergencyModeLoadedFunc func() parameter in
+// rpc.Connect without a much wider refactor.
+func (gw *Gateway) DoReload() {
+	if err := gw.DoReloadWithError(); err != nil {
+		mainLog.Errorf("Reload failed: %v", err)
+	}
+}
+
+// Backoff parameters for DoReloadWithRetry.
+const (
+	reloadRetryInitialInterval = 5 * time.Second
+	reloadRetryMaxInterval     = 60 * time.Second
+	reloadRetryMultiplier      = 2.0
+)
+
+// DoReloadWithRetry calls DoReloadWithError in an exponential-backoff retry
+// loop (5s → 10s → 20s → 40s → 60s cap). It is used during startServer where
+// a failed initial reload means the gateway has zero APIs and policies and must
+// keep retrying until the upstream recovers.
+//
+// The loop is intentionally NOT used in reloadLoop (the runtime hot-reload
+// path) because that goroutine must remain unblocked so that subsequent
+// pub/sub-triggered reloads can be processed without delay.
+func (gw *Gateway) DoReloadWithRetry(ctx context.Context) {
+	var b backoff.BackOff
+	if gw.reloadRetryBackoff != nil {
+		b = gw.reloadRetryBackoff()
+	} else {
+		eb := backoff.NewExponentialBackOff()
+		eb.InitialInterval = reloadRetryInitialInterval
+		eb.MaxInterval = reloadRetryMaxInterval
+		eb.MaxElapsedTime = 0 // never stop on elapsed time; only ctx or success stops it
+		eb.Multiplier = reloadRetryMultiplier
+		eb.Reset()
+		b = eb
+	}
+
+	err := backoff.Retry(func() error {
+		if err := gw.DoReloadWithError(); err != nil {
+			mainLog.Errorf("Reload failed, will retry: %v", err)
+			return err
+		}
+		return nil
+	}, backoff.WithContext(b, ctx))
+
+	if err != nil && ctx.Err() != nil {
+		mainLog.Warning("Reload retry abandoned: gateway shutting down")
+	}
+}
+
+func createCORSWrapper(spec *APISpec) func(handler http.HandlerFunc) http.HandlerFunc {
+	var corsHandler func(http.Handler) http.Handler
+
+	if spec.CORS.Enable {
+		corsHandler = cors.New(cors.Options{
+			AllowedOrigins:     spec.CORS.AllowedOrigins,
+			AllowedMethods:     spec.CORS.AllowedMethods,
+			AllowedHeaders:     spec.CORS.AllowedHeaders,
+			ExposedHeaders:     spec.CORS.ExposedHeaders,
+			AllowCredentials:   spec.CORS.AllowCredentials,
+			MaxAge:             spec.CORS.MaxAge,
+			OptionsPassthrough: spec.CORS.OptionsPassthrough,
+			Debug:              spec.CORS.Debug,
+		}).Handler
+	}
+
+	return func(handler http.HandlerFunc) http.HandlerFunc {
+		if corsHandler == nil {
+			return handler
+		}
+
+		return func(w http.ResponseWriter, r *http.Request) {
+			corsHandler(handler).ServeHTTP(w, r)
+		}
+	}
 }
 
 func syncResourcesWithReload(resource string, conf config.Config, syncFunc func() (int, error)) (int, error) {
@@ -1036,6 +1509,24 @@ func syncResourcesWithReload(resource string, conf config.Config, syncFunc func(
 		}
 
 		mainLog.Errorf("Error during syncing %s: %s, attempt count %d", resource, err.Error(), i)
+
+		// Check if this is the last attempt
+		if i == conf.ResourceSync.RetryAttempts+1 {
+			// For RPC-based resources, trigger emergency mode if all retries failed
+			if conf.SlaveOptions.UseRPC {
+				mainLog.Warningf("All %s sync attempts failed, triggering emergency mode", resource)
+				rpc.EnableEmergencyMode(true)
+
+				// Try one more time with emergency mode enabled
+				count, err = syncFunc()
+				if err == nil {
+					mainLog.Infof("Successfully loaded %s from backup after enabling emergency mode", resource)
+					return count, nil
+				}
+			}
+			break
+		}
+
 		time.Sleep(time.Duration(conf.ResourceSync.Interval) * time.Second)
 	}
 
@@ -1085,6 +1576,7 @@ func (gw *Gateway) reloadLoop(tick <-chan time.Time, complete ...func()) {
 			if len(complete) != 0 {
 				complete[0]()
 			}
+
 			mainLog.Infof("reload: cycle completed in %v", time.Since(start))
 		}
 	}
@@ -1094,7 +1586,6 @@ func (gw *Gateway) reloadQueueLoop(cb ...func()) {
 	for {
 		select {
 		case <-gw.ctx.Done():
-			log.Warn("Canceled ctx in reloadQueueLoop")
 			return
 		case fn := <-gw.reloadQueue:
 			gw.requeueLock.Lock()
@@ -1121,8 +1612,140 @@ func (gw *Gateway) reloadURLStructure(done func()) {
 	gw.reloadQueue <- done
 }
 
-func (gw *Gateway) setupLogger() {
+func (gw *Gateway) extractLogLevel(cfg *config.Config) logrus.Level {
+	var level logrus.Level
+	var ok bool
+
+	if logLevel := tyklog.CoalesceEnvOr(cfg.LogLevel, tyklog.EnvTykLoglevel, tyklog.EnvTykGwLoglevel); logLevel != "" {
+		if level, ok = logLevel.LogrusLevel(); !ok {
+			mainLog.Fatalf("Invalid log level %q specified in config, must be error, warn, debug or info. ", logLevel)
+		}
+	} else {
+		level = logrus.InfoLevel
+	}
+
+	return level
+}
+
+// resolveLogFormat picks the log format to use.
+// Precedence: TYK_LOGFORMAT > TYK_GW_LOGFORMAT > config.LogFormat.
+// An environment variable may hold a format name or a JSON array of sinks; an unknown name is skipped.
+func (gw *Gateway) resolveLogFormat(cfg *config.Config) (config.LogFormat, error) {
+	for _, envName := range []string{tyklog.EnvTykLogformat, tyklog.EnvTykGwLogformat} {
+		raw := os.Getenv(envName)
+		if raw == "" {
+			continue
+		}
+
+		envFormat, err := config.ParseLogFormatEnv(raw)
+		if err != nil {
+			return config.LogFormat{}, fmt.Errorf("%s: %w", envName, err)
+		}
+
+		if format, ok := envFormat.Format(); !envFormat.Defined() || (ok && !format.Valid()) {
+			continue
+		}
+
+		if cfg.LogFormat.Defined() {
+			log.Warnf("%s environment variable is set. Ignoring 'log_format' configuration in tyk.conf.", envName)
+		}
+
+		return envFormat, nil
+	}
+
+	return cfg.LogFormat, nil
+}
+
+// buildSinks returns the configured sinks, or a single stderr sink in the configured format.
+// The returned format is empty when sinks are configured.
+func (gw *Gateway) buildSinks(cfg *config.Config) ([]*tyklog.Sink, tyklog.Format, error) {
+	logFormat, err := gw.resolveLogFormat(cfg)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if sinkConfigs, ok := logFormat.Sinks(); ok {
+		log.Debugf("Building logger from provided sinks=%#v", sinkConfigs)
+		sinks, err := tyklog.NewSinksFromConfig(sinkConfigs)
+		return sinks, "", err
+	}
+
+	format, _ := logFormat.Format()
+	if !format.Valid() {
+		format = tyklog.FormatText
+	}
+
+	log.Debugf("Building logger format=%q", format)
+	sink := tyklog.NewSink(os.Stderr, tyklog.NewFormatter(format), tyklog.AcceptorAllowAll)
+
+	return []*tyklog.Sink{sink}, format, nil
+}
+
+// warnUncoveredLevels reports generated levels that no sink accepts. The warning goes through
+// the logger, and straight to stderr when no sink would show it.
+func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink) {
+	acceptors := make([]tyklog.Acceptor, 0, len(sinks))
+	for _, sink := range sinks {
+		acceptors = append(acceptors, sink)
+	}
+
+	uncovered := tyklog.UncoveredLevels(level, acceptors...)
+	if len(uncovered) == 0 {
+		return
+	}
+
+	names := lo.Map(uncovered, func(l logrus.Level, _ int) string { return l.String() })
+	msg := fmt.Sprintf("No log sink accepts %s entries; they will be discarded", strings.Join(names, ", "))
+	mainLog.Warn(msg)
+
+	warnEntry := &logrus.Entry{Level: logrus.WarnLevel}
+	if lo.SomeBy(acceptors, func(a tyklog.Acceptor) bool { return a.Accept(warnEntry) }) {
+		return
+	}
+
+	stderrSink := tyklog.NewSink(os.Stderr, tyklog.NewFormatter(tyklog.FormatText), tyklog.AcceptorAllowAll)
+	stderrSink.Sink(&logrus.Entry{
+		Level:   logrus.WarnLevel,
+		Message: msg,
+		Time:    time.Now(),
+		Data:    logrus.Fields{"prefix": "main"},
+	})
+}
+
+func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 	gwConfig := gw.GetConfig()
+	builder.RedirectStdlib(logrus.WarnLevel)
+
+	level := gw.extractLogLevel(&gwConfig)
+	discardOutput := gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == ""
+
+	if discardOutput {
+		// `go test` without TYK_LOGLEVEL set defaults to no log
+		// output
+		level = logrus.ErrorLevel
+		builder.WithDiscardOutput()
+		gorpc.SetErrorLogger(func(string, ...any) {})
+	} else if *cli.DebugMode {
+		level = logrus.DebugLevel
+		mainLog.Debug("Enabling debug-level output")
+	}
+
+	builder.WithLevel(level)
+
+	sinks, format, err := gw.buildSinks(&gwConfig)
+	if err != nil {
+		log.Fatalf("Failed to build log sinks: %v", err)
+		return
+	}
+	builder.SetLogformat(format)
+	for _, sink := range sinks {
+		builder.AddSinker(sink)
+	}
+
+	if !discardOutput {
+		gw.warnUncoveredLevels(level, sinks)
+	}
+
 	if gwConfig.UseSentry {
 		mainLog.Debug("Enabling Sentry support")
 
@@ -1141,36 +1764,33 @@ func (gw *Gateway) setupLogger() {
 			}
 		}
 
-		hook, err := logrus_sentry.NewSentryHook(gwConfig.SentryCode, logLevel)
+		hook, err := logrussentry.NewSentryHook(gwConfig.SentryCode, logLevel)
 
 		if err == nil {
 			hook.Timeout = 0
-			log.Hooks.Add(hook)
-			rawLog.Hooks.Add(hook)
+			builder.AddHook(hook)
 		}
 		mainLog.Debug("Sentry hook active")
 	}
 
 	if gwConfig.UseSyslog {
 		mainLog.Debug("Enabling Syslog support")
-		hook, err := logrus_syslog.NewSyslogHook(gwConfig.SyslogTransport,
+		hook, err := logrussyslog.NewSyslogHook(gwConfig.SyslogTransport,
 			gwConfig.SyslogNetworkAddr,
 			syslog.LOG_INFO, "")
 
 		if err == nil {
-			log.Hooks.Add(hook)
-			rawLog.Hooks.Add(hook)
+			builder.AddHook(hook)
 		}
 		mainLog.Debug("Syslog hook active")
 	}
 
 	if gwConfig.UseGraylog {
 		mainLog.Debug("Enabling Graylog support")
-		hook := graylogHook.NewGraylogHook(gwConfig.GraylogNetworkAddr,
+		hook := grayloghook.NewGraylogHook(gwConfig.GraylogNetworkAddr,
 			map[string]interface{}{"tyk-module": "gateway"})
 
-		log.Hooks.Add(hook)
-		rawLog.Hooks.Add(hook)
+		builder.AddHook(hook)
 
 		mainLog.Debug("Graylog hook active")
 	}
@@ -1192,35 +1812,29 @@ func (gw *Gateway) setupLogger() {
 		if err != nil {
 			log.Errorf("Error making connection for logstash: %v", err)
 		} else {
-			hook = logstashHook.New(conn, logstashHook.DefaultFormatter(logrus.Fields{
+			hook = logstashhook.New(conn, logstashhook.DefaultFormatter(logrus.Fields{
 				"type": appName,
 			}))
-			log.Hooks.Add(hook)
-			rawLog.Hooks.Add(hook)
+			builder.AddHook(hook)
 			mainLog.Debug("Logstash hook active")
 		}
 	}
 
 	if gwConfig.UseRedisLog {
 		hook := gw.newRedisHook()
-		log.Hooks.Add(hook)
-		rawLog.Hooks.Add(hook)
-
+		builder.AddHook(hook)
 		mainLog.Debug("Redis log hook active")
 	}
 }
 
-func (gw *Gateway) initialiseSystem() error {
-	if gw.isRunningTests() && os.Getenv("TYK_LOGLEVEL") == "" {
-		// `go test` without TYK_LOGLEVEL set defaults to no log
-		// output
-		log.SetLevel(logrus.ErrorLevel)
-		log.SetOutput(ioutil.Discard)
-		gorpc.SetErrorLogger(func(string, ...interface{}) {})
-		stdlog.SetOutput(ioutil.Discard)
-	} else if *cli.DebugMode {
-		log.Level = logrus.DebugLevel
-		mainLog.Debug("Enabling debug-level output")
+func (gw *Gateway) initSystem() error {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	defer log.Flush()
+
+	gwConfig := gw.GetConfig()
+	if err := gwConfig.HttpServerOptions.ValidateTrustedProxyCIDRs(); err != nil {
+		return fmt.Errorf("invalid http_server_options.trusted_proxy_cidrs: %w", err)
 	}
 
 	if *cli.Conf != "" {
@@ -1234,45 +1848,67 @@ func (gw *Gateway) initialiseSystem() error {
 
 	if !gw.isRunningTests() {
 		gwConfig := config.Config{}
-		if err := config.Load(confPaths, &gwConfig); err != nil {
+
+		reg, err := config.LoadAndInitKVRegistry(
+			gw.ctx,
+			confPaths,
+			&gwConfig,
+			enterpriseKVFactories,
+		)
+		if err != nil {
 			return err
 		}
 
-		if gwConfig.PIDFileLocation == "" {
-			gwConfig.PIDFileLocation = "/var/run/tyk/tyk-gateway.pid"
+		mainLog.Debug("Replacing bootstrap KV registry")
+		gw.closeKVRegistry(gw.ctx)
+
+		gw.kvRegistry = reg
+		gw.kvResolver = resolver.NewResolver(gw.kvRegistry)
+
+		// Compile error override regex patterns and build indexed lookup
+		// Compilation failures are logged as warnings and those rules are skipped
+		compiled := CompileErrorOverrides(gwConfig.ErrorOverrides)
+		if compiled != nil {
+			gw.SetCompiledErrorOverrides(compiled)
 		}
+
 		gw.SetConfig(gwConfig)
-		gw.afterConfSetup()
+		if err := gw.afterConfSetup(); err != nil {
+			log.WithError(err).Fatal("Could not complete configuration setup.")
+		}
+
+		// Checked after afterConfSetup so env:// and other KV references are resolved.
+		if err := validateSecret(gw.GetConfig()); err != nil {
+			return err
+		}
 	}
 
 	overrideTykErrors(gw)
 
-	gwConfig := gw.GetConfig()
-	if os.Getenv("TYK_LOGLEVEL") == "" && !*cli.DebugMode {
-		level := strings.ToLower(gwConfig.LogLevel)
-		switch level {
-		case "", "info":
-			// default, do nothing
-		case "error":
-			log.Level = logrus.ErrorLevel
-		case "warn":
-			log.Level = logrus.WarnLevel
-		case "debug":
-			log.Level = logrus.DebugLevel
-		default:
-			mainLog.Fatalf("Invalid log level %q specified in config, must be error, warn, debug or info. ", level)
-		}
-	}
-
+	gwConfig = gw.GetConfig()
 	if gwConfig.Storage.Type != "redis" {
 		mainLog.Fatal("Redis connection details not set, please ensure that the storage type is set to Redis and that the connection parameters are correct.")
 	}
 
+	go gw.StorageConnectionHandler.Connect(gw.ctx, func() {
+		gw.reloadURLStructure(func() {})
+	}, &gwConfig)
+
+	timeout, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	connected := gw.StorageConnectionHandler.WaitConnect(timeout)
+	if !connected {
+		mainLog.Error("storage: timeout connecting")
+	} else {
+		mainLog.Info("storage: connected to " + gwConfig.Storage.Type)
+	}
+
 	// suply rpc client globals to join it main loging and instrumentation sub systems
-	rpc.Log = log
 	rpc.Instrument = instrument
 
 	gw.setupGlobals()
+
 	gwConfig = gw.GetConfig()
 	if *cli.Port != "" {
 		portNum, err := strconv.Atoi(*cli.Port)
@@ -1284,12 +1920,12 @@ func (gw *Gateway) initialiseSystem() error {
 		}
 	}
 
-	// Enable all the loggers
-	gw.setupLogger()
+	log.Setup(gw.setupLogger)
+
 	mainLog.Info("PIDFile location set to: ", gwConfig.PIDFileLocation)
 
 	if err := writePIDFile(gw.GetConfig().PIDFileLocation); err != nil {
-		mainLog.Error("Failed to write PIDFile: ", err)
+		mainLog.Warn("Failed to write PIDFile: ", err)
 	}
 
 	if gw.GetConfig().UseDBAppConfigs && gw.GetConfig().Policies.PolicySource != config.DefaultDashPolicySource {
@@ -1300,20 +1936,28 @@ func (gw *Gateway) initialiseSystem() error {
 		}
 	}
 
-	if gwConfig.ProxySSLMaxVersion == 0 {
-		gwConfig.ProxySSLMaxVersion = tls.VersionTLS12
+	if tMin, tMax, err := resolveTLSVersions(gwConfig.ProxySSLMinVersion, gwConfig.ProxySSLMaxVersion); err != nil {
+		return fmt.Errorf("failed to resolve `proxy_ssl_min_version` and `proxy_ssl_max_version`: %w", err)
+	} else {
+		log.
+			WithField("proxy_ssl_min_version", tls.VersionName(tMin)).
+			WithField("proxy_ssl_max_version", tls.VersionName(tMax)).
+			Info("Proxy TLS protocol range resolved and applied")
+
+		gwConfig.ProxySSLMinVersion = tMin
+		gwConfig.ProxySSLMaxVersion = tMax
 	}
 
-	if gwConfig.ProxySSLMinVersion > gwConfig.ProxySSLMaxVersion {
-		gwConfig.ProxySSLMaxVersion = gwConfig.ProxySSLMinVersion
-	}
+	if tMin, tMax, err := resolveTLSVersions(gwConfig.HttpServerOptions.MinVersion, gwConfig.HttpServerOptions.MaxVersion); err != nil {
+		return fmt.Errorf("failed to resolve `http_server_options.min_version` and `http_server_options.max_version`: %w", err)
+	} else {
+		log.
+			WithField("http_server_options.min_version", tls.VersionName(tMin)).
+			WithField("http_server_options.max_version", tls.VersionName(tMax)).
+			Info("HttpServerOptions TLS protocol range resolved and applied")
 
-	if gwConfig.HttpServerOptions.MaxVersion == 0 {
-		gwConfig.HttpServerOptions.MaxVersion = tls.VersionTLS12
-	}
-
-	if gwConfig.HttpServerOptions.MinVersion > gwConfig.HttpServerOptions.MaxVersion {
-		gwConfig.HttpServerOptions.MaxVersion = gwConfig.HttpServerOptions.MinVersion
+		gwConfig.HttpServerOptions.MinVersion = tMin
+		gwConfig.HttpServerOptions.MaxVersion = tMax
 	}
 
 	if gwConfig.UseDBAppConfigs && gwConfig.Policies.PolicySource != config.DefaultDashPolicySource {
@@ -1330,36 +1974,98 @@ func (gw *Gateway) initialiseSystem() error {
 
 	gw.SetConfig(gwConfig)
 	config.Global = gw.GetConfig
-	gw.getHostDetails(gw.GetConfig().PIDFileLocation)
-	gw.InitializeRPCCache()
+	gw.getHostDetails()
 	gw.setupInstrumentation()
 
 	// cleanIdleMemConnProviders checks memconn.Provider (a part of internal API handling)
 	// instances periodically and deletes idle items, closes net.Listener instances to
 	// free resources.
 	go cleanIdleMemConnProviders(gw.ctx)
+
+	gw.limitHeaderFactory = rate.NewSenderFactory(gwConfig.RateLimitResponseHeaders)
+	gw.jwkCache = buildJWKSCache(gwConfig)
+
+	gw.initMembers(gwConfig)
+
 	return nil
+}
+
+func (gw *Gateway) initMembers(cfg config.Config) {
+	gw.validator = validator.New(
+		validator.WithAllowUnsafePolicyIds(cfg.AllowUnsafePolicyIds),
+		validator.WithAllowUnsafeApiIds(cfg.AllowUnsafeApiIds),
+	)
+}
+
+// SignatureVerifier returns a verifier to use for validating signatures.
+// It is configured with the PublicKeyPath value in gateway config.
+func (gw *Gateway) SignatureVerifier() (goverify.Verifier, error) {
+	gwConfig := gw.GetConfig()
+	if gwConfig.PublicKeyPath == "" {
+		return nil, nil
+	}
+
+	cached := gw.signatureVerifier.Load()
+	if cached != nil {
+		return *cached, nil
+	}
+
+	log.Warnf("Creating new NotificationVerifier with pubkey: %q", gwConfig.PublicKeyPath)
+
+	verifier, err := goverify.LoadPublicKeyFromFile(gwConfig.PublicKeyPath)
+	if err != nil {
+		mainLog.WithError(err).Errorf("Failed loading public key from path: %s", err)
+		return nil, err
+	}
+
+	gw.signatureVerifier.Store(&verifier)
+	return verifier, nil
+}
+
+func getPID() string {
+	return strconv.Itoa(os.Getpid())
 }
 
 func writePIDFile(file string) error {
 	if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 		return err
 	}
-	pid := strconv.Itoa(os.Getpid())
+	pid := getPID()
 	return ioutil.WriteFile(file, []byte(pid), 0600)
 }
 
-func readPIDFromFile(file string) (int, error) {
-	b, err := ioutil.ReadFile(file)
-	if err != nil {
-		return 0, err
+// errNoSecret stops startup when no Gateway secret is configured. The secret is
+// the only credential for the Control API, so without one it cannot be secured.
+var errNoSecret = errors.New("the Gateway secret is empty: set TYK_GW_SECRET (or \"secret\" in tyk.conf, " +
+	"and check that any env:// or other reference it uses resolves) to a strong value, and the same value in the " +
+	"Dashboard's tyk_api_config.secret if a Dashboard manages this Gateway. " +
+	"The Gateway will not start without it, because the Control API (/tyk/*) cannot authenticate callers")
+
+// errPublishedDefaultSecret stops startup when the Gateway secret is the one published in example
+// configurations, which gives anyone who can reach the Control API full access.
+var errPublishedDefaultSecret = errors.New("the Gateway secret is the published default value: set TYK_GW_SECRET " +
+	"(or \"secret\" in tyk.conf) to your own strong value, and the same value in the Dashboard's " +
+	"tyk_api_config.secret if a Dashboard manages this Gateway. The Gateway will not start with the published " +
+	"default, because anyone can use it to call the Control API (/tyk/*). Changing the secret also affects data " +
+	"encrypted with it: if security.private_certificate_encoding_secret is not set, first set it to the old value on " +
+	"the Gateway (and on the Dashboard, if its tyk_api_config.secret was the old value), or stored certificates can " +
+	"no longer be read. MCP OAuth broker grants and Data Plane RPC backups made with the old secret are not kept")
+
+// validateSecret returns errNoSecret when the resolved Gateway secret is empty or only
+// whitespace, which anyone could guess, and errPublishedDefaultSecret when it is the published default.
+func validateSecret(conf config.Config) error {
+	if strings.TrimSpace(conf.Secret) == "" {
+		return errNoSecret
 	}
-	return strconv.Atoi(string(b))
+	if conf.Secret == config.PublishedDefaultSecret {
+		return errPublishedDefaultSecret
+	}
+	return nil
 }
 
 // afterConfSetup takes care of non-sensical config values (such as zero
 // timeouts) and sets up a few globals that depend on the config.
-func (gw *Gateway) afterConfSetup() {
+func (gw *Gateway) afterConfSetup() error {
 	conf := gw.GetConfig()
 
 	if conf.SlaveOptions.UseRPC {
@@ -1387,6 +2093,33 @@ func (gw *Gateway) afterConfSetup() {
 		if conf.SlaveOptions.RPCGlobalCacheExpiration == 0 {
 			conf.SlaveOptions.RPCGlobalCacheExpiration = 30
 		}
+
+		if conf.SlaveOptions.RPCCertFetchMaxElapsedTime <= 0 {
+			conf.SlaveOptions.RPCCertFetchMaxElapsedTime = float32(certs.DefaultRPCCertFetchMaxElapsedTime.Seconds())
+		}
+
+		if conf.SlaveOptions.RPCCertFetchInitialInterval <= 0 {
+			conf.SlaveOptions.RPCCertFetchInitialInterval = float32(certs.DefaultRPCCertFetchInitialInterval.Seconds())
+		}
+
+		if conf.SlaveOptions.RPCCertFetchMaxInterval <= 0 {
+			conf.SlaveOptions.RPCCertFetchMaxInterval = float32(certs.DefaultRPCCertFetchMaxInterval.Seconds())
+		}
+
+		// Default RPCCertFetchRetryEnabled if not explicitly set
+		if conf.SlaveOptions.RPCCertFetchRetryEnabled == nil {
+			enabled := certs.DefaultRPCCertFetchRetryEnabled
+			conf.SlaveOptions.RPCCertFetchRetryEnabled = &enabled
+		}
+
+		// Default RPCCertFetchMaxRetries if not explicitly set (0 = unlimited, negative values default to constant)
+		if conf.SlaveOptions.RPCCertFetchMaxRetries == nil {
+			maxRetries := certs.DefaultRPCCertFetchMaxRetries
+			conf.SlaveOptions.RPCCertFetchMaxRetries = &maxRetries
+		} else if *conf.SlaveOptions.RPCCertFetchMaxRetries < 0 {
+			maxRetries := certs.DefaultRPCCertFetchMaxRetries
+			conf.SlaveOptions.RPCCertFetchMaxRetries = &maxRetries
+		}
 	}
 
 	if conf.AnalyticsConfig.PurgeInterval == 0 {
@@ -1397,154 +2130,158 @@ func (gw *Gateway) afterConfSetup() {
 	rpc.GlobalRPCPingTimeout = time.Second * time.Duration(conf.SlaveOptions.PingTimeout)
 	rpc.GlobalRPCCallTimeout = time.Second * time.Duration(conf.SlaveOptions.CallTimeout)
 	gw.initGenericEventHandlers()
-	regexp.ResetCache(time.Second*time.Duration(conf.RegexpCacheExpire), !conf.DisableRegexpCache)
+	configureAutoMaxProcs(conf.DisableAutoMaxProcs)
+
+	maxEntries := conf.RegexpCacheMaxEntries
+	if maxEntries < 0 {
+		mainLog.Warnf("regex cache: RegexpCacheMaxEntries=%d is invalid; "+
+			"use disable_regexp_cache_bound=true to opt out of size eviction. Treating as default.", maxEntries)
+		maxEntries = 0
+	}
+	if conf.DisableRegexpCacheBound {
+		mainLog.Warnf("regex cache: size eviction disabled. Risk: user-driven pattern cardinality can OOM the gateway.")
+	}
+	cacheOpts := cache.LRUOptions{
+		TTL:        time.Second * time.Duration(conf.RegexpCacheExpire),
+		MaxEntries: maxEntries,
+		Unbounded:  conf.DisableRegexpCacheBound,
+		Enabled:    !conf.DisableRegexpCache,
+		Log:        mainLog.Warnf,
+	}
+	regexp.Configure(cacheOpts)
+	httputil.ConfigurePathRegexpCache(maxEntries, conf.DisableRegexpCacheBound, mainLog.Warnf)
+
+	if conf.AllowUnsafeApiIds {
+		mainLog.Warn("allow_unsafe_api_ids is enabled: API IDs with non-standard characters will be accepted. " +
+			"This can cause unpredictable behavior and is not recommended.")
+	}
+
+	if conf.AllowUnsafeBodyTransformTemplatePaths {
+		mainLog.Warn("allow_unsafe_body_transform_template_paths is enabled: body transform template paths are not confined to template_path. " +
+			"Risk: API definitions can read arbitrary files from the gateway filesystem.")
+	}
+
+	if conf.AllowUnsafeWebSocketOrigin {
+		mainLog.Warn("allow_unsafe_websocket_origin is enabled: WebSocket handshakes for GraphQL and Streams APIs are accepted from any origin. " +
+			"Risk: any website can open a WebSocket to these APIs through a visitor's browser and read the responses.")
+	}
 
 	if conf.HealthCheckEndpointName == "" {
 		conf.HealthCheckEndpointName = "hello"
+	}
+
+	if conf.ReadinessCheckEndpointName == "" {
+		conf.ReadinessCheckEndpointName = "ready"
 	}
 
 	var err error
 
 	conf.Secret, err = gw.kvStore(conf.Secret)
 	if err != nil {
-		log.Fatalf("could not retrieve the secret key.. %v", err)
+		return fmt.Errorf("could not retrieve the secret key: %w", err)
 	}
 
 	conf.NodeSecret, err = gw.kvStore(conf.NodeSecret)
 	if err != nil {
-		log.Fatalf("could not retrieve the NodeSecret key.. %v", err)
+		return fmt.Errorf("could not retrieve the node secret key: %w", err)
 	}
 
 	conf.Storage.Password, err = gw.kvStore(conf.Storage.Password)
 	if err != nil {
-		log.Fatalf("Could not retrieve redis password... %v", err)
+		return fmt.Errorf("could not retrieve redis password: %w", err)
 	}
 
 	conf.CacheStorage.Password, err = gw.kvStore(conf.CacheStorage.Password)
 	if err != nil {
-		log.Fatalf("Could not retrieve cache storage password... %v", err)
+		return fmt.Errorf("could not retrieve cache storage password: %w", err)
 	}
 
 	conf.Security.PrivateCertificateEncodingSecret, err = gw.kvStore(conf.Security.PrivateCertificateEncodingSecret)
 	if err != nil {
-		log.Fatalf("Could not retrieve the private certificate encoding secret... %v", err)
+		return fmt.Errorf("could not retrieve the private certificate encoding secret: %w", err)
 	}
 
 	if conf.UseDBAppConfigs {
 		conf.DBAppConfOptions.ConnectionString, err = gw.kvStore(conf.DBAppConfOptions.ConnectionString)
 		if err != nil {
-			log.Fatalf("Could not fetch dashboard connection string.. %v", err)
+			return fmt.Errorf("could not fetch dashboard connection string: %w", err)
 		}
 	}
 
 	if conf.Policies.PolicySource == "service" {
 		conf.Policies.PolicyConnectionString, err = gw.kvStore(conf.Policies.PolicyConnectionString)
 		if err != nil {
-			log.Fatalf("Could not fetch policy connection string... %v", err)
+			return fmt.Errorf("could not fetch policy connection string: %w", err)
 		}
 	}
 
-	if conf.OpenTelemetry.Enabled {
-		if conf.OpenTelemetry.ResourceName == "" {
-			conf.OpenTelemetry.ResourceName = config.DefaultOTelResourceName
+	if conf.SlaveOptions.APIKey != "" {
+		conf.Private.EdgeOriginalAPIKeyPath = conf.SlaveOptions.APIKey
+		conf.SlaveOptions.APIKey, err = gw.kvStore(conf.SlaveOptions.APIKey)
+		if err != nil {
+			return fmt.Errorf("could not retrieve API key from KV store: %w", err)
 		}
+	}
 
+	// Retrieve OAuth mTLS certificate paths from KV store
+	if conf.ExternalServices.OAuth.MTLS.Enabled {
+		conf.ExternalServices.OAuth.MTLS.CertFile, err = gw.resolveKV(conf.ExternalServices.OAuth.MTLS.CertFile, func(c *config.Config, v string) {
+			c.ExternalServices.OAuth.MTLS.CertFile = v
+		}, true)
+		if err != nil {
+			return fmt.Errorf("could not retrieve OAuth mTLS cert file path from KV store: %w", err)
+		}
+		conf.ExternalServices.OAuth.MTLS.KeyFile, err = gw.resolveKV(conf.ExternalServices.OAuth.MTLS.KeyFile, func(c *config.Config, v string) {
+			c.ExternalServices.OAuth.MTLS.KeyFile = v
+		}, true)
+		if err != nil {
+			return fmt.Errorf("could not retrieve OAuth mTLS key file path from KV store: %w", err)
+		}
+		conf.ExternalServices.OAuth.MTLS.CAFile, err = gw.resolveKV(conf.ExternalServices.OAuth.MTLS.CAFile, func(c *config.Config, v string) {
+			c.ExternalServices.OAuth.MTLS.CAFile = v
+		}, true)
+		if err != nil {
+			return fmt.Errorf("could not retrieve OAuth mTLS CA file path from KV store: %w", err)
+		}
+	}
+
+	if conf.OpenTelemetry.TracesEnabled() || (conf.OpenTelemetry.Metrics.Enabled != nil && *conf.OpenTelemetry.Metrics.Enabled) {
+		if traceConfig := conf.OpenTelemetry.EffectiveTraceConfig(); traceConfig.ResourceName == "" {
+			traceConfig.ResourceName = config.DefaultOTelResourceName
+		}
 		conf.OpenTelemetry.SetDefaults()
 	}
 
 	gw.SetConfig(conf)
+	return nil
 }
 
-func (gw *Gateway) kvStore(value string) (string, error) {
+var getIpAddress = netutil.GetIpAddress
 
-	if strings.HasPrefix(value, "secrets://") {
-		key := strings.TrimPrefix(value, "secrets://")
-		log.Debugf("Retrieving %s from secret store in config", key)
-		val, ok := gw.GetConfig().Secrets[key]
-		if !ok {
-			return "", fmt.Errorf("secrets does not exist in config.. %s not found", key)
-		}
-
-		return val, nil
-	}
-
-	if strings.HasPrefix(value, "env://") {
-		key := strings.TrimPrefix(value, "env://")
-		log.Debugf("Retrieving %s from environment", key)
-		return os.Getenv(fmt.Sprintf("TYK_SECRET_%s", strings.ToUpper(key))), nil
-	}
-
-	if strings.HasPrefix(value, "consul://") {
-		key := strings.TrimPrefix(value, "consul://")
-		log.Debugf("Retrieving %s from consul", key)
-		if err := gw.setUpConsul(); err != nil {
-			log.Error("Failed to setup consul: ", err)
-
-			// Return value as is. If consul cannot be set up
-			return value, nil
-		}
-
-		return gw.consulKVStore.Get(key)
-	}
-
-	if strings.HasPrefix(value, "vault://") {
-		key := strings.TrimPrefix(value, "vault://")
-		log.Debugf("Retrieving %s from vault", key)
-		if err := gw.setUpVault(); err != nil {
-			log.Error("Failed to setup vault: ", err)
-			// Return value as is If vault cannot be set up
-			return value, nil
-		}
-
-		return gw.vaultKVStore.Get(key)
-	}
-
-	return value, nil
-}
-
-func (gw *Gateway) setUpVault() error {
-	if gw.vaultKVStore != nil {
-		return nil
-	}
-
+func (gw *Gateway) getHostDetails() {
 	var err error
-
-	gw.vaultKVStore, err = kv.NewVault(gw.GetConfig().KV.Vault)
-	if err != nil {
-		log.Debugf("an error occurred while setting up vault... %v", err)
-	}
-
-	return err
-}
-
-func (gw *Gateway) setUpConsul() error {
-	if gw.consulKVStore != nil {
-		return nil
-	}
-
-	var err error
-
-	gw.consulKVStore, err = kv.NewConsul(gw.GetConfig().KV.Consul)
-	if err != nil {
-		log.Debugf("an error occurred while setting up consul.. %v", err)
-	}
-
-	return err
-}
-
-func (gw *Gateway) getHostDetails(file string) {
-	var err error
-	if gw.hostDetails.PID, err = readPIDFromFile(file); err != nil {
-		mainLog.Error("Failed ot get host pid: ", err)
-	}
+	gw.hostDetails.PID = os.Getpid()
 	if gw.hostDetails.Hostname, err = os.Hostname(); err != nil {
 		mainLog.Error("Failed to get hostname: ", err)
+	}
+
+	gw.hostDetails.Address = gw.GetConfig().ListenAddress
+	if gw.hostDetails.Address == "" {
+		ips, err := getIpAddress()
+		if err != nil {
+			mainLog.Error("Failed to get node address: ", err)
+		}
+		if len(ips) > 0 {
+			gw.hostDetails.Address = ips[0]
+		}
 	}
 }
 
 func (gw *Gateway) getGlobalMDCBStorageHandler(keyPrefix string, hashKeys bool) storage.Handler {
 	localStorage := &storage.RedisCluster{KeyPrefix: keyPrefix, HashKeys: hashKeys, ConnectionHandler: gw.StorageConnectionHandler}
-	logger := logrus.New().WithFields(logrus.Fields{"prefix": "mdcb-storage-handler"})
+	localStorage.Connect()
+
+	logger := tyklog.Get().WithFields(logrus.Fields{"prefix": "mdcb-storage-handler"})
 
 	if gw.GetConfig().SlaveOptions.UseRPC {
 		return storage.NewMdcbStorage(
@@ -1555,6 +2292,7 @@ func (gw *Gateway) getGlobalMDCBStorageHandler(keyPrefix string, hashKeys bool) 
 				Gw:        gw,
 			},
 			logger,
+			nil,
 		)
 	}
 	return localStorage
@@ -1568,18 +2306,34 @@ func (gw *Gateway) getGlobalStorageHandler(keyPrefix string, hashKeys bool) stor
 			Gw:        gw,
 		}
 	}
-	return &storage.RedisCluster{KeyPrefix: keyPrefix, HashKeys: hashKeys, ConnectionHandler: gw.StorageConnectionHandler}
+	handler := &storage.RedisCluster{KeyPrefix: keyPrefix, HashKeys: hashKeys, ConnectionHandler: gw.StorageConnectionHandler}
+	handler.Connect()
+	return handler
 }
 
 func Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Set up signal handling for graceful shutdown
+	sigChan := make(chan os.Signal, 1)
+	// Only listen for SIGTERM which is what Kubernetes sends
+	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGINT)
+
+	// Initialize everything else as normal
 	cli.Init(confPaths)
 	cli.Parse()
 	// Stop gateway process if not running in "start" mode:
 	if !cli.DefaultMode {
 		os.Exit(0)
+	}
+
+	// Check for --conf flag BEFORE loading the config
+	if *cli.Conf != "" {
+		mainLog.Debugf("Using %s for configuration", *cli.Conf)
+		confPaths = []string{*cli.Conf}
+	} else {
+		mainLog.Debug("No configuration file defined, will try to use default (tyk.conf)")
 	}
 
 	gwConfig := config.Config{}
@@ -1593,18 +2347,44 @@ func Start() {
 		gwConfig = *defaultConfig
 	}
 
-	if gwConfig.PIDFileLocation == "" {
-		gwConfig.PIDFileLocation = "/var/run/tyk/tyk-gateway.pid"
-	}
-
 	gw := NewGateway(gwConfig, ctx)
+	gwConfig = gw.GetConfig()
 
-	if err := gw.initialiseSystem(); err != nil {
+	if err := gw.initSystem(); err != nil {
 		mainLog.Fatalf("Error initialising system: %v", err)
 	}
 
-	gwConfig = gw.GetConfig()
-	if gwConfig.ControlAPIPort == 0 {
+	shutdownComplete := make(chan struct{})
+	go func() {
+		sig := <-sigChan
+		mainLog.Infof("Shutdown signal received: %v. Initiating graceful shutdown...", sig)
+
+		gw.shuttingDown.Store(true)
+		if gwConfig.GracefulShutdownDelaySeconds > 0 {
+			mainLog.Infof("Delaying graceful shutdown for %d seconds", gwConfig.GracefulShutdownDelaySeconds)
+
+			select {
+			case <-time.After(time.Duration(gwConfig.GracefulShutdownDelaySeconds) * time.Second):
+			}
+		}
+
+		cancel()
+
+		// we need to set default cfg value here as the ctx is created before the afterconf is executed
+		if gwConfig.GracefulShutdownTimeoutDuration == 0 {
+			gwConfig.GracefulShutdownTimeoutDuration = config.GracefulShutdownDefaultDuration
+		}
+
+		shutdownCtx, shutdownCancel := context.WithTimeout(
+			context.Background(), time.Duration(gwConfig.GracefulShutdownTimeoutDuration)*time.Second)
+		defer shutdownCancel()
+		if err := gw.gracefulShutdown(shutdownCtx); err != nil {
+			mainLog.Errorf("Graceful shutdown error: %v", err)
+		}
+		close(shutdownComplete)
+	}()
+
+	if !gw.isRunningTests() && gwConfig.ControlAPIPort == 0 {
 		mainLog.Warn("The control_api_port should be changed for production")
 	}
 
@@ -1643,19 +2423,9 @@ func Start() {
 		defer trace.Close()
 	}
 
-	gw.TracerProvider = otel.InitOpenTelemetry(gw.ctx, mainLog.Logger, &gwConfig.OpenTelemetry,
-		gw.GetNodeID(),
-		VERSION,
-		gw.GetConfig().SlaveOptions.UseRPC,
-		gw.GetConfig().SlaveOptions.GroupID,
-		gw.GetConfig().DBAppConfOptions.NodeIsSegmented,
-		gw.GetConfig().DBAppConfOptions.Tags)
+	gw.InitOpenTelemetryInstruments()
 
 	gw.start()
-	configs := gw.GetConfig()
-	go gw.StorageConnectionHandler.Connect(gw.ctx, func() {
-		gw.reloadURLStructure(func() {})
-	}, &configs)
 
 	unix := time.Now().Unix()
 
@@ -1709,46 +2479,13 @@ func Start() {
 	if err != nil {
 		mainLog.WithError(err).Error("waiting")
 	}
-	mainLog.Info("Stop signal received.")
-	if err = gw.DefaultProxyMux.again.Close(); err != nil {
-		mainLog.Error("Closing listeners: ", err)
-	}
-	// stop analytics workers
-	if gwConfig.EnableAnalytics && gw.Analytics.Store == nil {
-		gw.Analytics.Stop()
-	}
-
-	// write pprof profiles
-	writeProfiles()
-
-	if gwConfig.UseDBAppConfigs {
-		mainLog.Info("Stopping heartbeat...")
-		gw.DashService.StopBeating()
-		time.Sleep(2 * time.Second)
-		err := gw.DashService.DeRegister()
-		if err != nil {
-			mainLog.WithError(err).Error("deregistering in dashboard")
-		}
-	}
-	if gwConfig.SlaveOptions.UseRPC {
-		store := RPCStorageHandler{
-			DoReload: gw.DoReload,
-			Gw:       gw,
-		}
-
-		err := store.Disconnect()
-		if err != nil {
-			mainLog.WithError(err).Error("deregistering in MDCB")
-		}
-	}
-
-	mainLog.Info("Terminating.")
-
 	time.Sleep(time.Second)
+	<-shutdownComplete
+	os.Exit(0)
 }
 
 func writeProfiles() {
-	if *cli.BlockProfile {
+	if cli.BlockProfile != nil && *cli.BlockProfile {
 		f, err := os.Create("tyk.blockprof")
 		if err != nil {
 			panic(err)
@@ -1758,7 +2495,7 @@ func writeProfiles() {
 		}
 		f.Close()
 	}
-	if *cli.MutexProfile {
+	if cli.MutexProfile != nil && *cli.MutexProfile {
 		f, err := os.Create("tyk.mutexprof")
 		if err != nil {
 			panic(err)
@@ -1802,6 +2539,7 @@ func (gw *Gateway) start() {
 
 		gw.RPCListener.Connect()
 		go gw.rpcReloadLoop(slaveOptions.RPCKey)
+		go gw.idpReloadLoop(slaveOptions.RPCKey)
 		go gw.RPCListener.StartRPCKeepaliveWatcher()
 		go gw.RPCListener.StartRPCLoopCheck(slaveOptions.RPCKey)
 	}
@@ -1835,12 +2573,12 @@ func handleDashboardRegistration(gw *Gateway) {
 	dashboardServiceInit(gw)
 
 	// connStr := buildDashboardConnStr("/register/node")
-	if err := gw.DashService.Register(); err != nil {
-		dashLog.Fatal("Registration failed: ", err)
+	if err := gw.DashService.Register(gw.ctx); err != nil {
+		dashLog.Error("Registration failed: ", err)
 	}
 
 	go func() {
-		beatErr := gw.DashService.StartBeating()
+		beatErr := gw.DashService.StartBeating(gw.ctx)
 		if beatErr != nil {
 			dashLog.Error("Could not start beating. ", beatErr.Error())
 		}
@@ -1850,15 +2588,13 @@ func handleDashboardRegistration(gw *Gateway) {
 func (gw *Gateway) startDRL() {
 	gwConfig := gw.GetConfig()
 
-	disabled := gwConfig.ManagementNode || gwConfig.EnableSentinelRateLimiter || gw.GetConfig().EnableRedisRollingLimiter
-
 	gw.drlOnce.Do(func() {
 		drlManager := &drl.DRL{}
-		gw.SessionLimiter = NewSessionLimiter(gw.ctx, &gwConfig, drlManager)
+		gw.SessionLimiter = NewSessionLimiter(gw.ctx, &gwConfig, drlManager, &gwConfig.ExternalServices)
 
 		gw.DRLManager = drlManager
 
-		if disabled {
+		if gw.isDRLDisabled() {
 			return
 		}
 
@@ -1873,6 +2609,12 @@ func (gw *Gateway) startDRL() {
 
 		gw.startRateLimitNotifications()
 	})
+}
+
+func (gw *Gateway) isDRLDisabled() bool {
+	gwConfig := gw.GetConfig()
+
+	return gwConfig.ManagementNode || gwConfig.EnableSentinelRateLimiter || gwConfig.EnableRedisRollingLimiter || gwConfig.EnableFixedWindowRateLimiter
 }
 
 func (gw *Gateway) setupPortsWhitelist() {
@@ -1901,7 +2643,9 @@ func (gw *Gateway) setupPortsWhitelist() {
 
 func (gw *Gateway) startServer() {
 	// Ensure that Control listener and default http listener running on first start
-	muxer := &proxyMux{}
+	muxer := &proxyMux{
+		track404Logs: gw.GetConfig().Track404Logs,
+	}
 
 	router := mux.NewRouter()
 	gw.loadControlAPIEndpoints(router)
@@ -1927,7 +2671,10 @@ func (gw *Gateway) startServer() {
 	mainLog.Info("--> Listening on address: ", address)
 	mainLog.Info("--> Listening on port: ", gw.GetConfig().ListenPort)
 	mainLog.Info("--> PID: ", gw.hostDetails.PID)
-	if !rpc.IsEmergencyMode() {
+
+	if gw.GetConfig().UseDBAppConfigs {
+		gw.DoReloadWithRetry(gw.ctx)
+	} else {
 		gw.DoReload()
 	}
 }
@@ -1936,8 +2683,201 @@ func (gw *Gateway) GetConfig() config.Config {
 	return gw.config.Load().(config.Config)
 }
 
+func (gw *Gateway) GetCertificateManager() certs.CertificateManager {
+	return gw.CertificateManager
+}
+
+// GetCompiledErrorOverrides returns the compiled error overrides for O(1) lookup.
+func (gw *Gateway) GetCompiledErrorOverrides() *CompiledErrorOverrides {
+	return gw.compiledErrorOverrides.Load()
+}
+
+// SetCompiledErrorOverrides stores the compiled error overrides.
+func (gw *Gateway) SetCompiledErrorOverrides(compiled *CompiledErrorOverrides) {
+	gw.compiledErrorOverrides.Store(compiled)
+}
+
 func (gw *Gateway) SetConfig(conf config.Config, skipReload ...bool) {
 	gw.configMu.Lock()
 	gw.config.Store(conf)
 	gw.configMu.Unlock()
+
+	if crypto.SetLegacyTLSDefaults(conf.LegacyTLSDefaultsEnabled()) && conf.LegacyTLSDefaultsEnabled() {
+		mainLog.Warn(crypto.LegacyTLSDefaultsWarning)
+	}
+
+	// Invalidate cached config viewer so the next request rebuilds it
+	// with the updated configuration.
+	if gw.configViewerCache != nil {
+		gw.configViewerCache.invalidate()
+	}
+}
+
+// shutdownHTTPServer gracefully shuts down an HTTP server
+func (gw *Gateway) shutdownHTTPServer(ctx context.Context, server *http.Server, port int, wg *sync.WaitGroup, errChan chan<- error) {
+	if server == nil {
+		return
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		mainLog.Infof("Shutting down HTTP server on %s", server.Addr)
+
+		// Server.Shutdown gracefully shuts down the server without
+		// interrupting any active connections
+		if err := server.Shutdown(ctx); err != nil {
+			mainLog.Errorf("Error shutting down HTTP server on port %d: %v", port, err)
+			select {
+			case errChan <- err:
+			default:
+				// Channel closed, ignore
+			}
+		}
+	}()
+}
+
+// shutdownTCPProxy gracefully shuts down a TCP proxy
+func (gw *Gateway) shutdownTCPProxy(ctx context.Context, listener net.Listener, port int, protocol string, proxy *tcp.Proxy, wg *sync.WaitGroup, errChan chan<- error) {
+	if proxy == nil || listener == nil {
+		return
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		mainLog.Infof("Shutting down TCP proxy on port %d (%s)", port, protocol)
+
+		// Set the shutdown context to signal existing connections to terminate gracefully
+		proxy.SetShutdownContext(ctx)
+
+		// Close the listener to stop accepting new connections
+		// Note: This will cause Serve() to exit, but existing connections continue
+		if err := listener.Close(); err != nil {
+			mainLog.Errorf("Error shutting down TCP proxy listener on port %d: %v", port, err)
+			select {
+			case errChan <- err:
+			default:
+				// Channel closed, ignore
+			}
+		}
+
+		// Wait for all active connections to finish or timeout
+		if err := proxy.Shutdown(ctx); err != nil {
+			mainLog.Warnf("TCP proxy shutdown timeout on port %d: %v", port, err)
+		} else {
+			mainLog.Debugf("TCP proxy gracefully shut down on port %d", port)
+		}
+	}()
+}
+
+// gracefulShutdown performs a graceful shutdown of all services
+func (gw *Gateway) gracefulShutdown(ctx context.Context) error {
+	mainLog.Info("Stop signal received.")
+	mainLog.Info("Gracefully shutting down services...")
+	mainLog.Info("Waiting for in-flight requests to complete...")
+	var wg sync.WaitGroup
+	errChan := make(chan error, 10) // Buffer for potential errors
+
+	// Shutdown all HTTP servers and TCP proxies in the proxy mux
+	gw.DefaultProxyMux.Lock()
+	for _, p := range gw.DefaultProxyMux.proxies {
+		if p.httpServer != nil {
+			gw.shutdownHTTPServer(ctx, p.httpServer, p.port, &wg, errChan)
+		}
+		if p.tcpProxy != nil && p.listener != nil {
+			gw.shutdownTCPProxy(ctx, p.listener, p.port, p.protocol, p.tcpProxy, &wg, errChan)
+		}
+	}
+	gw.DefaultProxyMux.Unlock()
+
+	// Wait for all servers to shut down or timeout
+	serverShutdownDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(serverShutdownDone)
+	}()
+
+	select {
+	case <-serverShutdownDone:
+		mainLog.Info("All HTTP servers and TCP proxies gracefully shut down")
+	case <-ctx.Done():
+		mainLog.Warning("Shutdown timeout reached, some connections may have been terminated")
+		// Wait for goroutines to finish even after timeout to prevent panic
+		<-serverShutdownDone
+	}
+
+	// Flush and shut down OTel metrics provider
+	if gw.MetricInstruments != nil {
+		if err := gw.MetricInstruments.Shutdown(ctx); err != nil {
+			mainLog.Warnf("Error shutting down OTel metrics: %v", err)
+		}
+	}
+
+	// Close all cache stores and other resources
+	mainLog.Info("Closing cache stores and other resources...")
+
+	gw.cacheClose()
+
+	mainLog.Info("Closing KV registry provider connections")
+	gw.closeKVRegistry(ctx)
+
+	// Check if there were any errors during shutdown
+	close(errChan)
+	var shutdownErrors []error
+	for err := range errChan {
+		if err != nil {
+			mainLog.Errorf("Error during shutdown: %v", err)
+			shutdownErrors = append(shutdownErrors, err)
+		}
+	}
+
+	if len(shutdownErrors) > 0 {
+		mainLog.Errorf("Encountered %d errors during shutdown", len(shutdownErrors))
+		return fmt.Errorf("encountered %d errors during shutdown", len(shutdownErrors))
+	}
+
+	mainLog.Info("All services gracefully shut down")
+	if err := gw.DefaultProxyMux.again.Close(); err != nil {
+		mainLog.Error("Closing listeners: ", err)
+	}
+	if gw.GetConfig().EnableAnalytics && gw.Analytics.Store == nil {
+		gw.Analytics.Stop()
+	}
+	writeProfiles()
+
+	if gw.GetConfig().UseDBAppConfigs {
+		mainLog.Info("Stopping heartbeat...")
+		gw.DashService.StopBeating()
+		time.Sleep(2 * time.Second)
+		err := gw.DashService.DeRegister()
+		if err != nil {
+			mainLog.WithError(err).Error("deregistering in dashboard")
+		}
+	}
+
+	if gw.GetConfig().SlaveOptions.UseRPC {
+		store := RPCStorageHandler{
+			DoReload: gw.DoReload,
+			Gw:       gw,
+		}
+		if err := store.Disconnect(); err != nil {
+			mainLog.WithError(err).Error("deregistering in MDCB")
+		}
+	}
+	mainLog.Info("Terminating.")
+	return nil
+}
+
+func buildJWKSCache(cfg config.Config) *cache.MemRepository {
+	var jwkCacheExpiration int64 = externalOAuthJWKCacheExpiration
+
+	if cfg.JWKS.Cache.Timeout > 0 {
+		jwkCacheExpiration = cfg.JWKS.Cache.Timeout
+	}
+
+	return cache.New(
+		jwkCacheExpiration,
+		externalOAuthJWKCacheCleanupInterval,
+	)
 }

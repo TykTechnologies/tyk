@@ -44,14 +44,35 @@ var tests = []struct {
 	},
 	{
 		"WrongType", `{"enable_jsvm": 3}`,
-		"cannot unmarshal number into Go struct field Config.enable_jsvm of type bool",
+		"cannot unmarshal number into Go struct field .enable_jsvm of type bool",
 	},
 	{
 		"FieldTypo", `{"enable_jsvmm": true}`,
 		"Additional property enable_jsvmm is not allowed",
 	},
 	{"Empty", `{}`, nil},
+	{"LegacyTLSDefaultsTrue", `{"legacy_tls_defaults": true}`, nil},
+	{"LegacyTLSDefaultsFalse", `{"legacy_tls_defaults": false}`, nil},
+	{"LegacyTLSDefaultsNull", `{"legacy_tls_defaults": null}`, nil},
+	{
+		"LegacyTLSDefaultsWrongType", `{"legacy_tls_defaults": "yes"}`,
+		"legacy_tls_defaults of type bool",
+	},
 	{"Default", onDefaults(`{}`), nil},
+	{
+		"TrustedProxyCIDRs", `{"http_server_options":{"trusted_proxy_cidrs":["10.0.0.0/8","2001:db8::/32"]}}`, nil,
+	},
+	{
+		"NullTrustedProxyCIDRs", `{"http_server_options":{"trusted_proxy_cidrs":null}}`, nil,
+	},
+	{
+		"WrongTrustedProxyCIDRsType", `{"http_server_options":{"trusted_proxy_cidrs":"10.0.0.0/8"}}`,
+		"cannot unmarshal string into Go struct field .http_server_options.trusted_proxy_cidrs of type []string",
+	},
+	{
+		"WrongTrustedProxyCIDRItemType", `{"http_server_options":{"trusted_proxy_cidrs":[42]}}`,
+		"cannot unmarshal number into .http_server_options.trusted_proxy_cidrs.0 of type string",
+	},
 	{"OldMonitor", `{"Monitor": {}}`, nil},
 	{"NullObject", `{"event_handlers": null}`, nil},
 	{
@@ -79,6 +100,19 @@ var tests = []struct {
 		`policies.policy_source: policies.policy_source must be one of the following: "", "service", "rpc"`,
 	},
 	{
+		"KVFileBasePath", `{"kv": {"file": {"base_path": "/etc/tyk/secrets"}}}`, nil,
+	},
+	{
+		"KVStores",
+		`{"kv": {"stores": {"vault": {"type": "hashicorp_vault", "required": false, "config": {"address": "https://vault.internal:8200", "token": "kv://env/VAULT_TOKEN", "kv_version": 2}}}}}`,
+		nil,
+	},
+	{
+		"KVStoreFieldTypo",
+		`{"kv": {"stores": {"x": {"typ": "env"}}}}`,
+		`Additional property typ is not allowed`,
+	},
+	{
 		"MalformedDnsCacheEntry", `{"dns_cache": { "enabled": true, "tttl": 10} }`,
 		`dns_cache: Additional property tttl is not allowed`,
 	},
@@ -93,6 +127,14 @@ var tests = []struct {
 	{
 		"InvalidDnsCacheMultipleIPsHandleStrategy", `{"dns_cache": { "enabled": true, "ttl": 1, "multiple_ips_handle_strategy": "true" } }`,
 		`dns_cache.multiple_ips_handle_strategy: dns_cache.multiple_ips_handle_strategy must be one of the following: "pick_first", "random", "no_cache"`,
+	},
+	{
+		"InvalidErrorOverridesResponseStatusCode", `{"error_overrides": {"400": [{"response": {"status_code": "not-an-int"}}]}}`,
+		"cannot unmarshal string into Go struct field .error_overrides.400.0.response.status_code of type int",
+	},
+	{
+		"InvalidErrorOverridesMissingRequired", `{"error_overrides": {"400": [{}]}}`,
+		"error_overrides.400.0: response is required",
 	},
 }
 

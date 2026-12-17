@@ -1,0 +1,2385 @@
+{
+  "$schema": "http://json-schema.org/draft-04/schema#",
+  "type": "object",
+  "properties": {
+    "info": {
+      "$ref": "#/definitions/X-Tyk-Info"
+    },
+    "server": {
+      "$ref": "#/definitions/X-Tyk-Server"
+    },
+    "middleware": {
+      "$ref": "#/definitions/X-Tyk-Middleware"
+    },
+    "errorOverrides": {
+      "$ref": "#/definitions/X-Tyk-ErrorOverrides"
+    }
+  },
+  "required": [
+    "info",
+    "server"
+  ],
+  "definitions": {
+    "X-Tyk-ServiceDiscovery": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "queryEndpoint": {
+          "type": "string"
+        },
+        "dataPath": {
+          "type": "string"
+        },
+        "useNestedQuery": {
+          "type": "boolean"
+        },
+        "parentDataPath": {
+          "type": "string"
+        },
+        "portDataPath": {
+          "type": "string"
+        },
+        "useTargetList": {
+          "type": "boolean"
+        },
+        "cache": {
+          "$ref": "#/definitions/X-Tyk-ServiceDiscoveryCache"
+        },
+        "cacheTimeout": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "targetPath": {
+          "type": "string"
+        },
+        "endpointReturnsList": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-ServiceDiscoveryCache": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-DetailedActivityLogs": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-AuthSource": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-MutualTLS": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "domainToCertificateMapping": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-DomainToCertificate"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "domainToCertificateMapping"
+      ]
+    },
+    "X-Tyk-DomainToCertificate": {
+      "type": "object",
+      "properties": {
+        "domain": {
+          "$ref": "#/definitions/X-Tyk-DomainDef"
+        },
+        "certificate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain",
+        "certificate"
+      ]
+    },
+    "X-Tyk-CertificatePinning": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "domainToPublicKeysMapping": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-PinnedPublicKeys"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "domainToPublicKeysMapping"
+      ]
+    },
+    "X-Tyk-PinnedPublicKeys": {
+      "type": "object",
+      "properties": {
+        "domain": {
+          "$ref": "#/definitions/X-Tyk-DomainDef"
+        },
+        "publicKeys": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    "X-Tyk-ClientToPolicy": {
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "string"
+        },
+        "policyId": {
+          "type": "string"
+        }
+      }
+    },
+    "X-Tyk-Provider": {
+      "type": "object",
+      "properties": {
+        "issuer": {
+          "type": "string"
+        },
+        "clientToPolicyMapping": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-ClientToPolicy"
+            }
+          ]
+        }
+      }
+    },
+    "X-Tyk-ScopeToPolicy": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string"
+        },
+        "policyId": {
+          "type": "string"
+        }
+      }
+    },
+    "X-Tyk-Scopes": {
+      "type": "object",
+      "properties": {
+        "claimName": {
+          "type": "string"
+        },
+        "scopeToPolicyMapping": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-ScopeToPolicy"
+            }
+          ]
+        }
+      }
+    },
+    "X-Tyk-ClientCertificates": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "allowlist": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    "X-Tyk-PluginConfig": {
+      "type": "object",
+      "properties": {
+        "driver": {
+          "type": "string",
+          "enum": [
+            "otto",
+            "python",
+            "lua",
+            "grpc",
+            "goplugin"
+          ]
+        },
+        "bundle": {
+          "$ref": "#/definitions/X-Tyk-PluginBundle"
+        },
+        "data": {
+          "$ref": "#/definitions/X-Tyk-PluginConfigData"
+        }
+      }
+    },
+    "X-Tyk-PluginConfigData": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "enabled",
+        "value"
+      ]
+    },
+    "X-Tyk-CustomPluginConfig": {
+      "type": "object",
+      "properties": {
+        "plugins": {
+          "$ref": "#/definitions/X-Tyk-CustomPlugins"
+        }
+      }
+    },
+    "X-Tyk-CustomPlugins": {
+      "type": "array",
+      "items": [
+        {
+          "$ref": "#/definitions/X-Tyk-CustomPluginDefinition"
+        }
+      ],
+      "minItems": 1
+    },
+    "X-Tyk-CustomPluginDefinition": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "functionName": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "rawBodyOnly": {
+          "type": "boolean"
+        },
+        "requireSession": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "functionName"
+      ]
+    },
+    "X-Tyk-IDExtractorConfig": {
+      "type": "object",
+      "properties": {
+        "headerName": {
+          "type": "string"
+        },
+        "formParamName": {
+          "type": "string"
+        },
+        "regexp": {
+          "type": "string"
+        },
+        "regexpMatchIndex": {
+          "type": "integer"
+        },
+        "xPathExp": {
+          "type": "string"
+        }
+      }
+    },
+    "X-Tyk-IDExtractor": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "body",
+            "header",
+            "form"
+          ]
+        },
+        "with": {
+          "type": "string",
+          "enum": [
+            "value",
+            "xpath",
+            "regex"
+          ]
+        },
+        "config": {
+          "$ref": "#/definitions/X-Tyk-IDExtractorConfig"
+        }
+      },
+      "required": [
+        "enabled",
+        "source",
+        "with",
+        "config"
+      ]
+    },
+    "X-Tyk-AuthenticationPlugin": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "functionName": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "rawBodyOnly": {
+          "type": "boolean"
+        },
+        "idExtractor": {
+          "$ref": "#/definitions/X-Tyk-IDExtractor"
+        }
+      },
+      "required": [
+        "enabled",
+        "functionName"
+      ]
+    },
+    "X-Tyk-PluginBundle": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "\\S+"
+        }
+      },
+      "required": [
+        "enabled",
+        "path"
+      ]
+    },
+    "X-Tyk-CORS": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "maxAge": {
+          "type": "integer"
+        },
+        "allowCredentials": {
+          "type": "boolean"
+        },
+        "exposedHeaders": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "allowedHeaders": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "optionsPassthrough": {
+          "type": "boolean"
+        },
+        "debug": {
+          "type": "boolean"
+        },
+        "allowedOrigins": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "allowedMethods": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-Cache": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "cacheAllSafeRequests": {
+          "type": "boolean"
+        },
+        "cacheResponseCodes": {
+          "type": "array",
+          "items": [
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "cacheByHeaders": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "enableUpstreamCacheControl": {
+          "type": "boolean"
+        },
+        "controlTTLHeaderName": {
+          "type": "string"
+        }
+      }
+    },
+    "X-Tyk-Global": {
+      "type": "object",
+      "properties": {
+        "pluginConfig": {
+          "$ref": "#/definitions/X-Tyk-PluginConfig"
+        },
+        "cors": {
+          "$ref": "#/definitions/X-Tyk-CORS"
+        },
+        "prePlugin": {
+          "$ref": "#/definitions/X-Tyk-CustomPluginConfig"
+        },
+        "prePlugins": {
+          "$ref": "#/definitions/X-Tyk-CustomPlugins"
+        },
+        "postAuthenticationPlugin": {
+          "$ref": "#/definitions/X-Tyk-CustomPluginConfig"
+        },
+        "postAuthenticationPlugins": {
+          "$ref": "#/definitions/X-Tyk-CustomPlugins"
+        },
+        "postPlugin": {
+          "$ref": "#/definitions/X-Tyk-CustomPluginConfig"
+        },
+        "postPlugins": {
+          "$ref": "#/definitions/X-Tyk-CustomPlugins"
+        },
+        "responsePlugin": {
+          "$ref": "#/definitions/X-Tyk-CustomPluginConfig"
+        },
+        "responsePlugins": {
+          "$ref": "#/definitions/X-Tyk-CustomPlugins"
+        },
+        "cache": {
+          "$ref": "#/definitions/X-Tyk-Cache"
+        },
+        "transformRequestHeaders": {
+          "$ref": "#/definitions/X-Tyk-TransformHeaders"
+        },
+        "transformResponseHeaders": {
+          "$ref": "#/definitions/X-Tyk-TransformHeaders"
+        },
+        "contextVariables": {
+          "$ref": "#/definitions/X-Tyk-ContextVariables"
+        },
+        "trafficLogs": {
+          "$ref": "#/definitions/X-Tyk-TrafficLogs"
+        }
+      }
+    },
+    "X-Tyk-Allowance": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "ignoreCase": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-TransformRequestMethod": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "toMethod": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "toMethod"
+      ]
+    },
+    "X-Tyk-TransformBody": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "json",
+            "xml"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "path"
+          ]
+        }
+      ],
+      "required": [
+        "enabled",
+        "format"
+      ],
+      "minProperties": 3
+    },
+    "X-Tyk-TransformHeaders": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "remove": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "add": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-Header"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-CachePlugin": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "cacheByRegex": {
+          "type": "string"
+        },
+        "cacheResponseCodes": {
+          "type": "array",
+          "items": [
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "timeout": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-EnforceTimeout": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration": {
+          "type": "string",
+          "pattern": "^(\\d+(?:\\.\\d+)?m)?(\\d+(?:\\.\\d+)?s)?(\\d+(?:\\.\\d+)?ms)?$"
+        }
+      },
+      "required": ["enabled"]
+    },
+    "X-Tyk-ValidateRequest": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "errorResponseCode": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-MockResponse": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "integer"
+        },
+        "body": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-Header"
+            }
+          ]
+        },
+        "fromOASExamples": {
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "code": {
+              "type": "integer"
+            },
+            "contentType": {
+              "type": "string"
+            },
+            "exampleName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "enabled"
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-RequestSizeLimit": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "enabled",
+        "value"
+      ]
+    },
+    "X-Tyk-VirtualEndpoint": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "functionName": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "proxyOnError": {
+          "type": "boolean"
+        },
+        "requireSession": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "functionName"
+      ]
+    },
+    "X-Tyk-URLRewrite": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "rewriteTo": {
+          "type": "string"
+        },
+        "triggers": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-URLRewriteTrigger"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "pattern",
+        "rewriteTo"
+      ]
+    },
+    "X-Tyk-TrackEndpoint": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-URLRewriteTrigger": {
+      "type": "object",
+      "properties": {
+        "condition": {
+          "enum": [
+            "any",
+            "all"
+          ]
+        },
+        "rewriteTo": {
+          "type": "string"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/X-Tyk-URLRewriteRule"
+              },
+              {
+                "$ref": "#/definitions/X-Tyk-URLRewriteRuleForRequestBody"
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "condition",
+        "rewriteTo"
+      ]
+    },
+    "X-Tyk-URLRewriteRuleForRequestBody": {
+      "type": "object",
+      "properties": {
+        "in": {
+          "enum": [
+            "requestBody"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "negate": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "in",
+        "pattern"
+      ]
+    },
+    "X-Tyk-URLRewriteRule": {
+      "type": "object",
+      "properties": {
+        "in": {
+          "enum": [
+            "query",
+            "path",
+            "header",
+            "sessionMetadata",
+            "requestContext"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "negate": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "in",
+        "name",
+        "pattern"
+      ]
+    },
+    "X-Tyk-EndpointPostPlugin": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "functionName": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "functionName",
+        "path"
+      ]
+    },
+    "X-Tyk-Internal": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-Operation": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "$ref": "#/definitions/X-Tyk-Allowance"
+        },
+        "block": {
+          "$ref": "#/definitions/X-Tyk-Allowance"
+        },
+        "ignoreAuthentication": {
+          "$ref": "#/definitions/X-Tyk-Allowance"
+        },
+        "internal": {
+          "$ref": "#/definitions/X-Tyk-Internal"
+        },
+        "transformRequestMethod": {
+          "$ref": "#/definitions/X-Tyk-TransformRequestMethod"
+        },
+        "transformRequestBody": {
+          "$ref": "#/definitions/X-Tyk-TransformBody"
+        },
+        "transformResponseBody": {
+          "$ref": "#/definitions/X-Tyk-TransformBody"
+        },
+        "transformRequestHeaders": {
+          "$ref": "#/definitions/X-Tyk-TransformHeaders"
+        },
+        "transformResponseHeaders": {
+          "$ref": "#/definitions/X-Tyk-TransformHeaders"
+        },
+        "virtualEndpoint": {
+          "$ref": "#/definitions/X-Tyk-VirtualEndpoint"
+        },
+        "trackEndpoint": {
+          "$ref": "#/definitions/X-Tyk-TrackEndpoint"
+        },
+        "doNotTrackEndpoint": {
+          "$ref": "#/definitions/X-Tyk-TrackEndpoint"
+        },
+        "circuitBreaker": {
+          "$ref": "#/definitions/X-Tyk-CircuitBreaker"
+        },
+        "urlRewrite": {
+          "$ref": "#/definitions/X-Tyk-URLRewrite"
+        },
+        "postPlugins": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-EndpointPostPlugin"
+            }
+          ]
+        },
+        "cache": {
+          "$ref": "#/definitions/X-Tyk-CachePlugin"
+        },
+        "enforceTimeout": {
+          "$ref": "#/definitions/X-Tyk-EnforceTimeout"
+        },
+        "validateRequest": {
+          "$ref": "#/definitions/X-Tyk-ValidateRequest"
+        },
+        "mockResponse": {
+          "$ref": "#/definitions/X-Tyk-MockResponse"
+        },
+        "requestSizeLimit": {
+          "$ref": "#/definitions/X-Tyk-RequestSizeLimit"
+        },
+        "rateLimit": {
+          "$ref": "#/definitions/X-Tyk-RateLimit"
+        },
+        "scopeCheck": {
+          "$ref": "#/definitions/X-Tyk-ScopeCheck"
+        },
+        "exchange": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-Exchange"
+        }
+      }
+    },
+    "X-Tyk-ScopeCheck": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-Operations": {
+      "type": "object",
+      "patternProperties": {
+        "\\S+": {
+          "$ref": "#/definitions/X-Tyk-Operation"
+        }
+      }
+    },
+    "X-Tyk-Middleware": {
+      "type": "object",
+      "properties": {
+        "global": {
+          "$ref": "#/definitions/X-Tyk-Global"
+        },
+        "operations": {
+          "$ref": "#/definitions/X-Tyk-Operations"
+        }
+      }
+    },
+    "X-Tyk-ListenPath": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string",
+          "pattern": "\\S+"
+        },
+        "strip": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "value"
+      ]
+    },
+    "X-Tyk-HMAC": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "allowedAlgorithms": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "allowedClockSkew": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-OIDC": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "segregateByClientId": {
+          "type": "boolean"
+        },
+        "providers": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-Provider"
+            }
+          ]
+        },
+        "scopes": {
+          "$ref": "#/definitions/X-Tyk-Scopes"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-CustomPluginAuthentication": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "config": {
+          "$ref": "#/definitions/X-Tyk-AuthenticationPlugin"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-CertificateAuth": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "X-Tyk-Authentication": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "stripAuthorizationData": {
+          "type": "boolean"
+        },
+        "baseIdentityProvider": {
+          "type": "string",
+          "enum": [
+            "auth_token",
+            "hmac_key",
+            "basic_auth_user",
+            "jwt_claim",
+            "oidc_user",
+            "oauth_key",
+            "custom_auth",
+            ""
+          ]
+        },
+        "hmac": {
+          "$ref": "#/definitions/X-Tyk-HMAC"
+        },
+        "oidc": {
+          "$ref": "#/definitions/X-Tyk-OIDC"
+        },
+        "custom": {
+          "$ref": "#/definitions/X-Tyk-CustomPluginAuthentication"
+        },
+        "securitySchemes": {
+          "type": "object",
+          "patternProperties": {
+            "^[a-zA-Z0-9\\.\\-_]+$": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/X-Tyk-Token"
+                },
+                {
+                  "$ref": "#/definitions/X-Tyk-JWT"
+                },
+                {
+                  "$ref": "#/definitions/X-Tyk-Basic"
+                },
+                {
+                  "$ref": "#/definitions/X-Tyk-OAuth"
+                },
+                {
+                  "$ref": "#/definitions/X-Tyk-ExternalOAuth"
+                },
+                {
+                  "$ref": "#/definitions/X-Tyk-OAuth2"
+                }
+              ]
+            }
+          }
+        },
+        "protectedResourceMetadata": {
+          "$ref": "#/definitions/X-Tyk-ProtectedResourceMetadata"
+        },
+        "certificateAuth": {
+          "$ref": "#/definitions/X-Tyk-CertificateAuth"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-ProtectedResourceMetadata": {
+      "type": "object",
+      "deprecated": true,
+      "description": "Deprecated. Use securitySchemes[<name>].oauth2.protectedResourceMetadata (X-Tyk-OAuth2-PRM) instead. The legacy top-level block is kept for downgrade safety and will be removed in a future major version.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "wellKnownPath": {
+          "type": "string"
+        },
+        "resource": {
+          "type": "string"
+        },
+        "authorizationServers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scopesSupported": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "enabled",
+        "resource"
+      ]
+    },
+    "X-Tyk-Server": {
+      "type": "object",
+      "properties": {
+        "listenPath": {
+          "$ref": "#/definitions/X-Tyk-ListenPath"
+        },
+        "slug": {
+          "type": "string",
+          "description": "Legacy field, unused from v5.3.0 but retained for backward compatibility."
+        },
+        "authentication": {
+          "$ref": "#/definitions/X-Tyk-Authentication"
+        },
+        "clientCertificates": {
+          "$ref": "#/definitions/X-Tyk-ClientCertificates"
+        },
+        "gatewayTags": {
+          "$ref": "#/definitions/X-Tyk-GatewayTags"
+        },
+        "customDomain": {
+          "$ref": "#/definitions/X-Tyk-CustomDomain"
+        },
+        "detailedActivityLogs": {
+          "$ref": "#/definitions/X-Tyk-DetailedActivityLogs"
+        },
+        "detailedTracing": {
+          "$ref": "#/definitions/X-Tyk-DetailedTracing"
+        },
+        "eventHandlers": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-EventHandlers"
+            }
+          ]
+        },
+        "contextVariables": {
+          "$ref": "#/definitions/X-Tyk-ContextVariables"
+        }
+      },
+      "required": [
+        "listenPath"
+      ]
+    },
+    "X-Tyk-GatewayTags": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "tags": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "tags"
+      ]
+    },
+    "X-Tyk-State": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "internal": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "active"
+      ]
+    },
+    "X-Tyk-Versioning": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S+"
+        },
+        "default": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string",
+          "pattern": "\\S+"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "\\S+"
+        },
+        "versions": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-VersionToID"
+            }
+          ]
+        },
+        "stripVersioningData": {
+          "type": "boolean"
+        },
+        "fallbackToDefault": {
+          "type": "boolean"
+        },
+        "urlVersioningPattern": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "location",
+        "key",
+        "versions"
+      ]
+    },
+    "X-Tyk-VersionToID": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "\\S+"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "\\S+"
+        }
+      },
+      "required": [
+        "name",
+        "id"
+      ]
+    },
+    "X-Tyk-Info": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "dbId": {
+          "type": "string"
+        },
+        "orgId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S+"
+        },
+        "expiration": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/X-Tyk-State"
+        },
+        "versioning": {
+          "$ref": "#/definitions/X-Tyk-Versioning"
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ]
+    },
+    "X-Tyk-ExtractCredentialsFromBody": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "userRegexp": {
+          "type": "string"
+        },
+        "passwordRegexp": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-Notifications": {
+      "type": "object",
+      "properties": {
+        "sharedSecret": {
+          "type": "string"
+        },
+        "onKeyChangeUrl": {
+          "type": "string"
+        }
+      }
+    },
+    "X-Tyk-Signature": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "algorithm": {
+          "type": "string"
+        },
+        "header": {
+          "type": "string"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "secret": {
+          "type": "string"
+        },
+        "allowedClockSkew": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "errorCode": {
+          "type": "integer"
+        },
+        "errorMessage": {
+          "type": "string"
+        }
+      }
+    },
+    "X-Tyk-Token": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "enableClientCertificate": {
+          "type": "boolean"
+        },
+        "signatureValidation": {
+          "$ref": "#/definitions/X-Tyk-Signature"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-JWT": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "source": {
+          "type": "string"
+        },
+        "signingMethod": {
+          "type": "string"
+        },
+        "identityBaseField": {
+          "type": "string"
+        },
+        "skipKid": {
+          "type": "boolean"
+        },
+        "policyFieldName": {
+          "type": "string"
+        },
+        "clientBaseField": {
+          "type": "string"
+        },
+        "scopes": {
+          "$ref": "#/definitions/X-Tyk-Scopes"
+        },
+        "defaultPolicies": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "issuedAtValidationSkew": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        },
+        "notBeforeValidationSkew": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        },
+        "expiresAtValidationSkew": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 0
+        },
+        "idpClientIdMappingDisabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-Basic": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "disableCaching": {
+          "type": "boolean"
+        },
+        "cacheTTL": {
+          "type": "integer"
+        },
+        "extractCredentialsFromBody": {
+          "$ref": "#/definitions/X-Tyk-ExtractCredentialsFromBody"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-OAuth": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "allowedAuthorizeTypes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code",
+              "token"
+            ]
+          }
+        },
+        "refreshToken": {
+          "type": "boolean"
+        },
+        "authLoginRedirect": {
+          "type": "string"
+        },
+        "notifications": {
+          "$ref": "#/definitions/X-Tyk-Notifications"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-ExternalOAuth": {
+      "type": "object",
+      "description": "Support for external OAuth Middleware will be deprecated starting from 5.7.0. To avoid any disruptions, we recommend that you use JSON Web Token (JWT) instead, as explained in https://tyk.io/docs/basic-config-and-security/security/authentication-authorization/ext-oauth-middleware/",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "providers": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-OAuthProvider"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-OAuth2": {
+      "type": "object",
+      "description": "OAuth 2.0 security scheme container.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "cookie": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "query": {
+          "$ref": "#/definitions/X-Tyk-AuthSource"
+        },
+        "scopeCheck": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-ScopeCheck"
+        },
+        "protectedResourceMetadata": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-PRM"
+        },
+        "tokenExchange": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-TokenExchange"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-OAuth2-PRM": {
+      "type": "object",
+      "description": "OAuth 2.0 Protected Resource Metadata (RFC 9728) published for this API. New home for PRM; the deprecated top-level authentication.protectedResourceMetadata still works but this one wins when both are set.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "wellKnownPath": {
+          "type": "string",
+          "description": "Path under the API listen path where the PRM document is served. Defaults to .well-known/oauth-protected-resource."
+        },
+        "resource": {
+          "type": "string",
+          "description": "Canonical resource identifier this gateway protects. Surfaced as the `resource` field of the PRM document."
+        },
+        "authorizationServers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Issuer URLs published in the PRM document. At least one entry is required for MCP-proxy APIs."
+        },
+        "autoDeriveScopes": {
+          "type": "boolean",
+          "description": "When unset or true (default), the union of all `security:` scopes declared on operations and MCP primitives is added to PRM `scopes_supported`. Set to false to advertise only the scopes declared in the security scheme's flows.scopes catalog."
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-OAuth2-ScopeCheck": {
+      "type": "object",
+      "description": "Token-side knobs for OAS-native scope enforcement. Required scopes themselves live in the OAS root security: array.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "claimNames": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Ordered list of JWT claim names to read scopes from. The gateway reads each listed claim that is present and merges all scope values into one set. Alternatives drawn from OAS root security: are checked against this merged set. Defaults to [\"scope\", \"scp\"] when unset."
+        },
+        "separator": {
+          "type": "string"
+        },
+        "scopeSource": {
+          "type": "string",
+          "enum": [
+            "operation",
+            "global",
+            "union"
+          ],
+          "description": "Selects whether enforcement reads per-operation security:, root security:, or both. Defaults to \"union\"."
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-OAuth2-TokenExchange": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "providers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/X-Tyk-OAuth2-Provider"
+          }
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-OAuth2-Provider": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "grantType": {
+          "type": "string",
+          "enum": ["token-exchange", "jwt-bearer"],
+          "description": "Grant the exchange request uses. Defaults to token-exchange (the RFC 8693 grant). Set jwt-bearer (RFC 7523) for identity providers that implement delegation on that grant: the inbound token is sent as assertion and the target audience/scopes are rendered into scope."
+        },
+        "issuers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tokenEndpoint": {
+          "type": "string"
+        },
+        "clientAuth": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-ClientAuth"
+        },
+        "defaultTarget": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-DefaultTarget"
+        },
+        "actorToken": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-ActorToken"
+        },
+        "timeout": {
+          "type": "string",
+          "description": "Per-call timeout for the RFC 8693 exchange request, Tyk ReadableDuration (e.g. \"100ms\", \"5s\"). Defaults to 15s when zero/unset."
+        },
+        "customParams": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Operator-supplied form parameters appended to every RFC 8693 exchange request. Reserved RFC 8693 / OAuth2 wire keys (grant_type, subject_token, audience, scope, actor_token, client_id, ...) are rejected at API-load time."
+        },
+        "cache": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-ExchangeCache"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "X-Tyk-OAuth2-ExchangeCache": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "mode": { "type": "string", "enum": ["derived", "static"] },
+        "maxTimeout": { "type": "string", "description": "Upper bound on cache TTL for derived mode (e.g. \"5m\")." },
+        "timeout": { "type": "string", "description": "Fixed TTL for static mode (e.g. \"2m\")." },
+        "safetyMargin": { "type": "string", "description": "Shaved from the computed TTL to avoid serving near-expired tokens. Defaults to 30s." }
+      },
+      "required": ["enabled"]
+    },
+    "X-Tyk-OAuth2-ActorToken": {
+      "type": "object",
+      "description": "RFC 8693 actor token (delegation). When set, exchange requests carry actor_token; omit to use impersonation.",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": ["client_credentials", "header", "static"]
+        },
+        "actorTokenType": {
+          "type": "string",
+          "enum": ["urn:ietf:params:oauth:token-type:access_token", "urn:ietf:params:oauth:token-type:jwt"],
+          "description": "RFC 8693 token-type URN advertised for the actor token. Defaults to ...:access_token; set ...:jwt only for an RFC-strict IdP."
+        },
+        "clientCredentials": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-ActorClientCredentials"
+        },
+        "header": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-ActorHeader"
+        },
+        "static": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-ActorStatic"
+        },
+        "requireMayAct": {
+          "type": "boolean",
+          "description": "When true, the gateway verifies the subject token's may_act (RFC 8693 §4.4) authorizes the configured actor before calling the IdP. Defaults false."
+        }
+      },
+      "required": ["source"]
+    },
+    "X-Tyk-OAuth2-ActorClientCredentials": {
+      "type": "object",
+      "properties": {
+        "tokenEndpoint": { "type": "string" },
+        "clientId": { "type": "string" },
+        "clientSecret": { "type": "string" },
+        "scopes": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["tokenEndpoint", "clientId"]
+    },
+    "X-Tyk-OAuth2-ActorHeader": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Request header carrying the actor token. Defaults to X-Actor-Token." },
+        "strip": { "type": "boolean", "description": "Remove the header from the proxied request. Defaults true." },
+        "required": { "type": "boolean", "description": "Reject requests missing the header. Defaults true." }
+      }
+    },
+    "X-Tyk-OAuth2-ActorStatic": {
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "description": "Pre-configured actor token (env://, secrets://, vault://, consul:// honoured). Testing only." }
+      },
+      "required": ["token"]
+    },
+    "X-Tyk-OAuth2-ClientAuth": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "client_secret_basic",
+            "client_secret_post",
+            "private_key_jwt"
+          ]
+        },
+        "clientId": {
+          "type": "string"
+        },
+        "clientSecret": {
+          "type": "string"
+        },
+        "certId": {
+          "type": "string"
+        }
+      }
+    },
+    "X-Tyk-OAuth2-DefaultTarget": {
+      "type": "object",
+      "properties": {
+        "audience": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "X-Tyk-OAuth2-Exchange": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "audience": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "X-Tyk-OAuthProvider": {
+      "type": "object",
+      "properties": {
+        "jwt": {
+          "$ref": "#/definitions/X-Tyk-JWTValidation"
+        },
+        "introspection": {
+          "$ref": "#/definitions/X-Tyk-Introspection"
+        }
+      }
+    },
+    "X-Tyk-JWTValidation": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "signingMethod": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "identityBaseField": {
+          "type": "string"
+        },
+        "issuedAtValidationSkew": {
+          "$ref": "#/definitions/X-Tyk-UInt"
+        },
+        "notBeforeValidationSkew": {
+          "$ref": "#/definitions/X-Tyk-UInt"
+        },
+        "expiresAtValidationSkew": {
+          "$ref": "#/definitions/X-Tyk-UInt"
+        }
+      },
+      "required": [
+        "enabled",
+        "signingMethod",
+        "source"
+      ]
+    },
+    "X-Tyk-Introspection": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "clientId": {
+          "type": "string"
+        },
+        "clientSecret": {
+          "type": "string"
+        },
+        "identityBaseField": {
+          "type": "string"
+        },
+        "cache": {
+          "$ref": "#/definitions/X-Tyk-IntrospectionCache"
+        }
+      }
+    },
+    "X-Tyk-IntrospectionCache": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "timeout"
+      ]
+    },
+    "X-Tyk-CustomDomain": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "certificates": {
+          "type": "array",
+          "items": [
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "name"
+      ]
+    },
+    "X-Tyk-Header": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ]
+    },
+    "X-Tyk-CircuitBreaker": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "multipleOf": 0.01
+        },
+        "sampleSize": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "coolDownPeriod": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "halfOpenStateEnabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "threshold",
+        "sampleSize",
+        "coolDownPeriod",
+        "halfOpenStateEnabled"
+      ]
+    },
+    "X-Tyk-RateLimit": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "rate": {
+          "type": "number"
+        },
+        "per": {
+          "type": "string",
+          "pattern": "^(\\d+h)?(\\d+m)?(\\d+s)?$"
+        }
+      },
+      "required": [
+        "enabled",
+        "rate",
+        "per"
+      ]
+    },
+    "X-Tyk-DetailedTracing": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-EventHandlers": {
+      "type": "object",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/X-Tyk-Webhook-With-ID"
+        },
+        {
+          "$ref": "#/definitions/X-Tyk-Webhook-Without-ID"
+        }
+      ]
+    },
+    "X-Tyk-Webhook-With-ID": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "trigger": {
+          "$ref": "#/definitions/X-Tyk-EventTrigger"
+        },
+        "type": {
+          "method": {
+            "$ref": "#/definitions/X-Tyk-EventType"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "cooldownPeriod": {
+          "type": "string",
+          "pattern": "^(\\d+h)?(\\d+m)?(\\d+s)?$"
+        }
+      },
+      "required": [
+        "enabled",
+        "type",
+        "trigger",
+        "id",
+        "cooldownPeriod"
+      ]
+    },
+    "X-Tyk-Webhook-Without-ID": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "trigger": {
+          "$ref": "#/definitions/X-Tyk-EventTrigger"
+        },
+        "type": {
+          "$ref": "#/definitions/X-Tyk-EventType"
+        },
+        "name": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri-reference"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "PUT",
+            "POST",
+            "DELETE",
+            "PATCH"
+          ]
+        },
+        "cooldownPeriod": {
+          "type": "string",
+          "pattern": "^(\\d+h)?(\\d+m)?(\\d+s)?$"
+        },
+        "bodyTemplate": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "array",
+          "items": [
+            {
+              "$ref": "#/definitions/X-Tyk-Header"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "type",
+        "trigger",
+        "url",
+        "method",
+        "cooldownPeriod",
+        "bodyTemplate"
+      ]
+    },
+    "X-Tyk-EventType": {
+      "type": "string",
+      "enum": [
+        "webhook"
+      ]
+    },
+    "X-Tyk-EventTrigger": {
+      "type": "string",
+      "enum": [
+        "QuotaExceeded",
+        "RatelimitExceeded",
+        "RateLimitSmoothingUp",
+        "RateLimitSmoothingDown",
+        "AuthFailure",
+        "UpstreamOAuthError",
+        "KeyExpired",
+        "VersionFailure",
+        "OrgQuotaExceeded",
+        "OrgRateLimitExceeded",
+        "TriggerExceeded",
+        "BreakerTriggered",
+        "BreakerTripped",
+        "BreakerReset",
+        "HostDown",
+        "HostUp",
+        "TokenCreated",
+        "TokenUpdated",
+        "TokenDeleted",
+        "CertificateExpiringSoon",
+        "CertificateExpired"
+      ]
+    },
+    "X-Tyk-ContextVariables": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-TrafficLogs": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-UInt": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "X-Tyk-DomainDef": {
+      "type": "string",
+      "pattern": "^([*a-zA-Z0-9-]+(\\.[*a-zA-Z0-9-]+)*)(:\\d+)?$"
+    },
+    "X-Tyk-ErrorOverrides": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/X-Tyk-ErrorOverride"
+            }
+          }
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "X-Tyk-ErrorOverride": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "$ref": "#/definitions/X-Tyk-ErrorMatcher"
+        },
+        "response": {
+          "$ref": "#/definitions/X-Tyk-ErrorResponse"
+        }
+      },
+      "required": [
+        "response"
+      ]
+    },
+    "X-Tyk-ErrorMatcher": {
+      "type": "object",
+      "properties": {
+        "flag": {
+          "type": "string"
+        },
+        "messagePattern": {
+          "type": "string"
+        },
+        "bodyField": {
+          "type": "string"
+        },
+        "bodyValue": {
+          "type": "string"
+        }
+      }
+    },
+    "X-Tyk-ErrorResponse": {
+      "type": "object",
+      "properties": {
+        "statusCode": {
+          "type": "integer"
+        },
+        "body": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

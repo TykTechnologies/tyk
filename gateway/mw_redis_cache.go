@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TykTechnologies/tyk-pump/analytics"
-
 	"github.com/TykTechnologies/murmur3"
-	"github.com/TykTechnologies/tyk/header"
+
+	"github.com/TykTechnologies/tyk-pump/analytics"
+	"github.com/TykTechnologies/tyk/internal/middleware"
 	"github.com/TykTechnologies/tyk/regexp"
 	"github.com/TykTechnologies/tyk/request"
 	"github.com/TykTechnologies/tyk/storage"
@@ -147,11 +147,19 @@ type cacheOptions struct {
 	key                    string
 	cacheOnlyResponseCodes []int
 	timeout                int64
+	responseEdited         bool
 }
 
 // ProcessRequest will run any checks on the request on the way through the system, return an error to have the chain fail
 func (m *RedisCacheMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Request, _ interface{}) (error, int) {
 	t1 := time.Now()
+	if remoteMCPToolViewBypassesCache(m.Spec, r) || credentialSpecificMCPFilteringApplies(m.Spec, r, ctxGetSession(r)) {
+		// An internal loop may carry cache state armed by an earlier API.
+		// Credential-dependent MCP representations must not reuse that writer.
+		ctxSetCacheOptions(r, nil)
+		m.Logger().Debug("Bypassing response cache for credential-specific MCP filtering")
+		return nil, http.StatusOK
+	}
 
 	var stat RequestStatus
 	var cacheKeyRegex string
@@ -246,15 +254,7 @@ func (m *RedisCacheMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 		newRes.Header.Del(h)
 	}
 
-	session := ctxGetSession(r)
-
-	// Only add ratelimit data to keyed sessions
-	if session != nil {
-		quotaMax, quotaRemaining, _, quotaRenews := session.GetQuotaLimitByAPIID(m.Spec.APIID)
-		newRes.Header.Set(header.XRateLimitLimit, strconv.Itoa(int(quotaMax)))
-		newRes.Header.Set(header.XRateLimitRemaining, strconv.Itoa(int(quotaRemaining)))
-		newRes.Header.Set(header.XRateLimitReset, strconv.Itoa(int(quotaRenews)))
-	}
+	m.Gw.limitHeaderFactory(newRes.Header).SendQuotas(ctxGetSession(r), m.Spec.APIID)
 	newRes.Header.Set(cachedResponseHeader, "1")
 
 	copyHeader(w.Header(), newRes.Header, m.Gw.GetConfig().IgnoreCanonicalMIMEHeaderKey)
@@ -269,17 +269,21 @@ func (m *RedisCacheMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Req
 
 	w.WriteHeader(newRes.StatusCode)
 	if newRes.StatusCode != http.StatusNotModified {
-		m.Proxy.CopyResponse(w, newRes.Body, 0)
+		_ = m.Proxy.CopyResponse(w, newRes.Body, 0)
 	}
 
-	// Record analytics
+	// Record analytics and observability signals
 	if !m.Spec.DoNotTrack {
 		ms := DurationToMillisecond(time.Since(t1))
-		m.sh.RecordHit(r, analytics.Latency{Total: int64(ms)}, newRes.StatusCode, newRes)
+		latency := analytics.Latency{Total: int64(ms), Upstream: 0, Gateway: int64(ms)}
+		r = m.Spec.PrepareRequestToLogShallowClone(r)
+		m.sh.RecordHit(r, latency, newRes.StatusCode, newRes, true)
+		m.sh.RecordAccessLog(r, newRes, latency)
+		m.sh.Base().RecordMetrics(w, r, newRes.StatusCode, latency, newRes)
 	}
 
 	// Stop any further execution after we wrote cache out
-	return nil, mwStatusRespond
+	return nil, middleware.StatusRespond
 }
 
 func isSafeMethod(method string) bool {

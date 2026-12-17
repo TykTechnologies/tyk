@@ -9,7 +9,6 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/internal/uuid"
-
 	"github.com/TykTechnologies/tyk/storage"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -74,15 +73,42 @@ func (b *DefaultSessionManager) ResetQuota(keyName string, session *user.Session
 
 	rateLimiterSentinelKey := RateLimitKeyPrefix + keyName + ".BLOCKED"
 
-	// Clear the rate limiter
-	b.store.DeleteRawKey(rateLimiterSentinelKey)
+	// Clear the rate limiter and
 	// Fix the raw key
-	b.store.DeleteRawKey(rawKey)
+	defaultKeys := []string{rateLimiterSentinelKey, rawKey}
+	keys := rawKeysWithAllowanceScope(defaultKeys, keyName, session)
+	b.store.DeleteRawKeys(keys)
+}
+
+func rawKeysWithAllowanceScope(keys []string, keyName string, session *user.SessionState) []string {
+	for _, acl := range session.AccessRights {
+		if acl.AllowanceScope == "" {
+			continue
+		}
+		keys = append(keys, QuotaKeyPrefix+acl.AllowanceScope+"-"+keyName)
+	}
+	return keys
+}
+
+func (b *DefaultSessionManager) deleteRawKeysWithAllowanceScope(store storage.Handler, session *user.SessionState, keyName string) {
+	if store == nil || session == nil {
+		return
+	}
 
 	for _, acl := range session.AccessRights {
-		rawKey = QuotaKeyPrefix + acl.AllowanceScope + "-" + keyName
-		b.store.DeleteRawKey(rawKey)
+		if acl.AllowanceScope == "" {
+			continue
+		}
+		rawKey := QuotaKeyPrefix + acl.AllowanceScope + "-" + keyName
+		store.DeleteRawKey(rawKey)
 	}
+}
+
+// evictCachedSession removes a key or organisation session from the local caches,
+// so every invalidation that reached an organisation session before still does.
+func (gw *Gateway) evictCachedSession(key string) {
+	gw.SessionCache.Delete(key)
+	gw.OrgSessionCache.Delete(key)
 }
 
 func (b *DefaultSessionManager) clearCacheForKey(keyName string, hashed bool) {
@@ -91,7 +117,7 @@ func (b *DefaultSessionManager) clearCacheForKey(keyName string, hashed bool) {
 		cacheKey = storage.HashKey(keyName, b.Gw.GetConfig().HashKeys)
 	}
 	// Delete gateway's cache immediately
-	b.Gw.SessionCache.Delete(cacheKey)
+	b.Gw.evictCachedSession(cacheKey)
 
 	// Notify gateways in cluster to flush cache
 	n := Notification{
@@ -103,8 +129,13 @@ func (b *DefaultSessionManager) clearCacheForKey(keyName string, hashed bool) {
 }
 
 // UpdateSession updates the session state in the storage engine
-func (b *DefaultSessionManager) UpdateSession(keyName string, session *user.SessionState,
-	resetTTLTo int64, hashed bool) error {
+func (b *DefaultSessionManager) UpdateSession(
+	keyName string,
+	session *user.SessionState,
+	resetTTLTo int64,
+	hashed bool,
+) error {
+
 	defer b.clearCacheForKey(keyName, hashed)
 
 	v, err := json.Marshal(session)
@@ -113,12 +144,20 @@ func (b *DefaultSessionManager) UpdateSession(keyName string, session *user.Sess
 		return err
 	}
 
-	// sync update
-	if hashed {
-		keyName = b.store.GetKeyPrefix() + keyName
-		err = b.store.SetRawKey(keyName, string(v), resetTTLTo)
+	if !session.IsRestored() {
+		if hashed {
+			keyName = b.store.GetKeyPrefix() + keyName
+			err = b.store.SetRawKey(keyName, string(v), resetTTLTo)
+		} else {
+			err = b.store.SetKey(keyName, string(v), resetTTLTo)
+		}
 	} else {
-		err = b.store.SetKey(keyName, string(v), resetTTLTo)
+		if hashed {
+			keyName = b.store.GetKeyPrefix() + keyName
+			err = b.store.SetRawKeyEx(keyName, string(v), resetTTLTo)
+		} else {
+			err = b.store.SetKeyEx(keyName, string(v), resetTTLTo)
+		}
 	}
 
 	return err
@@ -150,11 +189,12 @@ func (b *DefaultSessionManager) SessionDetail(orgID string, keyName string, hash
 	} else {
 		if storage.TokenOrg(keyName) != orgID {
 			// try to get legacy and new format key at once
-			toSearchList := []string{keyName}
+			toSearchList := []string{}
 			if !b.Gw.GetConfig().DisableKeyActionsByUsername {
 				toSearchList = append(toSearchList, b.Gw.generateToken(orgID, keyName))
 			}
 
+			toSearchList = append(toSearchList, keyName)
 			for _, fallback := range b.Gw.GetConfig().HashKeyFunctionFallback {
 				if !b.Gw.GetConfig().DisableKeyActionsByUsername {
 					toSearchList = append(toSearchList, b.Gw.generateToken(orgID, keyName, fallback))
@@ -164,7 +204,6 @@ func (b *DefaultSessionManager) SessionDetail(orgID string, keyName string, hash
 			var jsonKeyValList []string
 
 			jsonKeyValList, err = b.store.GetMultiKey(toSearchList)
-
 			// pick the 1st non empty from the returned list
 			for idx, val := range jsonKeyValList {
 				if val != "" {
@@ -193,6 +232,7 @@ func (b *DefaultSessionManager) SessionDetail(orgID string, keyName string, hash
 		return user.SessionState{}, false
 	}
 	session.KeyID = keyId
+	session.MarkAsRestored()
 	return session.Clone(), true
 }
 

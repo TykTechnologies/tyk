@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
+
+	"github.com/TykTechnologies/graphql-go-tools/pkg/engine/datasource/httpclient"
 
 	"github.com/jensneuse/abstractlogger"
 	"github.com/sirupsen/logrus"
@@ -38,6 +41,8 @@ type EngineV2Injections struct {
 }
 
 type EngineV2 struct {
+	baseEngine
+
 	ExecutionEngine *graphql.ExecutionEngineV2
 	Schema          *graphql.Schema
 	ApiDefinition   *apidef.APIDefinition
@@ -45,12 +50,10 @@ type EngineV2 struct {
 	StreamingClient *http.Client
 	OpenTelemetry   *EngineV2OTelConfig
 
-	logger                    abstractlogger.Logger
 	gqlTools                  graphqlGoToolsV1
 	graphqlRequestProcessor   GraphQLRequestProcessor
-	complexityChecker         ComplexityChecker
-	granularAccessChecker     GranularAccessChecker
 	reverseProxyPreHandler    ReverseProxyPreHandler
+	specCtx                   context.Context
 	contextCancel             context.CancelFunc
 	beforeFetchHook           resolve.BeforeFetchHook
 	afterFetchHook            resolve.AfterFetchHook
@@ -74,6 +77,9 @@ type EngineV2Options struct {
 func NewEngineV2(options EngineV2Options) (*EngineV2, error) {
 	logger := createAbstractLogrusLogger(options.Logger)
 	gqlTools := graphqlGoToolsV1{}
+	transportType := DetermineGraphQLEngineTransportType(options.ApiDefinition)
+	configureGraphQLEngineHTTPClient(options.HttpClient, transportType, options.Injections.NewReusableBodyReadCloser)
+	configureGraphQLEngineHTTPClient(options.StreamingClient, transportType, options.Injections.NewReusableBodyReadCloser)
 
 	var parsedSchema = options.Schema
 	if parsedSchema == nil {
@@ -132,18 +138,21 @@ func NewEngineV2(options EngineV2Options) (*EngineV2, error) {
 	}
 
 	engineV2 := &EngineV2{
+		baseEngine: baseEngine{
+			logger:                logger,
+			complexityChecker:     complexityChecker,
+			granularAccessChecker: granularAccessChecker,
+		},
 		ExecutionEngine:           executionEngine,
 		Schema:                    parsedSchema,
 		ApiDefinition:             options.ApiDefinition,
 		HttpClient:                options.HttpClient,
 		StreamingClient:           options.StreamingClient,
 		OpenTelemetry:             &options.OpenTelemetry,
-		logger:                    logger,
 		gqlTools:                  gqlTools,
 		graphqlRequestProcessor:   requestProcessor,
-		complexityChecker:         complexityChecker,
-		granularAccessChecker:     granularAccessChecker,
 		reverseProxyPreHandler:    reverseProxyPreHandler,
+		specCtx:                   specCtx,
 		contextCancel:             cancel,
 		beforeFetchHook:           options.Injections.BeforeFetchHook,
 		afterFetchHook:            options.Injections.AfterFetchHook,
@@ -220,15 +229,6 @@ func (e *EngineV2) ProcessAndStoreGraphQLRequest(w http.ResponseWriter, r *http.
 	return e.graphqlRequestProcessor.ProcessRequest(r.Context(), w, r)
 }
 
-func (e *EngineV2) ProcessGraphQLComplexity(r *http.Request, accessDefinition *ComplexityAccessDefinition) (err error, statusCode int) {
-	return complexityFailReasonAsHttpStatusCode(e.complexityChecker.DepthLimitExceeded(r, accessDefinition))
-}
-
-func (e *EngineV2) ProcessGraphQLGranularAccess(w http.ResponseWriter, r *http.Request, accessDefinition *GranularAccessDefinition) (err error, statusCode int) {
-	result := e.granularAccessChecker.CheckGraphQLRequestFieldAllowance(w, r, accessDefinition)
-	return granularAccessFailReasonAsHttpStatusCode(e.logger, &result, w)
-}
-
 func (e *EngineV2) HandleReverseProxy(params ReverseProxyParams) (res *http.Response, hijacked bool, err error) {
 	reverseProxyType, err := e.reverseProxyPreHandler.PreHandle(params)
 	if err != nil {
@@ -236,14 +236,29 @@ func (e *EngineV2) HandleReverseProxy(params ReverseProxyParams) (res *http.Resp
 		return nil, false, err
 	}
 
-	gqlRequest := e.ctxRetrieveRequestFunc(params.OutRequest)
 	switch reverseProxyType {
 	case ReverseProxyTypeIntrospection:
 		return e.gqlTools.handleIntrospection(e.Schema)
 	case ReverseProxyTypeWebsocketUpgrade:
 		return e.handoverWebSocketConnectionToGraphQLExecutionEngine(&params)
 	case ReverseProxyTypeGraphEngine:
+		gqlRequest := e.ctxRetrieveRequestFunc(params.OutRequest)
+		// Cleanup method frees allocated resources if they are eligible for freeing up.
+		// Currently, it only frees up the allocated resources of a GraphQL query that
+		// has a cached query plan.
+		//
+		// graphql-go-tools uses the parsed query (ast.Document in graphql-go-tools codebase)
+		// in the planner and caches the plans. If a plan has been cached, we can reset the created
+		// ast.Document struct and put it back in the pool for later use. In this way, we can reduce the GC
+		// pressure and number of allocations per GraphQL query.
+		// See TT-9864 for the details.
+		defer gqlRequest.Cleanup()
 		return e.handoverRequestToGraphQLExecutionEngine(gqlRequest, params.OutRequest)
+	case ReverseProxyTypePreFlight:
+		if e.ApiDefinition.GraphQL.ExecutionMode == apidef.GraphQLExecutionModeProxyOnly {
+			return nil, false, nil
+		}
+		return nil, false, errors.New("options passthrough not allowed")
 	case ReverseProxyTypeNone:
 		return nil, false, nil
 	}
@@ -261,8 +276,9 @@ func (e *EngineV2) handoverRequestToGraphQLExecutionEngine(gqlRequest *graphql.R
 	isProxyOnly := isProxyOnly(e.ApiDefinition)
 	span := otel.SpanFromContext(outreq.Context())
 	reqCtx := otel.ContextWithSpan(context.Background(), span)
+	reqCtx = copyGraphQLEngineTransportContextValue(reqCtx, outreq.Context())
 	if isProxyOnly {
-		reqCtx = NewGraphQLProxyOnlyContext(reqCtx, outreq)
+		reqCtx = SetProxyOnlyContextValue(reqCtx, outreq)
 	}
 
 	resultWriter := graphql.NewEngineResultWriter()
@@ -290,26 +306,57 @@ func (e *EngineV2) handoverRequestToGraphQLExecutionEngine(gqlRequest *graphql.R
 	header.Set("Content-Type", "application/json")
 
 	if isProxyOnly {
-		proxyOnlyCtx := reqCtx.(*GraphQLProxyOnlyContext)
+		proxyOnlyCtx := GetProxyOnlyContextValue(reqCtx)
 		// There is a case in the proxy-only mode where the request can be handled
 		// by the library without calling the upstream.
 		// This is a valid query for proxy-only mode: query { __typename }
 		// In this case, upstreamResponse is nil.
 		// See TT-6419 for further info.
-		if proxyOnlyCtx.upstreamResponse != nil {
-			header = proxyOnlyCtx.upstreamResponse.Header
-			httpStatus = proxyOnlyCtx.upstreamResponse.StatusCode
+		if upstreamResponse := proxyOnlyCtx.getUpstreamResponse(); upstreamResponse != nil {
+			header = upstreamResponse.Header
+			httpStatus = upstreamResponse.StatusCode
+			// change the value of the header's content encoding to use the content encoding defined by the accept encoding
+			contentEncoding := selectContentEncodingToBeUsed(proxyOnlyCtx.forwardedRequest.Header.Get(httpclient.AcceptEncodingHeader))
+			header.Set(httpclient.ContentEncodingHeader, contentEncoding)
 			if e.ApiDefinition.GraphQL.Proxy.UseResponseExtensions.OnErrorForwarding && httpStatus >= http.StatusBadRequest {
 				err = e.gqlTools.returnErrorsFromUpstream(proxyOnlyCtx, &resultWriter, e.seekReadCloser)
 				if err != nil {
 					return
 				}
 			}
+
 		}
 	}
-
 	res = resultWriter.AsHTTPResponse(httpStatus, header)
 	return
+}
+
+// selectContentEncodingToBeUsed selects the encoding value to be returned based on the IETF standards
+// if acceptedEncoding is a list of comma separated strings br,gzip, deflate; then it selects the first supported one
+// if it is a single value then it returns that value
+// if no supported encoding is found, it returns the last value
+func selectContentEncodingToBeUsed(acceptedEncoding string) string {
+	supportedHeaders := map[string]struct{}{
+		"gzip":    {},
+		"deflate": {},
+		"br":      {},
+	}
+
+	values := strings.Split(acceptedEncoding, ",")
+	if len(values) < 2 {
+		return values[0]
+	}
+
+	for i, e := range values {
+		enc := strings.TrimSpace(e)
+		if _, ok := supportedHeaders[enc]; ok {
+			return enc
+		}
+		if i == len(values)-1 {
+			return enc
+		}
+	}
+	return ""
 }
 
 func (e *EngineV2) handoverWebSocketConnectionToGraphQLExecutionEngine(params *ReverseProxyParams) (res *http.Response, hijacked bool, err error) {
@@ -341,6 +388,7 @@ func (e *EngineV2) handoverWebSocketConnectionToGraphQLExecutionEngine(params *R
 		errChan,
 		conn,
 		executorPool,
+		gqlwebsocket.WithContext(subscriptionRequestContext(e.specCtx, params.OutRequest)),
 		gqlwebsocket.WithLogger(e.logger),
 		gqlwebsocket.WithProtocolFromRequestHeaders(params.OutRequest),
 	)

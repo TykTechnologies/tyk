@@ -5,9 +5,9 @@
 package redis
 
 import (
-	"github.com/go-redis/redismock/v9"
-	"github.com/go-redsync/redsync/v4/redis/goredis/v9"
-	"github.com/redis/go-redis/v9"
+	redismock "github.com/go-redis/redismock/v9"
+	goredis "github.com/go-redsync/redsync/v4/redis/goredis/v9"
+	redis "github.com/redis/go-redis/v9"
 )
 
 var (
@@ -19,6 +19,7 @@ var (
 
 	Nil       = redis.Nil
 	ErrClosed = redis.ErrClosed
+	NewScript = redis.NewScript
 )
 
 type (
@@ -36,6 +37,8 @@ type (
 	Subscription = redis.Subscription
 
 	IntCmd         = redis.IntCmd
+	ZSliceCmd      = redis.ZSliceCmd
 	StringCmd      = redis.StringCmd
 	StringSliceCmd = redis.StringSliceCmd
+	Script         = redis.Script
 )

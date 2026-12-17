@@ -3,17 +3,120 @@ package oas
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 
+	"github.com/TykTechnologies/storage/persistent/model"
+	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/errors"
+	"github.com/TykTechnologies/tyk/internal/event"
 
 	"github.com/getkin/kin-openapi/openapi3"
-
+	"github.com/oasdiff/yaml"
 	"github.com/stretchr/testify/assert"
-
-	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/stretchr/testify/require"
 )
+
+// createBaseOAS creates a minimal valid OAS object with specified version
+func createBaseOAS(version string, title string) *OAS {
+	return &OAS{
+		T: openapi3.T{
+			OpenAPI: version,
+			Info: &openapi3.Info{
+				Title:   title,
+				Version: "1.0.0",
+			},
+			Paths: openapi3.NewPaths(),
+		},
+	}
+}
+
+// addPostOperationWithRequestBodySchema adds a POST operation with a request body containing a specific schema
+func addPostOperationWithRequestBodySchema(oas *OAS, path string, schema *openapi3.Schema) {
+	if oas.Paths == nil {
+		oas.Paths = openapi3.NewPaths()
+	}
+
+	pathItem := &openapi3.PathItem{
+		Post: &openapi3.Operation{
+			OperationID: "testOperation",
+			RequestBody: &openapi3.RequestBodyRef{
+				Value: &openapi3.RequestBody{
+					Required: true,
+					Content: openapi3.Content{
+						"application/json": &openapi3.MediaType{
+							Schema: &openapi3.SchemaRef{
+								Value: schema,
+							},
+						},
+					},
+				},
+			},
+			Responses: openapi3.NewResponses(),
+		},
+	}
+
+	// Add a minimal valid response
+	pathItem.Post.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: getStrPointer("Success"),
+		},
+	})
+
+	oas.Paths.Set(path, pathItem)
+}
+
+// addGetOperationWithResponseSchema adds a GET operation with a response body containing a specific schema
+func addGetOperationWithResponseSchema(oas *OAS, path string, schema *openapi3.Schema) {
+	if oas.Paths == nil {
+		oas.Paths = openapi3.NewPaths()
+	}
+
+	pathItem := &openapi3.PathItem{
+		Get: &openapi3.Operation{
+			OperationID: "getOperation",
+			Responses:   openapi3.NewResponses(),
+		},
+	}
+
+	pathItem.Get.Responses.Set("200", &openapi3.ResponseRef{
+		Value: &openapi3.Response{
+			Description: getStrPointer("Success"),
+			Content: openapi3.Content{
+				"application/json": &openapi3.MediaType{
+					Schema: &openapi3.SchemaRef{
+						Value: schema,
+					},
+				},
+			},
+		},
+	})
+
+	oas.Paths.Set(path, pathItem)
+}
+
+// addMinimalTykExtension adds required x-tyk-api-gateway extension for a valid OAS document
+func addMinimalTykExtension(oas *OAS) {
+	xTykAPIGateway := &XTykAPIGateway{
+		Info: Info{
+			Name: "test-api",
+			State: State{
+				Active: true,
+			},
+		},
+		Server: Server{
+			ListenPath: ListenPath{
+				Value: "/test",
+			},
+		},
+		Upstream: Upstream{
+			URL: "http://upstream.test",
+		},
+	}
+	oas.SetTykExtension(xTykAPIGateway)
+}
 
 func TestOAS(t *testing.T) {
 	t.Parallel()
@@ -23,12 +126,11 @@ func TestOAS(t *testing.T) {
 
 		var emptyOASPaths OAS
 		emptyOASPaths.Components = &openapi3.Components{}
-		emptyOASPaths.Paths = make(openapi3.Paths)
+		emptyOASPaths.Paths = openapi3.NewPaths()
 		emptyOASPaths.SetTykExtension(&XTykAPIGateway{})
 
 		var convertedAPI apidef.APIDefinition
 		emptyOASPaths.ExtractTo(&convertedAPI)
-		assert.True(t, convertedAPI.EnableContextVars)
 
 		var resultOAS OAS
 		resultOAS.Fill(convertedAPI)
@@ -52,7 +154,7 @@ func TestOAS(t *testing.T) {
 		resultOAS.Fill(convertedAPI)
 
 		// No paths in base OAS produce empty paths{} when converted back
-		nilOASPaths.Paths = make(openapi3.Paths)
+		nilOASPaths.Paths = openapi3.NewPaths()
 		nilOASPaths.Extensions = nil
 		assert.Equal(t, nilOASPaths, resultOAS)
 	})
@@ -61,8 +163,13 @@ func TestOAS(t *testing.T) {
 		const operationID = "userGET"
 		t.Parallel()
 
-		var oasWithPaths OAS
-		oasWithPaths.Components = &openapi3.Components{}
+		var oasWithPaths = OAS{
+			T: openapi3.T{
+				Components: &openapi3.Components{},
+				Paths:      openapi3.NewPaths(),
+			},
+		}
+
 		oasWithPaths.SetTykExtension(&XTykAPIGateway{
 			Middleware: &Middleware{
 				Operations: Operations{
@@ -74,14 +181,12 @@ func TestOAS(t *testing.T) {
 				},
 			},
 		})
-		oasWithPaths.Paths = openapi3.Paths{
-			"/user": {
-				Get: &openapi3.Operation{
-					OperationID: operationID,
-					Responses:   openapi3.NewResponses(),
-				},
+		oasWithPaths.Paths.Set("/user", &openapi3.PathItem{
+			Get: &openapi3.Operation{
+				OperationID: operationID,
+				Responses:   openapi3.NewResponses(),
 			},
-		}
+		})
 
 		var convertedAPI apidef.APIDefinition
 		oasWithPaths.ExtractTo(&convertedAPI)
@@ -100,6 +205,7 @@ func TestOAS(t *testing.T) {
 
 		a := apidef.AuthConfig{}
 		Fill(t, &a, 0)
+		a.UseCertificate = false
 		api.AuthConfigs[apidef.AuthTokenType] = a
 
 		sw := &OAS{}
@@ -134,6 +240,31 @@ func TestOAS_ExtractTo_ResetAPIDefinition(t *testing.T) {
 	var a apidef.APIDefinition
 	Fill(t, &a, 0)
 
+	// Fill doesn't populate eventhandlers to a valid value, we do it now.
+	a.EventHandlers.Events = map[apidef.TykEvent][]apidef.EventHandlerTriggerConfig{
+		event.QuotaExceeded: {
+			{
+				Handler: event.WebHookHandler,
+				HandlerMeta: map[string]any{
+					"target_path": "https://webhook.site/uuid",
+				},
+			},
+			{
+				Handler: event.JSVMHandler,
+				HandlerMeta: map[string]any{
+					"name": "myHandler",
+					"path": "my_script.js",
+				},
+			},
+			{
+				Handler: event.LogHandler,
+				HandlerMeta: map[string]any{
+					"prefix": "QuotaExceededEvent",
+				},
+			},
+		},
+	}
+
 	var vInfo apidef.VersionInfo
 	Fill(t, &vInfo, 0)
 	a.VersionData.Versions = map[string]apidef.VersionInfo{
@@ -157,7 +288,10 @@ func TestOAS_ExtractTo_ResetAPIDefinition(t *testing.T) {
 	a.IsOAS = false
 	a.IDPClientIDMappingDisabled = false
 	a.EnableContextVars = false
-	a.DisableRateLimit = false
+	a.DoNotTrack = false
+	a.IPAccessControlDisabled = false
+	a.UptimeTests.Disabled = false
+	a.ErrorOverridesDisabled = false
 
 	// deprecated fields
 	a.Auth = apidef.AuthConfig{}
@@ -177,10 +311,14 @@ func TestOAS_ExtractTo_ResetAPIDefinition(t *testing.T) {
 	vInfo.GlobalHeadersDisabled = false
 	vInfo.GlobalResponseHeadersDisabled = false
 	vInfo.UseExtendedPaths = false
+	vInfo.GlobalSizeLimitDisabled = false
+	vInfo.GlobalEnforceTimeoutDisabled = false
 
 	vInfo.ExtendedPaths.Clear()
 
 	a.VersionData.Versions[""] = vInfo
+
+	a.UptimeTests.Config.ServiceDiscovery.CacheDisabled = false
 
 	assert.Empty(t, a.Name)
 
@@ -192,16 +330,9 @@ func TestOAS_ExtractTo_ResetAPIDefinition(t *testing.T) {
 
 	expectedFields := []string{
 		"APIDefinition.Slug",
-		"APIDefinition.ListenPort",
-		"APIDefinition.Protocol",
 		"APIDefinition.EnableProxyProtocol",
-		"APIDefinition.RequestSigning.IsEnabled",
-		"APIDefinition.RequestSigning.Secret",
-		"APIDefinition.RequestSigning.KeyId",
-		"APIDefinition.RequestSigning.Algorithm",
-		"APIDefinition.RequestSigning.HeaderList[0]",
-		"APIDefinition.RequestSigning.CertificateId",
-		"APIDefinition.RequestSigning.SignatureHeader",
+		"APIDefinition.JsonRpcVersion",
+		"APIDefinition.ApplicationProtocol",
 		"APIDefinition.VersionData.Versions[0].ExtendedPaths.TransformJQ[0].Filter",
 		"APIDefinition.VersionData.Versions[0].ExtendedPaths.TransformJQ[0].Path",
 		"APIDefinition.VersionData.Versions[0].ExtendedPaths.TransformJQ[0].Method",
@@ -212,52 +343,22 @@ func TestOAS_ExtractTo_ResetAPIDefinition(t *testing.T) {
 		"APIDefinition.VersionData.Versions[0].ExtendedPaths.PersistGraphQL[0].Method",
 		"APIDefinition.VersionData.Versions[0].ExtendedPaths.PersistGraphQL[0].Operation",
 		"APIDefinition.VersionData.Versions[0].ExtendedPaths.PersistGraphQL[0].Variables[0]",
-		"APIDefinition.VersionData.Versions[0].IgnoreEndpointCase",
-		"APIDefinition.VersionData.Versions[0].GlobalSizeLimit",
-		"APIDefinition.UptimeTests.CheckList[0].CheckURL",
-		"APIDefinition.UptimeTests.CheckList[0].Protocol",
-		"APIDefinition.UptimeTests.CheckList[0].Timeout",
-		"APIDefinition.UptimeTests.CheckList[0].EnableProxyProtocol",
-		"APIDefinition.UptimeTests.CheckList[0].Commands[0].Name",
-		"APIDefinition.UptimeTests.CheckList[0].Commands[0].Message",
-		"APIDefinition.UptimeTests.CheckList[0].Method",
-		"APIDefinition.UptimeTests.CheckList[0].Headers[0]",
-		"APIDefinition.UptimeTests.CheckList[0].Body",
-		"APIDefinition.UptimeTests.Config.ExpireUptimeAnalyticsAfter",
-		"APIDefinition.UptimeTests.Config.ServiceDiscovery.CacheDisabled",
-		"APIDefinition.UptimeTests.Config.RecheckWait",
-		"APIDefinition.Proxy.PreserveHostHeader",
-		"APIDefinition.Proxy.DisableStripSlash",
-		"APIDefinition.Proxy.EnableLoadBalancing",
-		"APIDefinition.Proxy.Targets[0]",
-		"APIDefinition.Proxy.CheckHostAgainstUptimeTests",
-		"APIDefinition.Proxy.Transport.SSLInsecureSkipVerify",
-		"APIDefinition.Proxy.Transport.SSLCipherSuites[0]",
-		"APIDefinition.Proxy.Transport.SSLMinVersion",
-		"APIDefinition.Proxy.Transport.SSLMaxVersion",
-		"APIDefinition.Proxy.Transport.SSLForceCommonNameCheck",
-		"APIDefinition.Proxy.Transport.ProxyURL",
-		"APIDefinition.DisableQuota",
-		"APIDefinition.SessionLifetimeRespectsKeyExpiration",
-		"APIDefinition.SessionLifetime",
+		"APIDefinition.CustomMiddleware.TrafficLogs.Disabled",
+		"APIDefinition.CustomMiddleware.TrafficLogs.Name",
+		"APIDefinition.CustomMiddleware.TrafficLogs.Path",
+		"APIDefinition.CustomMiddleware.TrafficLogs.Code",
+		"APIDefinition.CustomMiddleware.TrafficLogs.RequireSession",
+		"APIDefinition.CustomMiddleware.TrafficLogs.RawBodyOnly",
 		"APIDefinition.AuthProvider.Name",
 		"APIDefinition.AuthProvider.StorageEngine",
 		"APIDefinition.AuthProvider.Meta[0]",
 		"APIDefinition.SessionProvider.Name",
 		"APIDefinition.SessionProvider.StorageEngine",
 		"APIDefinition.SessionProvider.Meta[0]",
-		"APIDefinition.EventHandlers.Events[0]",
-		"APIDefinition.EnableBatchRequestSupport",
 		"APIDefinition.EnableIpWhiteListing",
-		"APIDefinition.AllowedIPs[0]",
 		"APIDefinition.EnableIpBlacklisting",
-		"APIDefinition.BlacklistedIPs[0]",
-		"APIDefinition.DontSetQuotasOnCreate",
-		"APIDefinition.ExpireAnalyticsAfter",
 		"APIDefinition.ResponseProcessors[0].Name",
 		"APIDefinition.ResponseProcessors[0].Options",
-		"APIDefinition.DoNotTrack",
-		"APIDefinition.TagHeaders[0]",
 		"APIDefinition.GraphQL.Enabled",
 		"APIDefinition.GraphQL.ExecutionMode",
 		"APIDefinition.GraphQL.Version",
@@ -282,10 +383,14 @@ func TestOAS_ExtractTo_ResetAPIDefinition(t *testing.T) {
 		"APIDefinition.GraphQL.Engine.DataSources[0].Config[0]",
 		"APIDefinition.GraphQL.Engine.GlobalHeaders[0].Key",
 		"APIDefinition.GraphQL.Engine.GlobalHeaders[0].Value",
+		"APIDefinition.GraphQL.Proxy.Features.UseImmutableHeaders",
 		"APIDefinition.GraphQL.Proxy.AuthHeaders[0]",
 		"APIDefinition.GraphQL.Proxy.SubscriptionType",
+		"APIDefinition.GraphQL.Proxy.SSEUsePost",
 		"APIDefinition.GraphQL.Proxy.RequestHeaders[0]",
 		"APIDefinition.GraphQL.Proxy.UseResponseExtensions.OnErrorForwarding",
+		"APIDefinition.GraphQL.Proxy.RequestHeadersRewrite[0].Value",
+		"APIDefinition.GraphQL.Proxy.RequestHeadersRewrite[0].Remove",
 		"APIDefinition.GraphQL.Subgraph.SDL",
 		"APIDefinition.GraphQL.Supergraph.Subgraphs[0].APIID",
 		"APIDefinition.GraphQL.Supergraph.Subgraphs[0].Name",
@@ -293,6 +398,7 @@ func TestOAS_ExtractTo_ResetAPIDefinition(t *testing.T) {
 		"APIDefinition.GraphQL.Supergraph.Subgraphs[0].SDL",
 		"APIDefinition.GraphQL.Supergraph.Subgraphs[0].Headers[0]",
 		"APIDefinition.GraphQL.Supergraph.Subgraphs[0].SubscriptionType",
+		"APIDefinition.GraphQL.Supergraph.Subgraphs[0].SSEUsePost",
 		"APIDefinition.GraphQL.Supergraph.MergedSDL",
 		"APIDefinition.GraphQL.Supergraph.GlobalHeaders[0]",
 		"APIDefinition.GraphQL.Supergraph.DisableQueryBatching",
@@ -313,23 +419,32 @@ func TestOAS_AddServers(t *testing.T) {
 	type args struct {
 		apiURLs []string
 	}
+
 	tests := []struct {
-		name         string
-		fields       fields
-		args         args
-		expectedURLs []string
+		name            string
+		fields          fields
+		args            args
+		expectedServers openapi3.Servers
 	}{
 		{
-			name:         "empty servers",
-			fields:       fields{T: openapi3.T{}},
-			args:         args{apiURLs: []string{"http://127.0.0.1:8080/api"}},
-			expectedURLs: []string{"http://127.0.0.1:8080/api"},
+			name:   "empty servers",
+			fields: fields{T: openapi3.T{}},
+			args:   args{apiURLs: []string{"http://127.0.0.1:8080/api"}},
+			expectedServers: openapi3.Servers{
+				{URL: "http://127.0.0.1:8080/api"},
+			},
 		},
 		{
-			name:         "empty servers and named parameters",
-			fields:       fields{T: openapi3.T{}},
-			args:         args{apiURLs: []string{"http://{subdomain}/api"}},
-			expectedURLs: nil,
+			name:   "empty servers and named parameters with regex",
+			fields: fields{T: openapi3.T{}},
+			args:   args{apiURLs: []string{"http://{subdomain:[a-z]+}/api"}},
+			expectedServers: openapi3.Servers{
+				{URL: "http://{subdomain}/api", Variables: map[string]*openapi3.ServerVariable{
+					"subdomain": {
+						Default: "pathParam1",
+					},
+				}},
+			},
 		},
 		{
 			name: "non-empty servers",
@@ -340,8 +455,11 @@ func TestOAS_AddServers(t *testing.T) {
 					},
 				},
 			}},
-			args:         args{apiURLs: []string{"http://127.0.0.1:8080/api"}},
-			expectedURLs: []string{"http://127.0.0.1:8080/api", "http://example-upstream.org/api"},
+			args: args{apiURLs: []string{"http://127.0.0.1:8080/api"}},
+			expectedServers: openapi3.Servers{
+				{URL: "http://127.0.0.1:8080/api"},
+				{URL: "http://example-upstream.org/api"},
+			},
 		},
 		{
 			name: "non-empty servers and mix on named parameters and normal urls",
@@ -352,8 +470,15 @@ func TestOAS_AddServers(t *testing.T) {
 					},
 				},
 			}},
-			args:         args{apiURLs: []string{"http://127.0.0.1:8080/api", "http://{subdomain}/api"}},
-			expectedURLs: []string{"http://127.0.0.1:8080/api", "http://example-upstream.org/api"},
+			args: args{apiURLs: []string{"http://127.0.0.1:8080/api", "http://{subdomain}/api/{version:v\\d+}"}},
+			expectedServers: openapi3.Servers{
+				{URL: "http://127.0.0.1:8080/api"},
+				{URL: "http://example-upstream.org/api"},
+				{URL: "http://{subdomain}/api/{version}", Variables: map[string]*openapi3.ServerVariable{
+					"subdomain": {Default: "pathParam1"},
+					"version":   {Default: "pathParam2"},
+				}},
+			},
 		},
 		{
 			name: "non-empty servers having same URL that of apiURL",
@@ -371,10 +496,10 @@ func TestOAS_AddServers(t *testing.T) {
 				},
 			}},
 			args: args{apiURLs: []string{"http://127.0.0.1:8080/api"}},
-			expectedURLs: []string{
-				"http://127.0.0.1:8080/api",
-				"http://example-upstream.org/api",
-				"http://legacy-upstream.org/api",
+			expectedServers: openapi3.Servers{
+				{URL: "http://127.0.0.1:8080/api"},
+				{URL: "http://example-upstream.org/api"},
+				{URL: "http://legacy-upstream.org/api"},
 			},
 		},
 		{
@@ -390,28 +515,19 @@ func TestOAS_AddServers(t *testing.T) {
 				},
 			}},
 			args: args{apiURLs: []string{"http://127.0.0.1:8080/api"}},
-			expectedURLs: []string{
-				"http://127.0.0.1:8080/api",
-				"http://example-upstream.org/api",
+			expectedServers: openapi3.Servers{
+				{URL: "http://127.0.0.1:8080/api"},
+				{URL: "http://example-upstream.org/api"},
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &OAS{
-				T: tt.fields.T,
-			}
-			s.AddServers(tt.args.apiURLs...)
-			if tt.expectedURLs == nil {
-				assert.Empty(t, s.Servers)
-				return
-			}
-			var serverURLs []string
-			for _, server := range s.Servers {
-				serverURLs = append(serverURLs, server.URL)
-			}
+			s := &OAS{T: tt.fields.T}
+			err := s.AddServers(tt.args.apiURLs...)
 
-			assert.ElementsMatch(t, tt.expectedURLs, serverURLs)
+			assert.NoError(t, err)
+			assert.ElementsMatch(t, tt.expectedServers, s.Servers)
 		})
 	}
 }
@@ -626,6 +742,15 @@ func TestOAS_GetSecuritySchemes(t *testing.T) {
 
 	jwt := JWT{}
 	Fill(t, &jwt, 0)
+	// set the customClaims value to float if it is an int, it is reconverted to float on unmarshal since the field is an interface{}
+	for _, conf := range jwt.CustomClaimValidation {
+		for i, v := range conf.AllowedValues {
+			iv, ok := v.(int)
+			if ok {
+				conf.AllowedValues[i] = float64(iv)
+			}
+		}
+	}
 
 	oauth := OAuth{}
 	Fill(t, &oauth, 0)
@@ -787,6 +912,260 @@ func TestOAS_MarshalJSON(t *testing.T) {
 	})
 }
 
+func TestOAS_ErrorOverrides_UnmarshalJSON(t *testing.T) {
+	t.Run("basic error override", func(t *testing.T) {
+		jsonData := []byte(`{
+			"openapi": "3.0.0",
+			"info": {
+				"title": "Test API",
+				"version": "1.0.0"
+			},
+			"paths": {},
+			"x-tyk-api-gateway": {
+				"info": {
+					"name": "Test API"
+				},
+				"server": {
+					"listenPath": {
+						"value": "/test"
+					}
+				},
+				"upstream": {
+					"url": "http://upstream.test"
+				},
+				"errorOverrides": {
+					"enabled": true,
+					"value":  {
+						"500": [
+							{
+								"response": {
+									"statusCode": 504,
+									"body": "{\"error\": \"Gateway Timeout\"}",
+									"message": "Service temporarily unavailable",
+									"headers": {
+										"X-Error-Source": "GATEWAY",
+										"Retry-After": "30"
+									}
+								}
+							}
+						]
+					}
+				}
+			}
+		}`)
+
+		var oas OAS
+		err := json.Unmarshal(jsonData, &oas)
+		require.NoError(t, err)
+
+		tykExt := oas.GetTykExtension()
+		require.NotNil(t, tykExt)
+		require.NotNil(t, tykExt.ErrorOverrides)
+		assert.True(t, tykExt.ErrorOverrides.Enabled)
+		require.NotNil(t, tykExt.ErrorOverrides.Value)
+		require.Len(t, tykExt.ErrorOverrides.Value["500"], 1)
+
+		errorOverride := tykExt.ErrorOverrides.Value["500"][0]
+		assert.Equal(t, 504, errorOverride.Response.StatusCode)
+		assert.Equal(t, "{\"error\": \"Gateway Timeout\"}", errorOverride.Response.Body)
+		assert.Equal(t, "Service temporarily unavailable", errorOverride.Response.Message)
+		assert.Equal(t, "GATEWAY", errorOverride.Response.Headers["X-Error-Source"])
+		assert.Equal(t, "30", errorOverride.Response.Headers["Retry-After"])
+	})
+
+	t.Run("complete error override with match criteria", func(t *testing.T) {
+		jsonData := []byte(`{
+			"openapi": "3.0.0",
+			"info": {
+				"title": "Test API",
+				"version": "1.0.0"
+			},
+			"paths": {},
+			"x-tyk-api-gateway": {
+				"info": {
+					"name": "Test API"
+				},
+				"server": {
+					"listenPath": {
+						"value": "/test"
+					}
+				},
+				"upstream": {
+					"url": "http://upstream.test"
+				},
+				"errorOverrides": {
+					"enabled": true,
+					"value": {
+						"401": [
+							{
+								"match": {
+									"flag": "TLE",
+									"messagePattern": "token.*expired",
+									"bodyField": "error.code",
+									"bodyValue": "TOKEN_EXPIRED"
+								},
+								"response": {
+									"statusCode": 401,
+									"body": "{\"error\": \"Authentication token has expired\"}",
+									"message": "Token validation failed",
+									"template": "auth_error.html",
+									"headers": {
+										"WWW-Authenticate": "Bearer realm=\"api\"",
+										"X-Auth-Error": "TOKEN_EXPIRED"
+									}
+								}
+							}
+						],
+						"503": [
+							{
+								"response": {
+									"statusCode": 503,
+									"body": "{\"error\": \"Service unavailable\", \"retry_after\": 60}",
+									"headers": {
+										"Retry-After": "60"
+									}
+								}
+							}
+						]
+					}
+				}
+			}
+		}`)
+
+		var oas OAS
+		err := json.Unmarshal(jsonData, &oas)
+		require.NoError(t, err)
+
+		tykExt := oas.GetTykExtension()
+		require.NotNil(t, tykExt)
+		require.NotNil(t, tykExt.ErrorOverrides)
+		assert.True(t, tykExt.ErrorOverrides.Enabled)
+		require.NotNil(t, tykExt.ErrorOverrides.Value)
+		require.Len(t, tykExt.ErrorOverrides.Value, 2)
+
+		require.Len(t, tykExt.ErrorOverrides.Value["401"], 1)
+		override401 := tykExt.ErrorOverrides.Value["401"][0]
+
+		require.NotNil(t, override401.Match)
+		assert.Equal(t, errors.TLE, override401.Match.Flag)
+		assert.Equal(t, "token.*expired", override401.Match.MessagePattern)
+		assert.Equal(t, "error.code", override401.Match.BodyField)
+		assert.Equal(t, "TOKEN_EXPIRED", override401.Match.BodyValue)
+
+		assert.Equal(t, 401, override401.Response.StatusCode)
+		assert.Equal(t, "{\"error\": \"Authentication token has expired\"}", override401.Response.Body)
+		assert.Equal(t, "Token validation failed", override401.Response.Message)
+		assert.Equal(t, "auth_error.html", override401.Response.Template)
+		assert.Equal(t, "Bearer realm=\"api\"", override401.Response.Headers["WWW-Authenticate"])
+		assert.Equal(t, "TOKEN_EXPIRED", override401.Response.Headers["X-Auth-Error"])
+
+		require.Len(t, tykExt.ErrorOverrides.Value["503"], 1)
+		override503 := tykExt.ErrorOverrides.Value["503"][0]
+
+		assert.Nil(t, override503.Match)
+		assert.Equal(t, 503, override503.Response.StatusCode)
+		assert.Equal(t, "{\"error\": \"Service unavailable\", \"retry_after\": 60}", override503.Response.Body)
+		assert.Equal(t, "60", override503.Response.Headers["Retry-After"])
+	})
+
+	t.Run("empty error overrides in x-tyk-api-gateway", func(t *testing.T) {
+		jsonData := []byte(`{
+			"openapi": "3.0.0",
+			"info": {
+				"title": "Test API",
+				"version": "1.0.0"
+			},
+			"paths": {},
+			"x-tyk-api-gateway": {
+				"info": {
+					"name": "Test API"
+				},
+				"server": {
+					"listenPath": {
+						"value": "/test"
+					}
+				},
+				"upstream": {
+					"url": "http://upstream.test"
+				},
+				"errorOverrides": {
+					"enabled": false,
+					"value": {}
+				}
+			}
+		}`)
+
+		var oas OAS
+		err := json.Unmarshal(jsonData, &oas)
+		require.NoError(t, err)
+
+		tykExt := oas.GetTykExtension()
+		require.NotNil(t, tykExt)
+		require.NotNil(t, tykExt.ErrorOverrides)
+		assert.False(t, tykExt.ErrorOverrides.Enabled)
+		require.NotNil(t, tykExt.ErrorOverrides.Value)
+		assert.Len(t, tykExt.ErrorOverrides.Value, 0)
+	})
+
+	t.Run("round trip marshal/unmarshal", func(t *testing.T) {
+		oas := createBaseOAS("3.0.0", "Test API")
+		addMinimalTykExtension(oas)
+
+		tykExt := oas.GetTykExtension()
+		tykExt.ErrorOverrides = &ErrorOverrides{
+			Enabled: true,
+			Value: ErrorOverridesMap{
+				"404": []ErrorOverride{
+					{
+						Match: &ErrorMatcher{
+							Flag:           "TLE",
+							MessagePattern: "not.*found",
+							BodyField:      "error.type",
+							BodyValue:      "NOT_FOUND",
+						},
+						Response: ErrorResponse{
+							StatusCode: 404,
+							Body:       "{\"error\": \"Resource not found\"}",
+							Message:    "The requested resource was not found",
+							Template:   "404.html",
+							Headers: map[string]string{
+								"X-Error-Type":  "NOT_FOUND",
+								"Cache-Control": "no-cache",
+							},
+						},
+					},
+				},
+			},
+		}
+
+		jsonData, err := json.Marshal(oas)
+		require.NoError(t, err)
+
+		var unmarshaledOAS OAS
+		err = json.Unmarshal(jsonData, &unmarshaledOAS)
+		require.NoError(t, err)
+
+		unmarshaledTykExt := unmarshaledOAS.GetTykExtension()
+		require.NotNil(t, unmarshaledTykExt)
+		require.NotNil(t, unmarshaledTykExt.ErrorOverrides)
+		assert.True(t, unmarshaledTykExt.ErrorOverrides.Enabled)
+		require.NotNil(t, unmarshaledTykExt.ErrorOverrides.Value)
+		require.Len(t, unmarshaledTykExt.ErrorOverrides.Value["404"], 1)
+
+		errorOverride := unmarshaledTykExt.ErrorOverrides.Value["404"][0]
+		assert.Equal(t, errors.TLE, errorOverride.Match.Flag)
+		assert.Equal(t, "not.*found", errorOverride.Match.MessagePattern)
+		assert.Equal(t, "error.type", errorOverride.Match.BodyField)
+		assert.Equal(t, "NOT_FOUND", errorOverride.Match.BodyValue)
+		assert.Equal(t, 404, errorOverride.Response.StatusCode)
+		assert.Equal(t, "{\"error\": \"Resource not found\"}", errorOverride.Response.Body)
+		assert.Equal(t, "The requested resource was not found", errorOverride.Response.Message)
+		assert.Equal(t, "404.html", errorOverride.Response.Template)
+		assert.Equal(t, "NOT_FOUND", errorOverride.Response.Headers["X-Error-Type"])
+		assert.Equal(t, "no-cache", errorOverride.Response.Headers["Cache-Control"])
+	})
+}
+
 func TestOAS_Clone(t *testing.T) {
 	s := &OAS{}
 	s.SetTykExtension(&XTykAPIGateway{Info: Info{
@@ -800,10 +1179,14 @@ func TestOAS_Clone(t *testing.T) {
 	s.GetTykExtension().Info.Name = "my-api-modified"
 	assert.NotEqual(t, s, clonedOAS)
 
-	t.Run("marshal error", func(t *testing.T) {
+	t.Run("clone impossible to marshal value", func(t *testing.T) {
 		s.Extensions["weird extension"] = make(chan int)
-		_, err = s.Clone()
-		assert.ErrorContains(t, err, "unsupported type: chan int")
+
+		result, err := s.Clone()
+		assert.NoError(t, err)
+
+		_, ok := result.Extensions["weird extension"]
+		assert.True(t, ok)
 	})
 }
 
@@ -813,19 +1196,23 @@ func BenchmarkOAS_Clone(b *testing.B) {
 			Info: &openapi3.Info{
 				Title: "my-oas-doc",
 			},
-			Paths: map[string]*openapi3.PathItem{
-				"/get": {
+			Paths: func() *openapi3.Paths {
+				paths := openapi3.NewPaths()
+				paths.Set("/get", &openapi3.PathItem{
 					Get: &openapi3.Operation{
-						Responses: openapi3.Responses{
-							"200": &openapi3.ResponseRef{
+						Responses: func() *openapi3.Responses {
+							responses := openapi3.NewResponses()
+							responses.Set("200", &openapi3.ResponseRef{
 								Value: &openapi3.Response{
 									Description: getStrPointer("some example endpoint"),
 								},
-							},
-						},
+							})
+							return responses
+						}(),
 					},
-				},
-			},
+				})
+				return paths
+			}(),
 		},
 	}
 
@@ -856,21 +1243,16 @@ func TestMigrateAndFillOAS(t *testing.T) {
 	assert.Equal(t, DefaultOpenAPI, baseAPIDef.OAS.OpenAPI)
 	assert.Equal(t, "Furkan", baseAPIDef.OAS.Info.Title)
 	assert.Equal(t, "Default", baseAPIDef.OAS.Info.Version)
-	assert.True(t, baseAPIDef.Classic.EnableContextVars)
 
 	assert.True(t, versionAPIDefs[0].Classic.IsOAS)
 	assert.Equal(t, DefaultOpenAPI, versionAPIDefs[0].OAS.OpenAPI)
 	assert.Equal(t, "Furkan-v1", versionAPIDefs[0].OAS.Info.Title)
 	assert.Equal(t, "v1", versionAPIDefs[0].OAS.Info.Version)
-	assert.True(t, versionAPIDefs[0].Classic.EnableContextVars)
 
 	assert.True(t, versionAPIDefs[1].Classic.IsOAS)
 	assert.Equal(t, DefaultOpenAPI, versionAPIDefs[1].OAS.OpenAPI)
 	assert.Equal(t, "Furkan-v2", versionAPIDefs[1].OAS.Info.Title)
 	assert.Equal(t, "v2", versionAPIDefs[1].OAS.Info.Version)
-	assert.True(t, versionAPIDefs[1].Classic.EnableContextVars)
-
-	assert.NotEqual(t, versionAPIDefs[0].Classic.APIID, versionAPIDefs[1].Classic.APIID)
 
 	err = baseAPIDef.OAS.Validate(context.Background())
 	assert.NoError(t, err)
@@ -926,6 +1308,7 @@ func TestMigrateAndFillOAS_DropEmpties(t *testing.T) {
 		"Default": {},
 	}
 	api.ConfigDataDisabled = true
+	api.ErrorOverridesDisabled = true
 
 	baseAPI, _, err := MigrateAndFillOAS(&api)
 	assert.NoError(t, err)
@@ -935,7 +1318,13 @@ func TestMigrateAndFillOAS_DropEmpties(t *testing.T) {
 	})
 
 	t.Run("plugin bundle", func(t *testing.T) {
-		assert.Nil(t, baseAPI.OAS.GetTykExtension().Middleware)
+		assert.Equal(t, &Middleware{
+			Global: &Global{
+				TrafficLogs: &TrafficLogs{
+					Enabled: true,
+				},
+			},
+		}, baseAPI.OAS.GetTykExtension().Middleware)
 	})
 
 	t.Run("mutualTLS", func(t *testing.T) {
@@ -952,6 +1341,10 @@ func TestMigrateAndFillOAS_DropEmpties(t *testing.T) {
 
 	t.Run("customDomain", func(t *testing.T) {
 		assert.Nil(t, baseAPI.OAS.GetTykExtension().Server.CustomDomain)
+	})
+
+	t.Run("errorOverrides", func(t *testing.T) {
+		assert.Nil(t, baseAPI.OAS.GetTykExtension().ErrorOverrides)
 	})
 }
 
@@ -978,7 +1371,8 @@ func TestMigrateAndFillOAS_ValidateRequest(t *testing.T) {
 					},
 				},
 			},
-			ConfigDataDisabled: true,
+			ConfigDataDisabled:     true,
+			ErrorOverridesDisabled: true,
 		}
 	}
 
@@ -1024,7 +1418,8 @@ func TestMigrateAndFillOAS_CustomPluginAuth(t *testing.T) {
 				NotVersioned: true,
 				Versions:     map[string]apidef.VersionInfo{},
 			},
-			ConfigDataDisabled: true,
+			ConfigDataDisabled:     true,
+			ErrorOverridesDisabled: true,
 		}
 		migratedAPI, _, err := MigrateAndFillOAS(&api)
 		assert.NoError(t, err)
@@ -1068,7 +1463,8 @@ func TestMigrateAndFillOAS_CustomPluginAuth(t *testing.T) {
 					AuthHeaderName: "Authorization",
 				},
 			},
-			ConfigDataDisabled: true,
+			ConfigDataDisabled:     true,
+			ErrorOverridesDisabled: true,
 		}
 		migratedAPI, _, err := MigrateAndFillOAS(&api)
 		assert.NoError(t, err)
@@ -1118,7 +1514,8 @@ func TestMigrateAndFillOAS_CustomPlugins(t *testing.T) {
 				NotVersioned: true,
 				Versions:     map[string]apidef.VersionInfo{},
 			},
-			ConfigDataDisabled: true,
+			ConfigDataDisabled:     true,
+			ErrorOverridesDisabled: true,
 		}
 		migratedAPI, _, err := MigrateAndFillOAS(&api)
 		assert.NoError(t, err)
@@ -1155,7 +1552,8 @@ func TestMigrateAndFillOAS_CustomPlugins(t *testing.T) {
 				NotVersioned: true,
 				Versions:     map[string]apidef.VersionInfo{},
 			},
-			ConfigDataDisabled: true,
+			ConfigDataDisabled:     true,
+			ErrorOverridesDisabled: true,
 		}
 		migratedAPI, _, err := MigrateAndFillOAS(&api)
 		assert.NoError(t, err)
@@ -1192,7 +1590,8 @@ func TestMigrateAndFillOAS_CustomPlugins(t *testing.T) {
 				NotVersioned: true,
 				Versions:     map[string]apidef.VersionInfo{},
 			},
-			ConfigDataDisabled: true,
+			ConfigDataDisabled:     true,
+			ErrorOverridesDisabled: true,
 		}
 		migratedAPI, _, err := MigrateAndFillOAS(&api)
 		assert.NoError(t, err)
@@ -1229,7 +1628,8 @@ func TestMigrateAndFillOAS_CustomPlugins(t *testing.T) {
 				NotVersioned: true,
 				Versions:     map[string]apidef.VersionInfo{},
 			},
-			ConfigDataDisabled: true,
+			ConfigDataDisabled:     true,
+			ErrorOverridesDisabled: true,
 		}
 		migratedAPI, _, err := MigrateAndFillOAS(&api)
 		assert.NoError(t, err)
@@ -1264,7 +1664,8 @@ func TestMigrateAndFillOAS_PluginConfigData(t *testing.T) {
 			NotVersioned: true,
 			Versions:     map[string]apidef.VersionInfo{},
 		},
-		ConfigData: configData,
+		ConfigData:             configData,
+		ErrorOverridesDisabled: true,
 	}
 	migratedAPI, _, err := MigrateAndFillOAS(&api)
 	assert.NoError(t, err)
@@ -1296,5 +1697,1006 @@ func TestAPIContext_getValidationOptionsFromConfig(t *testing.T) {
 		options := GetValidationOptionsFromConfig(conf.OAS)
 
 		assert.Len(t, options, 0)
+	})
+}
+
+func TestOAS_Normalize(t *testing.T) {
+	t.Run("should copy JWT validation fields correctly", func(t *testing.T) {
+		oas := &OAS{
+			T: openapi3.T{
+				Security: openapi3.SecurityRequirements{
+					{
+						"jwt1": []string{},
+					},
+				},
+				Components: &openapi3.Components{
+					SecuritySchemes: openapi3.SecuritySchemes{
+						"jwt1": &openapi3.SecuritySchemeRef{
+							Value: &openapi3.SecurityScheme{
+								Type:         typeHTTP,
+								Scheme:       schemeBearer,
+								BearerFormat: bearerFormatJWT,
+							},
+						},
+					},
+				},
+			},
+		}
+
+		// Setup initial JWT configuration with new fields
+		jwt := &JWT{
+			BasePolicyClaims: []string{"policy_claim"},
+			SubjectClaims:    []string{"subject_claim"},
+			Scopes: &Scopes{
+				Claims: []string{"scope_claim"},
+			},
+		}
+
+		oas.SetTykExtension(&XTykAPIGateway{
+			Server: Server{
+				Authentication: &Authentication{
+					SecuritySchemes: SecuritySchemes{
+						"jwt1": jwt,
+					},
+				},
+			},
+		})
+
+		// Call Normalize to copy values to old fields
+		oas.Normalize()
+
+		// Verify that old fields were populated from new fields
+		jwtConfig := oas.GetJWTConfiguration()
+		assert.Equal(t, "policy_claim", jwtConfig.PolicyFieldName)
+		assert.Equal(t, "subject_claim", jwtConfig.IdentityBaseField)
+		assert.Equal(t, "scope_claim", jwtConfig.Scopes.ClaimName)
+
+		// Verify that new fields remain unchanged
+		assert.Equal(t, []string{"policy_claim"}, jwtConfig.BasePolicyClaims)
+		assert.Equal(t, []string{"subject_claim"}, jwtConfig.SubjectClaims)
+		assert.Equal(t, []string{"scope_claim"}, jwtConfig.Scopes.Claims)
+
+		t.Run("scopes nil", func(t *testing.T) {
+			oas.GetJWTConfiguration().Scopes = nil
+
+			oas.Normalize()
+
+			assert.Equal(t, "policy_claim", jwtConfig.PolicyFieldName)
+			assert.Equal(t, "subject_claim", jwtConfig.IdentityBaseField)
+		})
+	})
+	t.Run("should be nil-safe", func(t *testing.T) {
+		oas := &OAS{
+			T: openapi3.T{
+				Security: openapi3.SecurityRequirements{
+					{
+						"jwt1": []string{},
+					},
+				},
+				Components: &openapi3.Components{
+					SecuritySchemes: openapi3.SecuritySchemes{
+						"jwt1": &openapi3.SecuritySchemeRef{
+							Value: &openapi3.SecurityScheme{
+								Type:         typeHTTP,
+								Scheme:       schemeBearer,
+								BearerFormat: bearerFormatJWT,
+							},
+						},
+					},
+				},
+			},
+		}
+
+		// Setup initial JWT configuration with new fields
+		jwt := &JWT{
+			BasePolicyClaims: []string{"policy_claim"},
+			SubjectClaims:    []string{"subject_claim"},
+			Scopes: &Scopes{
+				Claims: []string{"scope_claim"},
+			},
+		}
+
+		// use wrong id to trigger null jwt
+		oas.SetTykExtension(&XTykAPIGateway{
+			Server: Server{
+				Authentication: &Authentication{
+					SecuritySchemes: SecuritySchemes{
+						"jwt2": jwt,
+					},
+				},
+			},
+		})
+
+		// Call Normalize to copy values to old fields
+		oas.Normalize()
+
+		// Verify that old fields were populated from new fields
+		jwtConfig := oas.GetJWTConfiguration()
+		assert.Nil(t, jwtConfig)
+	})
+
+}
+
+func TestOAS_ValidateSecurity(t *testing.T) {
+	apiKey := "api_key"
+	oauth2 := "oauth2"
+
+	createSecurityReq := func(oas *OAS, key string, value []string) {
+		securityRequirement := openapi3.NewSecurityRequirement()
+		securityRequirement[key] = value
+		oas.Security = append(oas.Security, securityRequirement)
+	}
+
+	addSingleSecurityReq := func(oas *OAS) {
+		createSecurityReq(oas, apiKey, []string{})
+	}
+
+	addMultipleSecurityReq := func(oas *OAS) {
+		addSingleSecurityReq(oas)
+		createSecurityReq(oas, oauth2, []string{"read", "write"})
+	}
+
+	expectedErrorForNoComponentOrSchemes := "No components or security schemes present in OAS"
+	expectedErrorForMissingSchema := func(s string) string {
+		return fmt.Sprintf("Missing required Security Scheme '%s' in Components.SecuritySchemes", s)
+	}
+
+	tests := []struct {
+		name          string
+		setupOAS      func(oas *OAS)
+		expectedError string
+	}{
+		{
+			name: "no security requirements",
+			setupOAS: func(oas *OAS) {
+				oas.Security = openapi3.SecurityRequirements{}
+			},
+			expectedError: "",
+		},
+		{
+			name: "security requirements with matching security schemes",
+			setupOAS: func(oas *OAS) {
+				addSingleSecurityReq(oas)
+
+				if oas.Components == nil {
+					oas.Components = &openapi3.Components{}
+				}
+				if oas.Components.SecuritySchemes == nil {
+					oas.Components.SecuritySchemes = make(openapi3.SecuritySchemes)
+				}
+				oas.Components.SecuritySchemes[apiKey] = &openapi3.SecuritySchemeRef{
+					Value: openapi3.NewJWTSecurityScheme(),
+				}
+			},
+			expectedError: "",
+		},
+		{
+			name: "security requirements but no Components",
+			setupOAS: func(oas *OAS) {
+				addSingleSecurityReq(oas)
+
+				oas.Components = nil
+			},
+			expectedError: expectedErrorForNoComponentOrSchemes,
+		},
+		{
+			name: "security requirements but no SecuritySchemes",
+			setupOAS: func(oas *OAS) {
+				addSingleSecurityReq(oas)
+
+				// Add Components but not SecuritySchemes
+				oas.Components = &openapi3.Components{}
+				oas.Components.SecuritySchemes = nil
+			},
+			expectedError: expectedErrorForNoComponentOrSchemes,
+		},
+		{
+			name: "security requirements but empty SecuritySchemes",
+			setupOAS: func(oas *OAS) {
+				addSingleSecurityReq(oas)
+
+				oas.Components = &openapi3.Components{}
+				oas.Components.SecuritySchemes = make(openapi3.SecuritySchemes)
+			},
+			expectedError: expectedErrorForNoComponentOrSchemes,
+		},
+		{
+			name: "security requirements with missing security scheme for this requirement",
+			setupOAS: func(oas *OAS) {
+				addSingleSecurityReq(oas)
+
+				if oas.Components == nil {
+					oas.Components = &openapi3.Components{}
+				}
+				if oas.Components.SecuritySchemes == nil {
+					oas.Components.SecuritySchemes = make(openapi3.SecuritySchemes)
+				}
+				oas.Components.SecuritySchemes["other_key"] = &openapi3.SecuritySchemeRef{
+					Value: openapi3.NewJWTSecurityScheme(),
+				}
+			},
+			expectedError: expectedErrorForMissingSchema(apiKey),
+		},
+		{
+			name: "multiple security requirements with all matching security schemes",
+			setupOAS: func(oas *OAS) {
+				addMultipleSecurityReq(oas)
+
+				if oas.Components == nil {
+					oas.Components = &openapi3.Components{}
+				}
+				if oas.Components.SecuritySchemes == nil {
+					oas.Components.SecuritySchemes = make(openapi3.SecuritySchemes)
+				}
+				oas.Components.SecuritySchemes[apiKey] = &openapi3.SecuritySchemeRef{
+					Value: openapi3.NewJWTSecurityScheme(),
+				}
+				oas.Components.SecuritySchemes[oauth2] = &openapi3.SecuritySchemeRef{
+					Value: openapi3.NewJWTSecurityScheme(),
+				}
+			},
+			expectedError: "",
+		},
+		{
+			name: "multiple security requirements with one missing security scheme",
+			setupOAS: func(oas *OAS) {
+				addMultipleSecurityReq(oas)
+
+				if oas.Components == nil {
+					oas.Components = &openapi3.Components{}
+				}
+				if oas.Components.SecuritySchemes == nil {
+					oas.Components.SecuritySchemes = make(openapi3.SecuritySchemes)
+				}
+				oas.Components.SecuritySchemes[apiKey] = &openapi3.SecuritySchemeRef{}
+			},
+			expectedError: expectedErrorForMissingSchema(oauth2),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oas := &OAS{
+				T: openapi3.T{
+					OpenAPI: "3.0.3",
+					Info: &openapi3.Info{
+						Title:   "Test API",
+						Version: "1.0.0",
+					},
+					Paths: openapi3.NewPaths(),
+				},
+			}
+
+			tt.setupOAS(oas)
+
+			err := oas.Validate(context.Background())
+			if tt.expectedError == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), tt.expectedError)
+			}
+		})
+	}
+}
+
+func TestOAS_ValidateCompliantModeAuthentication(t *testing.T) {
+	t.Parallel()
+
+	enabledTrue := true
+
+	tests := []struct {
+		name          string
+		setupOAS      func(oas *OAS)
+		expectedError string
+	}{
+		{
+			name: "no authentication - should pass",
+			setupOAS: func(_ *OAS) {
+				// No authentication configured
+			},
+			expectedError: "",
+		},
+		{
+			name: "legacy mode with enabled auth not in security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeLegacy,
+							SecuritySchemes: SecuritySchemes{
+								"jwt": &JWT{Enabled: true},
+							},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with enabled JWT in OAS security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"jwt": &JWT{Enabled: true},
+							},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+
+				// Add JWT to OAS security and components
+				oas.T.Components = &openapi3.Components{
+					SecuritySchemes: openapi3.SecuritySchemes{
+						"jwt": &openapi3.SecuritySchemeRef{
+							Value: openapi3.NewJWTSecurityScheme(),
+						},
+					},
+				}
+				secReq := openapi3.NewSecurityRequirement()
+				secReq["jwt"] = []string{}
+				oas.T.Security = openapi3.SecurityRequirements{secReq}
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with enabled HMAC in vendor security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"hmac": &HMAC{Enabled: true},
+							},
+							Security: [][]string{{"hmac"}},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with top-level HMAC enabled in vendor security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							HMAC:                   &HMAC{Enabled: true},
+							Security:               [][]string{{"hmac"}},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with top-level Custom enabled in vendor security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							Custom:                 &CustomPluginAuthentication{Enabled: true},
+							Security:               [][]string{{"custom"}},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with top-level OIDC enabled in vendor security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							OIDC:                   &OIDC{Enabled: true},
+							Security:               [][]string{{"oidc"}},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with enabled custom auth in vendor security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"customAuth": &CustomPluginAuthentication{Enabled: true},
+							},
+							Security: [][]string{{"customAuth"}},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with enabled Token in vendor security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"authToken": &Token{Enabled: &enabledTrue},
+							},
+							Security: [][]string{{"authToken"}},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with multiple enabled auth in security - should pass",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"jwt":    &JWT{Enabled: true},
+								"hmac":   &HMAC{Enabled: true},
+								"custom": &CustomPluginAuthentication{Enabled: true},
+							},
+							Security: [][]string{{"hmac"}, {"custom"}},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+
+				// Add JWT to OAS security and components
+				oas.T.Components = &openapi3.Components{
+					SecuritySchemes: openapi3.SecuritySchemes{
+						"jwt": &openapi3.SecuritySchemeRef{
+							Value: openapi3.NewJWTSecurityScheme(),
+						},
+					},
+				}
+				secReq := openapi3.NewSecurityRequirement()
+				secReq["jwt"] = []string{}
+				oas.T.Security = openapi3.SecurityRequirements{secReq}
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with enabled JWT not in any security - should fail",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"jwt": &JWT{Enabled: true},
+							},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "invalid multi-auth configuration: jwt auth enabled but not configured in a security requirement",
+		},
+		{
+			name: "compliant mode with enabled HMAC not in vendor security - should fail",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"hmac": &HMAC{Enabled: true},
+							},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "invalid multi-auth configuration: hmac auth enabled but not configured in a security requirement",
+		},
+		{
+			name: "compliant mode with top-level HMAC enabled not in vendor security - should fail",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							HMAC:                   &HMAC{Enabled: true},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "invalid multi-auth configuration: hmac auth enabled but not configured in a security requirement",
+		},
+		{
+			name: "compliant mode with top-level Custom enabled not in vendor security - should fail",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							Custom:                 &CustomPluginAuthentication{Enabled: true},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "invalid multi-auth configuration: custom auth enabled but not configured in a security requirement",
+		},
+		{
+			name: "compliant mode with top-level OIDC enabled not in vendor security - should fail",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							OIDC:                   &OIDC{Enabled: true},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "invalid multi-auth configuration: oidc auth enabled but not configured in a security requirement",
+		},
+		{
+			name: "compliant mode with enabled custom auth not in vendor security - should fail",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"customAuth": &CustomPluginAuthentication{Enabled: true},
+							},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "invalid multi-auth configuration: customAuth auth enabled but not configured in a security requirement",
+		},
+		{
+			name: "compliant mode with multiple enabled auth not configured - should fail with both",
+			setupOAS: func(oas *OAS) {
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"hmac":   &HMAC{Enabled: true},
+								"custom": &CustomPluginAuthentication{Enabled: true},
+							},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "auth methods enabled but not configured in a security requirement",
+		},
+		{
+			name: "compliant mode with disabled auth not in security - should pass",
+			setupOAS: func(oas *OAS) {
+				enabledFalse := false
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"jwt":   &JWT{Enabled: false},
+								"token": &Token{Enabled: &enabledFalse},
+							},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "",
+		},
+		{
+			name: "compliant mode with mixed enabled and disabled auth - should fail for enabled only",
+			setupOAS: func(oas *OAS) {
+				enabledFalse := false
+				xTykExt := &XTykAPIGateway{
+					Server: Server{
+						Authentication: &Authentication{
+							SecurityProcessingMode: SecurityProcessingModeCompliant,
+							SecuritySchemes: SecuritySchemes{
+								"jwt":   &JWT{Enabled: true},
+								"token": &Token{Enabled: &enabledFalse},
+							},
+						},
+					},
+				}
+				oas.SetTykExtension(xTykExt)
+			},
+			expectedError: "invalid multi-auth configuration: jwt auth enabled but not configured in a security requirement",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oas := &OAS{
+				T: openapi3.T{
+					OpenAPI: "3.0.3",
+					Info: &openapi3.Info{
+						Title:   "Test API",
+						Version: "1.0.0",
+					},
+					Paths: openapi3.NewPaths(),
+				},
+			}
+
+			tt.setupOAS(oas)
+
+			err := oas.Validate(context.Background())
+			if tt.expectedError == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), tt.expectedError)
+			}
+		})
+	}
+}
+
+func TestYaml(t *testing.T) {
+	oasDoc := OAS{}
+	Fill(t, &oasDoc, 0)
+
+	tykExt := XTykAPIGateway{}
+	Fill(t, &tykExt, 0)
+	// json unmarshal workarounds
+	{
+		tykExt.Info.DBID = model.NewObjectID()
+		tykExt.Middleware.Global.PrePlugin = nil
+		tykExt.Middleware.Global.PostPlugin = nil
+		tykExt.Middleware.Global.PostAuthenticationPlugin = nil
+		tykExt.Middleware.Global.ResponsePlugin = nil
+
+		for k, v := range tykExt.Server.Authentication.SecuritySchemes {
+			intVal, ok := v.(int)
+			assert.True(t, ok)
+			tykExt.Server.Authentication.SecuritySchemes[k] = float64(intVal)
+		}
+
+		for k, v := range tykExt.Middleware.Global.PluginConfig.Data.Value {
+			intVal, ok := v.(int)
+			assert.True(t, ok)
+			tykExt.Middleware.Global.PluginConfig.Data.Value[k] = float64(intVal)
+		}
+	}
+
+	oasDoc.SetTykExtension(&tykExt)
+
+	jsonBody, err := json.Marshal(&oasDoc)
+	assert.NoError(t, err)
+
+	yamlBody, err := yaml.JSONToYAML(jsonBody)
+	assert.NoError(t, err)
+
+	yamlOAS, err := openapi3.NewLoader().LoadFromData(yamlBody)
+	assert.NoError(t, err)
+
+	yamlOASDoc := OAS{
+		T: *yamlOAS,
+	}
+
+	yamlOASExt := yamlOASDoc.GetTykExtension()
+	assert.Equal(t, tykExt, *yamlOASExt)
+
+	yamlOASDoc.SetTykExtension(nil)
+	oasDoc.SetTykExtension(nil)
+	assert.Equal(t, oasDoc, yamlOASDoc)
+}
+
+func TestOAS_Initialize(t *testing.T) {
+	t.Parallel()
+
+	t.Run("should initialize all security schemes", func(t *testing.T) {
+		t.Parallel()
+
+		// Create OAS with various security schemes
+		oasDoc := &OAS{
+			T: openapi3.T{
+				Components: &openapi3.Components{
+					SecuritySchemes: openapi3.SecuritySchemes{
+						"jwt": &openapi3.SecuritySchemeRef{
+							Value: &openapi3.SecurityScheme{
+								Type:         typeHTTP,
+								Scheme:       schemeBearer,
+								BearerFormat: bearerFormatJWT,
+							},
+						},
+						"basic": &openapi3.SecuritySchemeRef{
+							Value: &openapi3.SecurityScheme{
+								Type:   typeHTTP,
+								Scheme: schemeBasic,
+							},
+						},
+						"apiKey": &openapi3.SecuritySchemeRef{
+							Value: &openapi3.SecurityScheme{
+								Type: typeAPIKey,
+								In:   "header",
+								Name: "X-API-Key",
+							},
+						},
+						"oauth": &openapi3.SecuritySchemeRef{
+							Value: &openapi3.SecurityScheme{
+								Type: typeOAuth2,
+								Flows: &openapi3.OAuthFlows{
+									AuthorizationCode: &openapi3.OAuthFlow{
+										AuthorizationURL: "/oauth/authorize",
+										TokenURL:         "/oauth/token",
+										Scopes:           map[string]string{},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		// Set up Tyk extension with security schemes as map[string]interface{}
+		// This simulates what happens when JSON is unmarshalled
+		xTykAPIGateway := &XTykAPIGateway{
+			Server: Server{
+				Authentication: &Authentication{
+					SecuritySchemes: SecuritySchemes{
+						"jwt": map[string]interface{}{
+							"enabled": true,
+							"source":  "test-source",
+						},
+						"basic": map[string]interface{}{
+							"enabled": true,
+						},
+						"apiKey": map[string]interface{}{
+							"enabled": true,
+						},
+						"oauth": map[string]interface{}{
+							"enabled": true,
+						},
+					},
+				},
+			},
+		}
+		oasDoc.SetTykExtension(xTykAPIGateway)
+
+		// Call Initialize
+		oasDoc.Initialize()
+
+		// Verify that all security schemes have been converted to their proper types
+		securitySchemes := oasDoc.getTykSecuritySchemes()
+
+		// JWT should be converted to *JWT
+		jwt, ok := securitySchemes["jwt"].(*JWT)
+		assert.True(t, ok, "JWT should be converted to *JWT type")
+		assert.True(t, jwt.Enabled)
+
+		// Basic should be converted to *Basic
+		basic, ok := securitySchemes["basic"].(*Basic)
+		assert.True(t, ok, "Basic should be converted to *Basic type")
+		assert.True(t, basic.Enabled)
+
+		// Token should be converted to *Token
+		token, ok := securitySchemes["apiKey"].(*Token)
+		assert.True(t, ok, "Token should be converted to *Token type")
+		assert.NotNil(t, token.Enabled)
+		assert.True(t, *token.Enabled)
+
+		// OAuth should be converted to *OAuth
+		oauth, ok := securitySchemes["oauth"].(*OAuth)
+		assert.True(t, ok, "OAuth should be converted to *OAuth type")
+		assert.True(t, oauth.Enabled)
+	})
+
+	t.Run("should handle nil components gracefully", func(t *testing.T) {
+		t.Parallel()
+
+		oasDoc := &OAS{
+			T: openapi3.T{
+				Components: nil,
+			},
+		}
+
+		// Should not panic
+		oasDoc.Initialize()
+	})
+
+	t.Run("should handle nil security schemes gracefully", func(t *testing.T) {
+		t.Parallel()
+
+		oasDoc := &OAS{
+			T: openapi3.T{
+				Components: &openapi3.Components{
+					SecuritySchemes: nil,
+				},
+			},
+		}
+
+		// Should not panic
+		oasDoc.Initialize()
+	})
+
+	t.Run("should handle external OAuth", func(t *testing.T) {
+		t.Parallel()
+
+		oasDoc := &OAS{
+			T: openapi3.T{
+				Components: &openapi3.Components{
+					SecuritySchemes: openapi3.SecuritySchemes{
+						"externalOAuth": &openapi3.SecuritySchemeRef{
+							Value: &openapi3.SecurityScheme{
+								Type: typeOAuth2,
+								Flows: &openapi3.OAuthFlows{
+									AuthorizationCode: &openapi3.OAuthFlow{
+										AuthorizationURL: "/oauth/authorize",
+										TokenURL:         "/oauth/token",
+										Scopes:           map[string]string{},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		// Set up Tyk extension with external OAuth (has providers)
+		xTykAPIGateway := &XTykAPIGateway{
+			Server: Server{
+				Authentication: &Authentication{
+					SecuritySchemes: SecuritySchemes{
+						"externalOAuth": map[string]interface{}{
+							"enabled": true,
+							"providers": []interface{}{
+								map[string]interface{}{
+									"jwt": map[string]interface{}{
+										"enabled": true,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		oasDoc.SetTykExtension(xTykAPIGateway)
+
+		// Call Initialize
+		oasDoc.Initialize()
+
+		// Verify external OAuth is converted
+		securitySchemes := oasDoc.getTykSecuritySchemes()
+		externalOAuth, ok := securitySchemes["externalOAuth"].(*ExternalOAuth)
+		assert.True(t, ok, "ExternalOAuth should be converted to *ExternalOAuth type")
+		assert.True(t, externalOAuth.Enabled)
+		assert.Len(t, externalOAuth.Providers, 1)
+	})
+
+	t.Run("concurrent access should not cause panic", func(t *testing.T) {
+		t.Parallel()
+
+		// Create OAS with JWT security scheme
+		oasDoc := &OAS{
+			T: openapi3.T{
+				Components: &openapi3.Components{
+					SecuritySchemes: openapi3.SecuritySchemes{
+						"jwt": &openapi3.SecuritySchemeRef{
+							Value: &openapi3.SecurityScheme{
+								Type:         typeHTTP,
+								Scheme:       schemeBearer,
+								BearerFormat: bearerFormatJWT,
+							},
+						},
+					},
+				},
+			},
+		}
+
+		xTykAPIGateway := &XTykAPIGateway{
+			Server: Server{
+				Authentication: &Authentication{
+					SecuritySchemes: SecuritySchemes{
+						"jwt": map[string]interface{}{
+							"enabled": true,
+							"source":  "test-source",
+						},
+					},
+				},
+			},
+		}
+		oasDoc.SetTykExtension(xTykAPIGateway)
+
+		// Call Initialize first to properly initialize
+		oasDoc.Initialize()
+
+		// Now simulate concurrent access (which should be safe after initialization)
+		done := make(chan bool)
+		for i := 0; i < 100; i++ {
+			go func() {
+				defer func() {
+					done <- true
+				}()
+				// After Initialize, these calls should just return the cached value
+				_ = oasDoc.getTykJWTAuth("jwt")
+			}()
+		}
+
+		// Wait for all goroutines to complete
+		for i := 0; i < 100; i++ {
+			<-done
+		}
+	})
+}
+
+func Test_RemoveServer(t *testing.T) {
+	createOas := func() *OAS {
+		var spec openapi3.T
+
+		spec.OpenAPI = "3.0.3"
+		spec.Info = &openapi3.Info{
+			Title:   "Test API",
+			Version: "1.0.0",
+		}
+
+		spec.Servers = append(spec.Servers, &openapi3.Server{
+			URL: "https://{sub}.example.com/{version}",
+			Variables: map[string]*openapi3.ServerVariable{
+				"version": {
+					Default: "v1",
+				},
+				"sub": {
+					Default: "default",
+				},
+			},
+		})
+
+		return &OAS{spec}
+	}
+
+	t.Run("removes without fail", func(t *testing.T) {
+		spec := createOas()
+		err := spec.RemoveServer("https://{sub:[a-z]+}.example.com/{version:[0-9]+}")
+		assert.NoError(t, err)
+		assert.Len(t, spec.Servers, 0)
+	})
+
+	t.Run("does no remove no one server if server url is empty", func(t *testing.T) {
+		spec := createOas()
+		err := spec.RemoveServer("")
+		assert.NoError(t, err)
+		assert.Len(t, spec.Servers, 1)
+	})
+
+	t.Run("does not fail if given server does not exist", func(t *testing.T) {
+		spec := createOas()
+		err := spec.RemoveServer("https://example.com")
+		assert.NoError(t, err)
+		assert.Len(t, spec.Servers, 1)
+	})
+
+	t.Run("fails if invalid regex was provided", func(t *testing.T) {
+		spec := createOas()
+		err := spec.RemoveServer("https://{sub:[a-z]+}.example.com/{version:[0-9]+}}")
+		assert.Error(t, err)
 	})
 }

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"io"
 	"io/ioutil"
@@ -10,15 +11,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/TykTechnologies/tyk/internal/graphql"
-
-	"github.com/TykTechnologies/tyk/apidef"
-	"github.com/TykTechnologies/tyk/internal/httputil"
-
 	"github.com/TykTechnologies/tyk-pump/analytics"
+	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/ctx"
 	"github.com/TykTechnologies/tyk/header"
+	tykerrors "github.com/TykTechnologies/tyk/internal/errors"
+	graphqlinternal "github.com/TykTechnologies/tyk/internal/graphql"
+	"github.com/TykTechnologies/tyk/internal/httpctx"
+	"github.com/TykTechnologies/tyk/internal/httputil"
+	"github.com/TykTechnologies/tyk/internal/otel"
 	"github.com/TykTechnologies/tyk/request"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -38,7 +40,7 @@ type ProxyResponse struct {
 type ReturningHttpHandler interface {
 	ServeHTTP(http.ResponseWriter, *http.Request) ProxyResponse
 	ServeHTTPForCache(http.ResponseWriter, *http.Request) ProxyResponse
-	CopyResponse(io.Writer, io.Reader, time.Duration)
+	CopyResponse(io.Writer, io.Reader, time.Duration) error
 }
 
 // SuccessHandler represents the final ServeHTTP() request for a proxied API request
@@ -142,10 +144,14 @@ func recordGraphDetails(rec *analytics.AnalyticsRecord, r *http.Request, resp *h
 	)
 	if resp.Body != nil {
 		httputil.RemoveResponseTransferEncoding(resp, "chunked")
+		// respBodyReader tries to decompress the response body if the Accept-Encoding
+		// header is a non-empty string.
+		resp.Body = respBodyReader(r, resp)
 		respBody, err = io.ReadAll(resp.Body)
 		defer func() {
 			_ = resp.Body.Close()
-			resp.Body = respBodyReader(r, resp)
+			// Create a new Reader and assign it to the response body.
+			resp.Body = io.NopCloser(bytes.NewBuffer(respBody))
 		}()
 		if err != nil {
 			logger.WithError(err).Error("error recording graph analytics")
@@ -153,7 +159,7 @@ func recordGraphDetails(rec *analytics.AnalyticsRecord, r *http.Request, resp *h
 		}
 	}
 
-	extractor := graphql.NewGraphStatsExtractor()
+	extractor := graphqlinternal.NewGraphStatsExtractor()
 	stats, err := extractor.ExtractStats(string(body), string(respBody), spec.GraphQL.Schema)
 	if err != nil {
 		logger.WithError(err).Error("error recording graph analytics")
@@ -162,9 +168,41 @@ func recordGraphDetails(rec *analytics.AnalyticsRecord, r *http.Request, resp *h
 	rec.GraphQLStats = stats
 }
 
-func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, code int, responseCopy *http.Response) {
+func recordMCPDetails(rec *analytics.AnalyticsRecord, r *http.Request) {
+	rec.MCPStats = analytics.MCPStats{
+		IsMCP:            true,
+		JSONRPCErrorCode: ctxGetJSONRPCErrorCode(r),
+		JSONRPCMethod:    ctxGetMCPMethod(r),
+		PrimitiveType:    ctxGetMCPPrimitiveType(r),
+		PrimitiveName:    ctxGetMCPPrimitiveName(r),
+	}
+	if protocolContext := httpctx.GetMCPProtocolContext(r); protocolContext != nil {
+		if rec.MCPStats.JSONRPCMethod == "" && protocolContext.Envelope != nil {
+			rec.MCPStats.JSONRPCMethod = protocolContext.Envelope.Method
+			rec.MCPStats.PrimitiveType = primitiveTypeForMethod(protocolContext.Envelope.Method)
+		}
+		rec.MCPStats.EffectiveProtocolVersion = protocolContext.EffectiveProtocolVersion
+		rec.MCPStats.DeclaredProtocolVersion = protocolContext.DeclaredProtocolVersion
+		rec.MCPStats.ProtocolVersionSource = string(protocolContext.ProtocolVersionSource)
+	}
+	recordMCPAggregatorOrigin(rec, r)
+}
 
-	if s.Spec.DoNotTrack || ctxGetDoNotTrack(r) {
+const traceTagPrefix = "trace-id-"
+
+func (s *SuccessHandler) addTraceIDTag(reqCtx context.Context, tags []string) []string {
+	if !s.Gw.GetConfig().OpenTelemetry.TracesEnabled() {
+		return tags
+	}
+	if id := otel.ExtractTraceID(reqCtx); id != "" {
+		tags = append(tags, traceTagPrefix+id)
+	}
+	return tags
+}
+
+func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, code int, responseCopy *http.Response, cached bool) {
+
+	if s.Spec.DoNotTrack || ctxGetDoNotTrack(r) || skipsMCPAggregatorCatalogueHopRecord(r, code) {
 		return
 	}
 
@@ -201,14 +239,18 @@ func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, co
 			tags = append(tags, s.Spec.Tags...)
 		}
 
+		if cached {
+			tags = append(tags, "cached-response")
+		}
+
+		tags = s.addTraceIDTag(r.Context(), tags)
+
 		rawRequest := ""
 		rawResponse := ""
 
 		if recordDetail(r, s.Spec) {
-			// Get the wire format representation
-			var wireFormatReq bytes.Buffer
-			r.Write(&wireFormatReq)
-			rawRequest = base64.StdEncoding.EncodeToString(wireFormatReq.Bytes())
+			rawRequest = getRawRequest(r, s.Spec)
+
 			// responseCopy, unlike requestCopy, can be nil
 			// here - if the response was cached in
 			// mw_redis_cache, RecordHit gets passed a nil
@@ -216,7 +258,7 @@ func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, co
 			// TODO: pass a copy of the cached response in
 			// mw_redis_cache instead? is there a reason not
 			// to include that in the analytics?
-			if responseCopy != nil {
+			if responseCopy != nil && responseCopy.Body != nil {
 				// we need to delete the chunked transfer encoding header to avoid malformed body in our rawResponse
 				httputil.RemoveResponseTransferEncoding(responseCopy, "chunked")
 
@@ -252,6 +294,8 @@ func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, co
 			Host:          host,
 			Path:          trackedPath,
 			RawPath:       r.URL.Path,
+			OriginalPath:  ctxGetOriginalRequestPath(r),
+			ListenPath:    s.Spec.Proxy.ListenPath,
 			ContentLength: r.ContentLength,
 			UserAgent:     r.Header.Get(header.UserAgent),
 			Day:           t.Day(),
@@ -290,6 +334,12 @@ func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, co
 			record.ApiSchema = base64.StdEncoding.EncodeToString([]byte(s.Spec.GraphQL.Schema))
 		}
 
+		// An API-to-MCP proxy is MCP-managed without being marked MCP; its
+		// records describe MCP traffic too.
+		if s.Spec.IsMCPManaged() {
+			recordMCPDetails(&record, r)
+		}
+
 		expiresAfter := s.Spec.ExpireAnalyticsAfter
 
 		if s.Spec.GlobalConfig.EnforceOrgDataAge {
@@ -323,35 +373,23 @@ func (s *SuccessHandler) RecordHit(r *http.Request, timing analytics.Latency, co
 	reportHealthValue(s.Spec, RequestLog, strconv.FormatInt(timing.Total, 10))
 }
 
-func recordDetail(r *http.Request, spec *APISpec) bool {
-	// when streaming in grpc, we do not record the request
-	if IsGrpcStreaming(r) {
-		return false
-	}
-
-	if spec.EnableDetailedRecording {
-		return true
-	}
-
-	if session := ctxGetSession(r); session != nil {
-		if session.EnableDetailedRecording || session.EnableDetailRecording { // nolint:staticcheck // Deprecated DetailRecording
-			return true
+// classifyUpstreamError classifies upstream responses for structured access logs.
+// Currently handles 5XX status codes; can be extended for other error classifications.
+// If a classification was already set earlier in the request lifecycle (e.g. NHU from
+// the load balancer director), it is preserved.
+func (s *SuccessHandler) classifyUpstreamError(r *http.Request, statusCode int) {
+	if statusCode >= 500 && statusCode <= 599 {
+		// Don't overwrite a more specific classification set earlier (e.g. NHU).
+		if ctx.GetErrorClassification(r) != nil {
+			return
 		}
+		target := r.URL.Host
+		if target == "" && s.Spec.target != nil {
+			target = s.Spec.target.Host
+		}
+		errClass := tykerrors.ClassifyUpstreamResponse(statusCode, target)
+		ctx.SetErrorClassification(r, errClass)
 	}
-
-	// Are we even checking?
-	if !spec.GlobalConfig.EnforceOrgDataDetailLogging {
-		return spec.GlobalConfig.AnalyticsConfig.EnableDetailedRecording
-	}
-
-	// We are, so get session data
-	session, ok := r.Context().Value(ctx.OrgSessionContext).(*user.SessionState)
-	if ok && session != nil {
-		return session.EnableDetailedRecording || session.EnableDetailRecording // nolint:staticcheck // Deprecated DetailRecording
-	}
-
-	// no session found, use global config
-	return spec.GlobalConfig.AnalyticsConfig.EnableDetailedRecording
 }
 
 // ServeHTTP will store the request details in the analytics store if necessary and proxy the request to it's
@@ -366,20 +404,60 @@ func (s *SuccessHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) *http
 
 	addVersionHeader(w, r, s.Spec.GlobalConfig)
 
-	t1 := time.Now()
-	resp := s.Proxy.ServeHTTP(w, r)
+	proxyWriter := w
+	var mcpResponseObserver *mcpCompletionObserver
+	if s.Spec.IsMCP() && !s.Spec.IsSyntheticMCPAdapter() {
+		mcpResponseObserver, proxyWriter = observeMCPCompletion(w)
+	}
 
-	millisec := DurationToMillisecond(time.Since(t1))
+	t1 := time.Now()
+	var resp ProxyResponse
+	if s.Spec.GraphQL.Enabled {
+		resp = s.Proxy.ServeHTTPForCache(proxyWriter, r)
+	} else {
+		resp = s.Proxy.ServeHTTP(proxyWriter, r)
+	}
+
+	t2 := time.Now()
+	if mcpResponseObserver != nil {
+		if code, ok := jsonRPCCompletionErrorCode(mcpResponseObserver.observedBody()); ok {
+			ctxSetJSONRPCErrorCode(r, code)
+		}
+	}
+	proxyDuration := t2.Sub(t1)
+	millisec := DurationToMillisecond(proxyDuration)
 	log.Debug("Upstream request took (ms): ", millisec)
 
 	if resp.Response != nil {
-		latency := analytics.Latency{
-			Total:    int64(millisec),
-			Upstream: int64(DurationToMillisecond(resp.UpstreamLatency)),
+		upstreamMs := int64(DurationToMillisecond(resp.UpstreamLatency))
+
+		// Calculate total time including all middlewares
+		var totalMs int64
+		requestStartTime := ctxGetRequestStartTime(r)
+		if !requestStartTime.IsZero() {
+			totalMs = int64(DurationToMillisecond(t2.Sub(requestStartTime)))
+			log.Debugf("Request start time found (UTC): %s, total time: %dms", requestStartTime.UTC().Format(time.RFC3339), totalMs)
+		} else {
+			// Fallback to proxy duration if start time not set
+			totalMs = int64(millisec)
+			log.Debug("Request start time NOT found, using proxy duration as fallback")
 		}
-		s.RecordHit(r, latency, resp.Response.StatusCode, resp.Response)
+
+		latency := analytics.Latency{
+			Total:    totalMs,
+			Upstream: upstreamMs,
+			Gateway:  totalMs - upstreamMs,
+		}
+
+		s.classifyUpstreamError(r, resp.Response.StatusCode)
+
+		s.RecordHit(r, latency, resp.Response.StatusCode, resp.Response, false)
+		s.RecordAccessLog(r, resp.Response, latency)
+
+		s.Base().RecordMetrics(w, r, resp.Response.StatusCode, latency, resp.Response)
 	}
 	log.Debug("Done proxy")
+
 	return nil
 }
 
@@ -393,18 +471,38 @@ func (s *SuccessHandler) ServeHTTPWithCache(w http.ResponseWriter, r *http.Reque
 
 	t1 := time.Now()
 	inRes := s.Proxy.ServeHTTPForCache(w, r)
-	millisec := DurationToMillisecond(time.Since(t1))
+	t2 := time.Now()
+	proxyDuration := t2.Sub(t1)
+	millisec := DurationToMillisecond(proxyDuration)
 
 	addVersionHeader(w, r, s.Spec.GlobalConfig)
 
 	log.Debug("Upstream request took (ms): ", millisec)
 
 	if inRes.Response != nil {
-		latency := analytics.Latency{
-			Total:    int64(millisec),
-			Upstream: int64(DurationToMillisecond(inRes.UpstreamLatency)),
+		upstreamMs := int64(DurationToMillisecond(inRes.UpstreamLatency))
+
+		// Calculate total time including all middlewares
+		var totalMs int64
+		if requestStartTime := ctxGetRequestStartTime(r); !requestStartTime.IsZero() {
+			totalMs = int64(DurationToMillisecond(t2.Sub(requestStartTime)))
+		} else {
+			// Fallback to proxy duration if start time not set
+			totalMs = int64(millisec)
 		}
-		s.RecordHit(r, latency, inRes.Response.StatusCode, inRes.Response)
+
+		latency := analytics.Latency{
+			Total:    totalMs,
+			Upstream: upstreamMs,
+			Gateway:  totalMs - upstreamMs,
+		}
+
+		s.classifyUpstreamError(r, inRes.Response.StatusCode)
+
+		s.RecordHit(r, latency, inRes.Response.StatusCode, inRes.Response, false)
+		s.RecordAccessLog(r, inRes.Response, latency)
+
+		s.Base().RecordMetrics(w, r, inRes.Response.StatusCode, latency, inRes.Response)
 	}
 
 	return inRes

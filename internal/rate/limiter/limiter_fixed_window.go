@@ -7,7 +7,7 @@ import (
 	"github.com/TykTechnologies/exp/pkg/limiters"
 )
 
-func (l *Limiter) FixedWindow(ctx context.Context, key string, rate float64, per float64) error {
+func (l *Limiter) FixedWindow(ctx context.Context, key string, rate float64, per float64) (time.Duration, error) {
 	var (
 		storage limiters.FixedWindowIncrementer
 
@@ -15,17 +15,14 @@ func (l *Limiter) FixedWindow(ctx context.Context, key string, rate float64, per
 		ttl      = time.Duration(per * float64(time.Second))
 	)
 
-	rateLimitPrefix := Prefix(l.prefix, key)
-
 	if l.redis != nil {
-		storage = limiters.NewFixedWindowRedis(l.redis, rateLimitPrefix)
+		storage = limiters.NewFixedWindowRedis(l.redis, key)
 	} else {
-		storage = limiters.LocalFixedWindow(rateLimitPrefix)
+		storage = limiters.LocalFixedWindow(key)
 	}
 
 	limiter := limiters.NewFixedWindow(capacity, ttl, storage, l.clock)
 
 	// Rate limiter returns a zero duration and a possible ErrLimitExhausted when no tokens are available.
-	_, err := limiter.Limit(ctx)
-	return err
+	return limiter.Limit(ctx)
 }

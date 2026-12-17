@@ -205,7 +205,7 @@ func TestEngineV2_ProcessGraphQLGranularAccess(t *testing.T) {
 		mocks.granularAccessChecker.EXPECT().CheckGraphQLRequestFieldAllowance(gomock.Eq(recorder), gomock.Eq(request), gomock.Eq(accessDefinition)).
 			Return(GraphQLGranularAccessResult{
 				FailReason:      GranularAccessFailReasonValidationError,
-				ValidationError: errors.New("failed validation"),
+				ValidationError: graphql.RequestErrors{{Message: "failed validation"}},
 			})
 
 		err, statusCode := engine.ProcessGraphQLGranularAccess(recorder, request, accessDefinition)
@@ -319,6 +319,159 @@ func TestEngineV2_HandleReverseProxy(t *testing.T) {
 		assert.Equal(t, 200, result.StatusCode)
 		assert.Equal(t, `{"data":{"hello":"world"}}`, body.String())
 	})
+
+	t.Run("should return error if reverse proxy pre handler returns proxy type preflight and execution mode is NOT proxy only", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
+		t.Cleanup(server.Close)
+
+		engine, mocks := newTestEngineV2(t, withApiDefinitionTestEngineV2(newTestApiDefinitionV2(apidef.GraphQLExecutionModeSubgraph, server.URL)))
+
+		defer mocks.controller.Finish()
+		params := ReverseProxyParams{
+			OutRequest:      &http.Request{},
+			IsCORSPreflight: true,
+		}
+		mocks.reverseProxyPreHandler.EXPECT().PreHandle(gomock.Eq(params)).
+			Return(ReverseProxyTypePreFlight, nil)
+
+		engine.ctxRetrieveRequestFunc = func(r *http.Request) *graphql.Request {
+			return &graphql.Request{}
+		}
+
+		result, hijacked, err := engine.HandleReverseProxy(params)
+		var body bytes.Buffer
+		if result != nil {
+			_, _ = body.ReadFrom(result.Body)
+		}
+
+		assert.Error(t, err)
+		assert.False(t, hijacked)
+		assert.Nil(t, result)
+	})
+
+	t.Run("should return successful if reverse proxy pre handler returns proxy type preflight and execution mode is proxy only", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
+		t.Cleanup(server.Close)
+
+		engine, mocks := newTestEngineV2(t, withApiDefinitionTestEngineV2(newTestApiDefinitionV2(apidef.GraphQLExecutionModeProxyOnly, server.URL)))
+		defer mocks.controller.Finish()
+		params := ReverseProxyParams{
+			OutRequest:      &http.Request{},
+			IsCORSPreflight: true,
+		}
+		mocks.reverseProxyPreHandler.EXPECT().PreHandle(gomock.Eq(params)).
+			Return(ReverseProxyTypePreFlight, nil)
+
+		engine.ctxRetrieveRequestFunc = func(r *http.Request) *graphql.Request {
+			return &graphql.Request{}
+		}
+
+		result, hijacked, err := engine.HandleReverseProxy(params)
+		var body bytes.Buffer
+		if result != nil {
+			_, _ = body.ReadFrom(result.Body)
+		}
+
+		assert.NoError(t, err)
+		assert.False(t, hijacked)
+		assert.Nil(t, result)
+	})
+}
+
+func TestEngineV2_HandleReverseProxyIsolatesCallerAuthorization(t *testing.T) {
+	engine := newIsolationEngineV2(t,
+		newUDGApiDefinition(apidef.GraphQLConfigVersion2, "http://upstream.example/graphql"),
+		"query { hello }")
+
+	upstream := newAuthorizationRecordingRoundTripper()
+	for _, token := range []string{"Bearer AAA", "Bearer BBB"} {
+		callAs(t, engine, upstream, "", token)
+	}
+
+	assert.Equal(t, []string{"Bearer AAA", "Bearer BBB"}, upstream.values())
+}
+
+func TestEngineV2_SSESubscriptionIsolatesCallerAuthorization(t *testing.T) {
+	upstream := newAuthorizationRecorder("")
+	server := newRecordingSSEUpstream(t, upstream)
+	engine := newIsolationEngineV2(t,
+		newUDGSubscriptionApiDefinition(t, apidef.GraphQLConfigVersion2, apidef.GQLSubscriptionSSE, server.URL),
+		"subscription { count }")
+
+	for _, token := range []string{"Bearer AAA", "Bearer BBB"} {
+		callAs(t, engine, http.DefaultTransport, "", token)
+	}
+
+	assert.Equal(t, []string{"Bearer AAA", "Bearer BBB"}, upstream.values())
+}
+
+func TestEngineV2_WebSocketSubscriptionIsolatesCallerAuthorization(t *testing.T) {
+	upstream := newAuthorizationRecorder("")
+	server := newRecordingWSUpstream(t, upstream, protocolGraphQLWS, messageTypeData)
+	engine := newIsolationEngineV2(t,
+		newUDGSubscriptionApiDefinition(t, apidef.GraphQLConfigVersion2, apidef.GQLSubscriptionWS, server.URL),
+		"subscription { count }")
+
+	for _, token := range []string{"Bearer AAA", "Bearer BBB"} {
+		callAs(t, engine, http.DefaultTransport, "", token)
+	}
+
+	assert.Equal(t, []string{"Bearer AAA", "Bearer BBB"}, upstream.values())
+}
+
+func TestNewEngineV2_ConfiguresHTTPClients(t *testing.T) {
+	newEngine := func(t *testing.T, httpClient, streamingClient *http.Client) *EngineV2 {
+		t.Helper()
+		logger := logrus.New()
+		logger.SetOutput(io.Discard)
+		engine, err := NewEngineV2(EngineV2Options{
+			Logger:          logger,
+			ApiDefinition:   newTestApiDefinitionV2(apidef.GraphQLExecutionModeExecutionEngine, "http://upstream.example/graphql"),
+			HttpClient:      httpClient,
+			StreamingClient: streamingClient,
+			Injections: EngineV2Injections{
+				ContextRetrieveRequest: func(*http.Request) *graphql.Request {
+					return &graphql.Request{Query: "query { hello }"}
+				},
+				NewReusableBodyReadCloser: testReusableReadCloser,
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(engine.Cancel)
+		return engine
+	}
+
+	t.Run("should configure both the http client and the streaming client", func(t *testing.T) {
+		httpClient := &http.Client{Transport: taggedRoundTripper("http")}
+		streamingClient := &http.Client{Transport: taggedRoundTripper("streaming")}
+
+		newEngine(t, httpClient, streamingClient)
+
+		httpTransport, ok := httpClient.Transport.(*GraphQLEngineTransport)
+		require.True(t, ok, "the http client transport should be wrapped")
+		assert.Equal(t, taggedRoundTripper("http"), httpTransport.originalTransport)
+		streamingTransport, ok := streamingClient.Transport.(*GraphQLEngineTransport)
+		require.True(t, ok, "the streaming client transport should be wrapped")
+		assert.Equal(t, taggedRoundTripper("streaming"), streamingTransport.originalTransport)
+	})
+
+	t.Run("should wrap a client that is shared between both roles only once", func(t *testing.T) {
+		// The gateway passes one client per API as both the http and the streaming client,
+		// see gateway/mw_graphql.go.
+		client := &http.Client{Transport: taggedRoundTripper("shared")}
+
+		newEngine(t, client, client)
+
+		transport, ok := client.Transport.(*GraphQLEngineTransport)
+		require.True(t, ok, "the client transport should be wrapped")
+		assert.Equal(t, taggedRoundTripper("shared"), transport.originalTransport)
+	})
+
+	t.Run("should not fail when a client is nil", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			newEngine(t, nil, nil)
+		})
+	})
 }
 
 type testEngineV2Options struct {
@@ -362,6 +515,8 @@ func withOpenTelemetryTestEngineV2(detailedTracing bool) testEngineV2Option {
 }
 
 func newTestEngineV2(t *testing.T, options ...testEngineV2Option) (*EngineV2, engineV2Mocks) {
+	t.Helper()
+
 	definedOptions := testEngineV2Options{
 		otelConfig:    EngineV2OTelConfig{},
 		apiDefinition: newTestApiDefinitionV2(apidef.GraphQLExecutionModeProxyOnly, "http://example.com"),
