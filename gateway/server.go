@@ -1615,7 +1615,7 @@ func (gw *Gateway) reloadURLStructure(done func()) {
 }
 
 // extractLogLevel returns the configured level. An invalid value comes back as raw with ok false and level info.
-func (gw *Gateway) extractLogLevel(cfg *config.Config) (level logrus.Level, raw tyklog.Level, ok bool) {
+func extractLogLevel(cfg *config.Config) (level logrus.Level, raw tyklog.Level, ok bool) {
 	raw = tyklog.CoalesceEnvOr(cfg.LogLevel, tyklog.EnvTykLoglevel, tyklog.EnvTykGwLoglevel)
 	if raw == "" {
 		return logrus.InfoLevel, raw, true
@@ -1631,7 +1631,7 @@ func (gw *Gateway) extractLogLevel(cfg *config.Config) (level logrus.Level, raw 
 // resolveLogFormat picks the log format to use.
 // Precedence: TYK_LOGFORMAT > TYK_GW_LOGFORMAT > config.LogFormat.
 // An environment variable may hold a format name or a JSON array of sinks; an unknown name is skipped.
-func (gw *Gateway) resolveLogFormat(cfg *config.Config) (config.LogFormat, error) {
+func resolveLogFormat(cfg *config.Config) (config.LogFormat, error) {
 	for _, envName := range []string{tyklog.EnvTykLogformat, tyklog.EnvTykGwLogformat} {
 		raw := os.Getenv(envName)
 		if raw == "" {
@@ -1659,8 +1659,8 @@ func (gw *Gateway) resolveLogFormat(cfg *config.Config) (config.LogFormat, error
 
 // buildSinks returns the configured sinks, or a single stderr sink in the configured format.
 // The returned format is empty when sinks are configured.
-func (gw *Gateway) buildSinks(cfg *config.Config) ([]*tyklog.Sink, tyklog.Format, error) {
-	logFormat, err := gw.resolveLogFormat(cfg)
+func buildSinks(cfg *config.Config) ([]*tyklog.Sink, tyklog.Format, error) {
+	logFormat, err := resolveLogFormat(cfg)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1686,7 +1686,7 @@ func newStderrSink(format tyklog.Format) *tyklog.Sink {
 
 // warnUncoveredLevels reports generated levels that no sink accepts. The warning goes through
 // the logger, and straight to stderr when no sink would show it.
-func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink) {
+func warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink) {
 	acceptors := make([]tyklog.Acceptor, 0, len(sinks))
 	for _, sink := range sinks {
 		acceptors = append(acceptors, sink)
@@ -1716,24 +1716,33 @@ func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink)
 
 // logSettings is what the logger needs from the configuration, resolved before it is set up.
 type logSettings struct {
-	level  logrus.Level
-	sinks  []*tyklog.Sink
-	format tyklog.Format
+	level   logrus.Level
+	sinks   []*tyklog.Sink
+	format  tyklog.Format
+	discard bool
 }
 
 // initLogger sets up l from the loaded configuration, before initSystem, so entries go out
 // in the configured format from then on. A level or sinks it cannot use are fatal through l.
 func (gw *Gateway) initLogger(l *tyklog.Logger) {
-	gwConfig := gw.GetConfig()
-	level, rawLevel, levelOK := gw.extractLogLevel(&gwConfig)
-	sinks, format, sinksErr := gw.buildSinks(&gwConfig)
+	initLoggerFrom(l, gw.GetConfig(), gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == "")
+}
+
+// initCLILogger sets up l for CLI subcommands from the environment only; the configuration file is not read.
+func initCLILogger(l *tyklog.Logger) {
+	initLoggerFrom(l, config.Config{}, false)
+}
+
+func initLoggerFrom(l *tyklog.Logger, gwConfig config.Config, discard bool) {
+	level, rawLevel, levelOK := extractLogLevel(&gwConfig)
+	sinks, format, sinksErr := buildSinks(&gwConfig)
 	if sinksErr != nil {
 		sinks, format = []*tyklog.Sink{newStderrSink(tyklog.FormatText)}, tyklog.FormatText
 	}
 
-	settings := logSettings{level: level, sinks: sinks, format: format}
+	settings := logSettings{level: level, sinks: sinks, format: format, discard: discard}
 	l.Setup(func(builder *tyklog.Builder) {
-		gw.setupLogger(builder, settings)
+		setupLogger(builder, settings)
 	})
 
 	if !levelOK {
@@ -1744,12 +1753,12 @@ func (gw *Gateway) initLogger(l *tyklog.Logger) {
 	}
 }
 
-func (gw *Gateway) setupLogger(builder *tyklog.Builder, settings logSettings) {
+func setupLogger(builder *tyklog.Builder, settings logSettings) {
 	builder.RedirectStdlib(logrus.WarnLevel)
 	builder.WithPropagate()
 
 	level := settings.level
-	discardOutput := gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == ""
+	discardOutput := settings.discard
 
 	if discardOutput {
 		// `go test` without TYK_LOGLEVEL set defaults to no log
@@ -1769,7 +1778,7 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder, settings logSettings) {
 	}
 
 	if !discardOutput {
-		gw.warnUncoveredLevels(level, settings.sinks)
+		warnUncoveredLevels(level, settings.sinks)
 	}
 }
 
@@ -2361,7 +2370,7 @@ func Start() {
 	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGINT)
 
 	// Initialize everything else as normal
-	cli.Init(confPaths)
+	cli.Init(confPaths, log, initCLILogger)
 	cli.Parse()
 	// Stop gateway process if not running in "start" mode:
 	if !cli.DefaultMode {

@@ -505,15 +505,14 @@ func Test_GW_setupLogger_sinks(t *testing.T) {
 
 	t.Run("invalid sinks stop the build", func(t *testing.T) {
 		cli.InitTest(t, nil)
-		gw := NewGateway(config.Config{}, t.Context())
 
 		cfg := config.Config{LogFormat: logFormatFromJSON(t, `[{"level": "loud", "format": "json", "output": "stdout"}, {"format": "json"}]`)}
-		_, _, err := gw.buildSinks(&cfg)
+		_, _, err := buildSinks(&cfg)
 		assert.ErrorContains(t, err, `log_format[0]: unknown level "loud"`)
 		assert.ErrorContains(t, err, "log_format[1]: missing output")
 
 		t.Setenv(tyklog.EnvTykGwLogformat, `[{"format": "json", "output": "stdout", "colour": true}]`)
-		_, _, err = gw.buildSinks(&config.Config{})
+		_, _, err = buildSinks(&config.Config{})
 		assert.ErrorContains(t, err, `TYK_GW_LOGFORMAT: log_format[0]: json: unknown field "colour"`)
 	})
 }
