@@ -1717,6 +1717,7 @@ func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink)
 func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 	gwConfig := gw.GetConfig()
 	builder.RedirectStdlib(logrus.WarnLevel)
+	builder.WithPropagate()
 
 	level := gw.extractLogLevel(&gwConfig)
 	discardOutput := gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == ""

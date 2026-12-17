@@ -2326,6 +2326,7 @@ func Test_GW_setupLogger(t *testing.T) {
 		}, t.Context())
 		gw.setTestMode(false)
 
+		restoreStandardLogger(t)
 		l := tyklog.Build(gw.setupLogger)
 
 		// Sentry + Syslog + GrayLog + Logstash + Redis

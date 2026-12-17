@@ -64,9 +64,39 @@ const splitSinks = `[
 
 func buildTestLogger(t *testing.T, cfg config.Config) *tyklog.Logger {
 	t.Helper()
+	restoreStandardLogger(t)
 	gw := NewGateway(cfg, t.Context())
 	gw.setTestMode(false)
 	return tyklog.Build(gw.setupLogger)
+}
+
+// restoreStandardLogger undoes changes setupLogger makes to the global logrus logger through propagation.
+func restoreStandardLogger(t *testing.T) {
+	t.Helper()
+	std := logrus.StandardLogger()
+	out, formatter, level, hooks := std.Out, std.Formatter, std.GetLevel(), std.ReplaceHooks(make(logrus.LevelHooks))
+	std.ReplaceHooks(hooks)
+	t.Cleanup(func() {
+		std.SetOutput(out)
+		std.SetFormatter(formatter)
+		std.SetLevel(level)
+		std.ReplaceHooks(hooks)
+	})
+}
+
+func Test_GW_setupLogger_propagatesToStandardLogger(t *testing.T) {
+	cli.InitTest(t, nil)
+	stderr := captureStream(t, &os.Stderr)
+
+	buildTestLogger(t, config.Config{LogLevel: "info", LogFormat: logFormatFromJSON(t, `"json"`)})
+	logrus.WithError(io.EOF).Error("global-entry")
+	logrus.Debug("global-debug-entry")
+
+	out := stderr()
+	assert.Contains(t, out, `"message":"global-entry"`)
+	assert.Contains(t, out, `"level":"error"`)
+	assert.NotContains(t, out, "level=error")
+	assert.NotContains(t, out, "global-debug-entry")
 }
 
 func Test_GW_setupLogger_sinks(t *testing.T) {
