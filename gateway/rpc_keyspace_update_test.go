@@ -570,7 +570,7 @@ func TestProcessKeySpaceChanges_ResetQuotaUsesDeleteAndRecreate(t *testing.T) {
 		event, keyHash := k.newKey(t, "reset-quota", keyspaceSession("a"))
 		k.master.set("apikey-"+keyHash, keyspaceSession("a"))
 
-		store := k.spy.SessionHandler.Store()
+		store := k.spy.Store()
 		quotaKey := QuotaKeyPrefix + keyHash
 		require.NoError(t, store.SetRawKey(quotaKey, "3", 0))
 		t.Cleanup(func() { store.DeleteRawKey(quotaKey) })
@@ -592,12 +592,14 @@ func TestProcessKeySpaceChanges_ResetQuotaUsesDeleteAndRecreate(t *testing.T) {
 // on the gateway notification channel.
 type keyspaceNotifications struct {
 	received chan string
+	// failed receives the error that stopped the subscription
+	failed chan error
 }
 
 func (k *keyspaceTest) captureNotifications(t *testing.T) *keyspaceNotifications {
 	t.Helper()
 
-	c := &keyspaceNotifications{received: make(chan string, 100)}
+	c := &keyspaceNotifications{received: make(chan string, 100), failed: make(chan error, 1)}
 
 	store := storage.RedisCluster{ConnectionHandler: k.ts.Gw.StorageConnectionHandler}
 	store.Connect()
@@ -609,7 +611,7 @@ func (k *keyspaceTest) captureNotifications(t *testing.T) *keyspaceNotifications
 
 	go func() {
 		defer close(done)
-		_ = store.StartPubSubHandler(ctx, RedisPubSubChannel, func(v interface{}) {
+		err := store.StartPubSubHandler(ctx, RedisPubSubChannel, func(v interface{}) {
 			msg, ok := v.(temporalmodel.Message)
 			if !ok {
 				return
@@ -630,6 +632,11 @@ func (k *keyspaceTest) captureNotifications(t *testing.T) *keyspaceNotifications
 				c.received <- n.Payload
 			}
 		})
+		// the subscription ends with an error when the test cancels it; any other
+		// error is reported to the test
+		if err != nil && ctx.Err() == nil {
+			c.failed <- err
+		}
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -638,6 +645,8 @@ func (k *keyspaceTest) captureNotifications(t *testing.T) *keyspaceNotifications
 
 	select {
 	case <-subscribed:
+	case err := <-c.failed:
+		t.Fatalf("couldn't subscribe to the notification channel: %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("couldn't subscribe to the notification channel")
 	}
@@ -662,6 +671,9 @@ func (c *keyspaceNotifications) published(t *testing.T, gw *Gateway) []string {
 				return payloads
 			}
 			payloads = append(payloads, payload)
+		case err := <-c.failed:
+			t.Fatalf("notification subscription stopped: %v", err)
+			return nil
 		case <-timeout:
 			t.Fatal("marker notification not received")
 			return nil
