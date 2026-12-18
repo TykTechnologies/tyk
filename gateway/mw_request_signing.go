@@ -82,7 +82,7 @@ func (s *RequestSigning) getRequestPath(r *http.Request) string {
 		urlPath = newURL.RequestURI()
 	} else {
 		if s.Spec.Proxy.StripListenPath {
-			urlPath = s.Spec.StripListenPath(urlPath)
+			urlPath = s.Spec.stripListenPathFor(r, urlPath)
 		}
 	}
 

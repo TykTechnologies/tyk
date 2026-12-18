@@ -391,7 +391,7 @@ func (l *SessionLimiter) RateLimitInfo(r *http.Request, api *APISpec, endpoints 
 	isSuffixMatch := l.config.HttpServerOptions.EnablePathSuffixMatching
 
 	urlPaths := []string{
-		api.StripListenPath(r.URL.Path),
+		api.stripListenPathFor(r, r.URL.Path),
 		r.URL.Path,
 	}
 	if isOwnMCPJSONRPCVirtualEndpointHop(api, r) {

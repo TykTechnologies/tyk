@@ -1964,6 +1964,81 @@ paths:
       summary: Invalidate JWK cache for all APIs
       tags:
         - JWK cache invalidation
+  /tyk/clientidps/{orgID}/{idpID}/jwks-cache:
+    delete:
+      description: >
+        Invalidate the JWKS this Gateway node has cached for one client IdP registry record, identified by
+        the organisation that owns it and its client_idp_id. All APIs mapped to the record share that cached
+        key set, so the next request to any of them that needs a key from the record fetches its JWKS again,
+        even if an earlier fetch failed and the Gateway was waiting to retry. The call succeeds whether or
+        not the record is known to this node. Only this node is affected, and the per-API JWK cache
+        (`/tyk/cache/jwks`) is not.
+      operationId: invalidateClientIdPJWKCache
+      parameters:
+        - description: The organisation that owns the client IdP record.
+          example: 5e9d9544a1dcd60001d0ed20
+          in: path
+          name: orgID
+          required: true
+          schema:
+            type: string
+        - description: The client IdP record's client_idp_id.
+          example: okta-prod
+          in: path
+          name: idpID
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              example:
+                message: cache invalidated
+                status: ok
+              schema:
+                $ref: '#/components/schemas/ApiStatusMessage'
+          description: Cache invalidated.
+        "403":
+          content:
+            application/json:
+              example:
+                message: Attempted administrative access with invalid or missing key!
+                status: error
+              schema:
+                $ref: '#/components/schemas/ApiStatusMessage'
+          description: Forbidden
+      summary: Invalidate the JWK cache for one client IdP.
+      tags:
+        - JWK cache invalidation
+  /tyk/clientidps/jwks-cache:
+    delete:
+      description: >
+        Invalidate the JWKS this Gateway node has cached for every client IdP registry record. Only this
+        node is affected, and the per-API JWK cache (`/tyk/cache/jwks`) is not.
+      operationId: invalidateClientIdPJWKCacheForAll
+      responses:
+        "200":
+          content:
+            application/json:
+              example:
+                message: cache invalidated
+                status: ok
+              schema:
+                $ref: '#/components/schemas/ApiStatusMessage'
+          description: Cache invalidated.
+        "403":
+          content:
+            application/json:
+              example:
+                message: Attempted administrative access with invalid or missing key!
+                status: error
+              schema:
+                $ref: '#/components/schemas/ApiStatusMessage'
+          description: Forbidden
+      summary: Invalidate the JWK cache for all client IdPs.
+      tags:
+        - JWK cache invalidation
   /tyk/certs:
     get:
       description: List all certificates in the Tyk Gateway.

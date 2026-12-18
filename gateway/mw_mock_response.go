@@ -140,8 +140,8 @@ func (m *mockResponseMiddleware) mockResponse(r *http.Request) (
 	if mockResponse.FromOASExamples != nil && mockResponse.FromOASExamples.Enabled {
 		// Find the route using the OAS path from URLSpec, not the actual request path.
 		// This allows prefix/suffix matching to work correctly.
-		strippedPath := m.Spec.StripListenPath(r.URL.Path)
-		route, _, routeErr := m.Spec.findRouteForOASPath(oasPath, urlSpec.OASMethod, strippedPath, r.URL.Path)
+		strippedPath := m.Spec.stripListenPathFor(r, r.URL.Path)
+		route, _, routeErr := m.Spec.findRouteForOASPath(r, oasPath, urlSpec.OASMethod, strippedPath, r.URL.Path)
 		if routeErr != nil || route == nil {
 			log.Tracef("URL spec matched for mock response but route not found for OAS path %s: %v", oasPath, routeErr)
 			return nil, nil, nil
@@ -183,7 +183,7 @@ func (m *mockResponseMiddleware) resolveMockCandidate(r *http.Request, urlSpec *
 		return urlSpec.OASMockResponseMeta, urlSpec.OASPath
 	}
 
-	strippedPath := m.Spec.StripListenPath(r.URL.Path)
+	strippedPath := m.Spec.stripListenPathFor(r, r.URL.Path)
 
 	for _, candidate := range urlSpec.OASMockResponseCandidates {
 		if candidate.OASMockResponseMeta == nil || !candidate.OASMockResponseMeta.Enabled {
