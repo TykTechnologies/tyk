@@ -590,23 +590,20 @@ func (classicEndpointMatcher) matchPath(r *http.Request, path string, api *APISp
 	return legacyEndpointMatcher{}.matchPath(r, path, api)
 }
 
-func (classicEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
-	clean := api.StripListenPath(reqPath)
+func (classicEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPath string, api *APISpec) bool {
+	if !grantsAccess(spec) || fullPathIsProxied(api) || agentprotocol.IsProtocolVEMPath(reqPath) {
+		return legacyEndpointMatcher{}.matchesPath(r, spec, reqPath, api)
+	}
+
+	clean := api.stripListenPathFor(r, reqPath)
 	noVersion := api.StripVersionPath(clean)
 	// match /users
 	if noVersion != clean && spec.spec.MatchString(noVersion) {
 		return true
 	}
-	// match /v3/users
-	if spec.spec.MatchString(clean) {
-		return true
-	}
-	// match /listenpath/v3/users, except for granting entries where that
-	// is not the path proxied upstream.
-	if grantsAccess(spec) && !fullPathIsProxied(api) && !agentprotocol.IsProtocolVEMPath(reqPath) {
-		return false
-	}
-	return spec.spec.MatchString(reqPath)
+	// match /v3/users; the full URL is not the path proxied upstream, so
+	// matching it could approve one endpoint and proxy another.
+	return spec.spec.MatchString(clean)
 }
 
 // grantsAccess reports whether a matched entry lets a request through the

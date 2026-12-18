@@ -132,6 +132,47 @@ func TestClassicBlockList_ListenPathPrefixOfEndpoints(t *testing.T) {
 	}
 }
 
+// TestClassicIgnoreAuthentication_ListenPathPrefixOfEndpoints checks that an
+// ignore authentication entry that includes the listen path no longer skips
+// authentication for the full request path, as the upstream then receives a
+// different, undeclared path. allow_unsafe_listen_path_matching restores the
+// legacy matching.
+func TestClassicIgnoreAuthentication_ListenPathPrefixOfEndpoints(t *testing.T) {
+	testCases := map[bool][]test.TestCase{
+		false: {
+			{Path: "/employees/static", Code: http.StatusUnauthorized},
+			{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
+		},
+		true: {
+			{Path: "/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/static"`},
+			{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
+		},
+	}
+
+	for _, allowUnsafe := range []bool{false, true} {
+		t.Run("allow_unsafe_listen_path_matching="+strconv.FormatBool(allowUnsafe), func(t *testing.T) {
+			ts := StartTest(func(globalConf *config.Config) {
+				globalConf.AllowUnsafeListenPathMatching = allowUnsafe
+			})
+			defer ts.Close()
+
+			ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+				spec.Proxy.ListenPath = "/employees"
+				spec.Proxy.StripListenPath = true
+				spec.UseKeylessAccess = false
+				UpdateAPIVersion(spec, "v1", func(v *apidef.VersionInfo) {
+					v.UseExtendedPaths = true
+					v.ExtendedPaths.Ignored = []apidef.EndPointMeta{
+						{Path: "/employees/static", Method: http.MethodGet},
+					}
+				})
+			})
+
+			_, _ = ts.Run(t, testCases[allowUnsafe]...)
+		})
+	}
+}
+
 // TestClassicEndpointMiddleware_ListenPathPrefixOfEndpoints pins the legacy
 // matching of Tyk Classic endpoint-level middleware matched through
 // getMatchPathAndMethod: TT-18822 only changes allow list and ignore
