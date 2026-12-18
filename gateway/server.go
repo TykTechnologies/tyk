@@ -9,7 +9,6 @@ import (
 	"fmt"
 	htmltemplate "html/template"
 	"io/ioutil"
-	"log/syslog"
 	"net"
 	"net/http"
 	pprofhttp "net/http/pprof"
@@ -35,7 +34,6 @@ import (
 	"github.com/rs/cors"
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
-	logrussyslog "github.com/sirupsen/logrus/hooks/syslog"
 
 	"github.com/TykTechnologies/again"
 	"github.com/TykTechnologies/drl"
@@ -1809,13 +1807,11 @@ func (gw *Gateway) attachSyslogSink(l *tyklog.Logger) {
 	}
 
 	mainLog.Debug("Enabling Syslog support")
-	hook, err := logrussyslog.NewSyslogHook(gwConfig.SyslogTransport,
-		gwConfig.SyslogNetworkAddr,
-		syslog.LOG_INFO, "")
+	sink, err := tyklog.NewSyslogSink(gwConfig.SyslogTransport, gwConfig.SyslogNetworkAddr, tyklog.NewFormatter(gw.logFormat))
 	if err != nil {
 		log.Errorf("Error making connection for syslog: %v", err)
 	} else {
-		l.AttachSinker(tyklog.NewHookSink(hook, tyklog.NewFormatter(gw.logFormat)))
+		l.AttachSinker(sink)
 	}
 	mainLog.Debug("Syslog hook active")
 }
