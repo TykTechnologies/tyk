@@ -2310,7 +2310,7 @@ func Test_GW_setupLogger(t *testing.T) {
 		logstashAddr := ln.Addr().String()
 		require.NoError(t, ln.Close())
 
-		gw := NewGateway(config.Config{
+		cfg := config.Config{
 			UseSentry:           true,
 			SentryCode:          "http://public:secret@example.com/1",
 			UseSyslog:           true,
@@ -2322,10 +2322,9 @@ func Test_GW_setupLogger(t *testing.T) {
 			LogstashNetworkAddr: logstashAddr,
 			LogstashTransport:   "tcp",
 			UseRedisLog:         true,
-		}, t.Context())
-		gw.setTestMode(false)
+		}
 
-		// Sentry + Syslog + GrayLog + Redis
-		assert.Len(t, gw.logHooks(), 4, "Expected hooks to be added")
+		assert.Len(t, logHooks(&cfg), 1, "Expected Sentry hook")
+		assert.Len(t, connectfulLogHooks(&cfg), 2, "Expected Syslog and Graylog hooks")
 	})
 }

@@ -1718,6 +1718,7 @@ func warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink) {
 type logSettings struct {
 	level   logrus.Level
 	sinks   []*tyklog.Sink
+	hooks   []logrus.Hook
 	format  tyklog.Format
 	discard bool
 }
@@ -1740,7 +1741,7 @@ func initLoggerFrom(l *tyklog.Logger, gwConfig config.Config, discard bool) {
 		sinks, format = []*tyklog.Sink{newStderrSink(tyklog.FormatText)}, tyklog.FormatText
 	}
 
-	settings := logSettings{level: level, sinks: sinks, format: format, discard: discard}
+	settings := logSettings{level: level, sinks: sinks, hooks: logHooks(&gwConfig), format: format, discard: discard}
 	l.Setup(func(builder *tyklog.Builder) {
 		setupLogger(builder, settings)
 	})
@@ -1750,6 +1751,10 @@ func initLoggerFrom(l *tyklog.Logger, gwConfig config.Config, discard bool) {
 	}
 	if sinksErr != nil {
 		l.Fatalf("Failed to build log sinks: %v", sinksErr)
+	}
+
+	for _, hook := range connectfulLogHooks(&gwConfig) {
+		l.AttachHook(hook)
 	}
 }
 
@@ -1776,21 +1781,27 @@ func setupLogger(builder *tyklog.Builder, settings logSettings) {
 	for _, sink := range settings.sinks {
 		builder.AddSinker(sink)
 	}
+	for _, hook := range settings.hooks {
+		builder.AddHook(hook)
+	}
 
 	if !discardOutput {
 		warnUncoveredLevels(level, settings.sinks)
 	}
 }
 
-// attachLogHooks adds the hooks of the full configuration to the logger set up by initLogger.
-func (gw *Gateway) attachLogHooks(l *tyklog.Logger) {
-	for _, hook := range gw.logHooks() {
-		l.AttachHook(hook)
+// attachStorageLogHook adds the Redis hook, which publishes through the storage connection
+// initSystem sets up. It sends only entries with an org_id, which no start-up entry has,
+// so attaching it late loses nothing.
+func (gw *Gateway) attachStorageLogHook(l *tyklog.Logger) {
+	if gw.GetConfig().UseRedisLog {
+		l.AttachHook(gw.newRedisHook())
+		mainLog.Debug("Redis log hook active")
 	}
 }
 
-func (gw *Gateway) logHooks() []logrus.Hook {
-	gwConfig := gw.GetConfig()
+// logHooks returns the hooks that open no connection when built, so Setup replays the held entries through them.
+func logHooks(gwConfig *config.Config) []logrus.Hook {
 	var hooks []logrus.Hook
 
 	if gwConfig.UseSentry {
@@ -1819,6 +1830,14 @@ func (gw *Gateway) logHooks() []logrus.Hook {
 		}
 		mainLog.Debug("Sentry hook active")
 	}
+
+	return hooks
+}
+
+// connectfulLogHooks returns the hooks that connect when built. A dial can wait long (DNS, or TCP to an
+// unreachable address), so they are built after Setup: a kill during the wait then loses no held entries.
+func connectfulLogHooks(gwConfig *config.Config) []logrus.Hook {
+	var hooks []logrus.Hook
 
 	if gwConfig.UseSyslog {
 		mainLog.Debug("Enabling Syslog support")
@@ -1865,12 +1884,6 @@ func (gw *Gateway) logHooks() []logrus.Hook {
 			hooks = append(hooks, hook)
 			mainLog.Debug("Logstash hook active")
 		}
-	}
-
-	if gwConfig.UseRedisLog {
-		hook := gw.newRedisHook()
-		hooks = append(hooks, hook)
-		mainLog.Debug("Redis log hook active")
 	}
 
 	return hooks
@@ -1969,7 +1982,7 @@ func (gw *Gateway) initSystem() error {
 		}
 	}
 
-	gw.attachLogHooks(log)
+	gw.attachStorageLogHook(log)
 
 	mainLog.Info("PIDFile location set to: ", gwConfig.PIDFileLocation)
 
@@ -2377,30 +2390,8 @@ func Start() {
 		os.Exit(0)
 	}
 
-	// Check for --conf flag BEFORE loading the config
-	if *cli.Conf != "" {
-		mainLog.Debugf("Using %s for configuration", *cli.Conf)
-		confPaths = []string{*cli.Conf}
-	} else {
-		mainLog.Debug("No configuration file defined, will try to use default (tyk.conf)")
-	}
-
-	gwConfig := config.Config{}
-	if err := config.Load(confPaths, &gwConfig); err != nil {
-		mainLog.Errorf("Error loading config, using defaults: %v", err)
-
-		defaultConfig, err := config.NewDefaultWithEnv()
-		if err != nil {
-			mainLog.Fatalf("Error falling back to default config with env: %v", err)
-		}
-		gwConfig = *defaultConfig
-	}
-
-	gw := NewGateway(gwConfig, ctx)
-	gwConfig = gw.GetConfig()
-	gw.initLogger(log)
-
-	if err := gw.initSystem(); err != nil {
+	gw, gwConfig, err := initGateway(ctx, log)
+	if err != nil {
 		mainLog.Fatalf("Error initialising system: %v", err)
 	}
 
@@ -2461,7 +2452,7 @@ func Start() {
 			os.Setenv("TYK_SERVICE_NODEID", gw.GetNodeID())
 		}
 	}
-	err := again.ListenFrom(&gw.DefaultProxyMux.again, onFork)
+	err = again.ListenFrom(&gw.DefaultProxyMux.again, onFork)
 	if err != nil {
 		mainLog.Errorf("Initializing again %s", err)
 	}
@@ -2532,6 +2523,36 @@ func Start() {
 	time.Sleep(time.Second)
 	<-shutdownComplete
 	os.Exit(0)
+}
+
+// initGateway loads the configuration, sets up l from it and only then initialises the Gateway,
+// so start-up entries go out in the configured format while initSystem runs. It also returns
+// the configuration as it was before initSystem, which Start keeps using.
+func initGateway(ctx context.Context, l *tyklog.Logger) (*Gateway, config.Config, error) {
+	// Check for --conf flag BEFORE loading the config
+	if *cli.Conf != "" {
+		mainLog.Debugf("Using %s for configuration", *cli.Conf)
+		confPaths = []string{*cli.Conf}
+	} else {
+		mainLog.Debug("No configuration file defined, will try to use default (tyk.conf)")
+	}
+
+	gwConfig := config.Config{}
+	if err := config.Load(confPaths, &gwConfig); err != nil {
+		mainLog.Errorf("Error loading config, using defaults: %v", err)
+
+		defaultConfig, err := config.NewDefaultWithEnv()
+		if err != nil {
+			mainLog.Fatalf("Error falling back to default config with env: %v", err)
+		}
+		gwConfig = *defaultConfig
+	}
+
+	gw := NewGateway(gwConfig, ctx)
+	gwConfig = gw.GetConfig()
+	gw.initLogger(l)
+
+	return gw, gwConfig, gw.initSystem()
 }
 
 func writeProfiles() {

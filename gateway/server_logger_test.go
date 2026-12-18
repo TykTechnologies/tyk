@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	stdlog "log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -230,7 +231,75 @@ func Test_GW_initLogger(t *testing.T) {
 	})
 }
 
-func Test_GW_attachLogHooks(t *testing.T) {
+func listenUDP(t *testing.T) net.PacketConn {
+	t.Helper()
+	conn, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	return conn
+}
+
+// awaitPacket reads packets from conn until one matches; it fails on the read deadline.
+func awaitPacket(t *testing.T, conn net.PacketConn, match func([]byte) bool) {
+	t.Helper()
+	buf := make([]byte, 64*1024)
+	for {
+		n, _, err := conn.ReadFrom(buf)
+		require.NoError(t, err, "no matching packet received")
+		if match(buf[:n]) {
+			return
+		}
+	}
+}
+
+func Test_GW_initLogger_hooks(t *testing.T) {
+	t.Run("hooks that open no connection get the entries logged before Setup", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		received := make(chan string, 16)
+		sentry := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			received <- string(body)
+		}))
+		t.Cleanup(sentry.Close)
+
+		l := tyklog.New()
+		l.WithField("prefix", "main").Error("early-error")
+		newLoggerTestGateway(t, config.Config{
+			LogLevel:   "info",
+			UseSentry:  true,
+			SentryCode: "http://public:secret@" + strings.TrimPrefix(sentry.URL, "http://") + "/1",
+		}).initLogger(l)
+
+		select {
+		case body := <-received:
+			assert.Contains(t, body, "early-error")
+		case <-time.After(5 * time.Second):
+			t.Fatal("Sentry did not receive the entry logged before Setup")
+		}
+	})
+
+	t.Run("hooks that connect are attached once Setup is done", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		syslogConn := listenUDP(t)
+
+		l := tyklog.New()
+		newLoggerTestGateway(t, config.Config{
+			LogLevel:          "info",
+			UseSyslog:         true,
+			SyslogTransport:   "udp",
+			SyslogNetworkAddr: syslogConn.LocalAddr().String(),
+		}).initLogger(l)
+		l.Error("after-setup")
+
+		awaitPacket(t, syslogConn, func(packet []byte) bool { return bytes.HasPrefix(packet, []byte("<3>")) })
+	})
+}
+
+func Test_GW_attachStorageLogHook(t *testing.T) {
 	cli.InitTest(t, nil)
 	captureStream(t, &os.Stderr)
 	gw := newLoggerTestGateway(t, config.Config{LogLevel: "info", UseRedisLog: true})
@@ -239,7 +308,7 @@ func Test_GW_attachLogHooks(t *testing.T) {
 	before := len(l.Hooks[logrus.InfoLevel])
 	stdBefore := len(logrus.StandardLogger().Hooks[logrus.InfoLevel])
 
-	gw.attachLogHooks(l)
+	gw.attachStorageLogHook(l)
 
 	assert.Len(t, l.Hooks[logrus.InfoLevel], before+1)
 	assert.Len(t, logrus.StandardLogger().Hooks[logrus.InfoLevel], stdBefore+1)
@@ -273,6 +342,8 @@ func Test_GW_startupEntriesWrittenWhileKVBlocks(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(confPath, confJSON, 0o600))
 	*cli.Conf = confPath
+	origConfPaths := confPaths
+	t.Cleanup(func() { confPaths = origConfPaths })
 
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
@@ -309,15 +380,9 @@ func Test_GW_startupEntriesWrittenWhileKVBlocks(t *testing.T) {
 		assert.NoError(t, r.Close())
 	})
 
-	gwConfig := config.Config{}
-	require.NoError(t, config.Load([]string{confPath}, &gwConfig))
-	gw := NewGateway(gwConfig, t.Context())
-	gw.setTestMode(false)
-	gw.initLogger(log)
-
 	go func() {
 		defer close(done)
-		initErr = gw.initSystem()
+		_, _, initErr = initGateway(t.Context(), log)
 	}()
 
 	select {
