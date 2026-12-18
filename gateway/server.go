@@ -124,6 +124,9 @@ type Gateway struct {
 
 	kvResolvers []func() error
 
+	// logFormat is the format initLogger resolved; the syslog hook formats with it.
+	logFormat tyklog.Format
+
 	ctx context.Context
 
 	nodeIDMu sync.Mutex
@@ -1726,7 +1729,7 @@ type logSettings struct {
 // initLogger sets up l from the loaded configuration, before initSystem, so entries go out
 // in the configured format from then on. A level or sinks it cannot use are fatal through l.
 func (gw *Gateway) initLogger(l *tyklog.Logger) {
-	initLoggerFrom(l, gw.GetConfig(), gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == "")
+	gw.logFormat = initLoggerFrom(l, gw.GetConfig(), gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == "")
 }
 
 // initCLILogger sets up l for CLI subcommands from the environment only; the configuration file is not read.
@@ -1734,7 +1737,8 @@ func initCLILogger(l *tyklog.Logger) {
 	initLoggerFrom(l, config.Config{}, false)
 }
 
-func initLoggerFrom(l *tyklog.Logger, gwConfig config.Config, discard bool) {
+// initLoggerFrom returns the single format it resolved, empty when log_format lists sinks.
+func initLoggerFrom(l *tyklog.Logger, gwConfig config.Config, discard bool) tyklog.Format {
 	level, rawLevel, levelOK := extractLogLevel(&gwConfig)
 	sinks, format, sinksErr := buildSinks(&gwConfig)
 	if sinksErr != nil {
@@ -1753,9 +1757,7 @@ func initLoggerFrom(l *tyklog.Logger, gwConfig config.Config, discard bool) {
 		l.Fatalf("Failed to build log sinks: %v", sinksErr)
 	}
 
-	for _, hook := range connectfulLogHooks(&gwConfig) {
-		l.AttachHook(hook)
-	}
+	return format
 }
 
 func setupLogger(builder *tyklog.Builder, settings logSettings) {
@@ -1790,14 +1792,32 @@ func setupLogger(builder *tyklog.Builder, settings logSettings) {
 	}
 }
 
-// attachStorageLogHook adds the Redis hook, which publishes through the storage connection
-// initSystem sets up. It sends only entries with an org_id, which no start-up entry has,
-// so attaching it late loses nothing.
-func (gw *Gateway) attachStorageLogHook(l *tyklog.Logger) {
-	if gw.GetConfig().UseRedisLog {
-		l.AttachHook(gw.newRedisHook())
-		mainLog.Debug("Redis log hook active")
+// attachConnectfulLogHooks adds the hooks that connect when built. A dial can wait long (TCP to an
+// unreachable address waits for the OS timeout), so it runs in initSystem after the first start-up
+// lines are written, as in 5.16.3: a kill during the wait then still leaves them in the log.
+func (gw *Gateway) attachConnectfulLogHooks(l *tyklog.Logger) {
+	gw.attachSyslogSink(l)
+	for _, hook := range gw.connectfulLogHooks() {
+		l.AttachHook(hook)
 	}
+}
+
+func (gw *Gateway) attachSyslogSink(l *tyklog.Logger) {
+	gwConfig := gw.GetConfig()
+	if !gwConfig.UseSyslog {
+		return
+	}
+
+	mainLog.Debug("Enabling Syslog support")
+	hook, err := logrussyslog.NewSyslogHook(gwConfig.SyslogTransport,
+		gwConfig.SyslogNetworkAddr,
+		syslog.LOG_INFO, "")
+	if err != nil {
+		log.Errorf("Error making connection for syslog: %v", err)
+	} else {
+		l.AttachSinker(tyklog.NewHookSink(hook, tyklog.NewFormatter(gw.logFormat)))
+	}
+	mainLog.Debug("Syslog hook active")
 }
 
 // logHooks returns the hooks that open no connection when built, so Setup replays the held entries through them.
@@ -1834,22 +1854,9 @@ func logHooks(gwConfig *config.Config) []logrus.Hook {
 	return hooks
 }
 
-// connectfulLogHooks returns the hooks that connect when built. A dial can wait long (DNS, or TCP to an
-// unreachable address), so they are built after Setup: a kill during the wait then loses no held entries.
-func connectfulLogHooks(gwConfig *config.Config) []logrus.Hook {
+func (gw *Gateway) connectfulLogHooks() []logrus.Hook {
+	gwConfig := gw.GetConfig()
 	var hooks []logrus.Hook
-
-	if gwConfig.UseSyslog {
-		mainLog.Debug("Enabling Syslog support")
-		hook, err := logrussyslog.NewSyslogHook(gwConfig.SyslogTransport,
-			gwConfig.SyslogNetworkAddr,
-			syslog.LOG_INFO, "")
-
-		if err == nil {
-			hooks = append(hooks, hook)
-		}
-		mainLog.Debug("Syslog hook active")
-	}
 
 	if gwConfig.UseGraylog {
 		mainLog.Debug("Enabling Graylog support")
@@ -1884,6 +1891,11 @@ func connectfulLogHooks(gwConfig *config.Config) []logrus.Hook {
 			hooks = append(hooks, hook)
 			mainLog.Debug("Logstash hook active")
 		}
+	}
+
+	if gwConfig.UseRedisLog {
+		hooks = append(hooks, gw.newRedisHook())
+		mainLog.Debug("Redis log hook active")
 	}
 
 	return hooks
@@ -1982,7 +1994,7 @@ func (gw *Gateway) initSystem() error {
 		}
 	}
 
-	gw.attachStorageLogHook(log)
+	gw.attachConnectfulLogHooks(log)
 
 	mainLog.Info("PIDFile location set to: ", gwConfig.PIDFileLocation)
 

@@ -2325,6 +2325,7 @@ func Test_GW_setupLogger(t *testing.T) {
 		}
 
 		assert.Len(t, logHooks(&cfg), 1, "Expected Sentry hook")
-		assert.Len(t, connectfulLogHooks(&cfg), 2, "Expected Syslog and Graylog hooks")
+		gw := NewGateway(cfg, t.Context())
+		assert.Len(t, gw.connectfulLogHooks(), 2, "Expected Graylog and Redis hooks")
 	})
 }

@@ -102,6 +102,11 @@ func (l *Logger) AttachHook(hook logrus.Hook) {
 	}
 }
 
+// AttachSinker adds sinkers to a logger that is already set up, and to the logger it propagates to.
+func (l *Logger) AttachSinker(sinkers ...Sinker) {
+	l.AttachHook(&multiSinkHook{sinks: sinkers})
+}
+
 func (l *Logger) RemoveHook(hookToRemove logrus.Hook) {
 	newHooks := make(logrus.LevelHooks, len(l.Hooks))
 

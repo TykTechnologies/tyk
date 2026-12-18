@@ -281,37 +281,87 @@ func Test_GW_initLogger_hooks(t *testing.T) {
 		}
 	})
 
-	t.Run("hooks that connect are attached once Setup is done", func(t *testing.T) {
+	t.Run("hooks that connect are not dialled by initLogger", func(t *testing.T) {
 		cli.InitTest(t, nil)
 		captureStream(t, &os.Stderr)
-		syslogConn := listenUDP(t)
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, ln.Close()) })
 
-		l := tyklog.New()
 		newLoggerTestGateway(t, config.Config{
 			LogLevel:          "info",
 			UseSyslog:         true,
-			SyslogTransport:   "udp",
-			SyslogNetworkAddr: syslogConn.LocalAddr().String(),
-		}).initLogger(l)
-		l.Error("after-setup")
+			SyslogTransport:   "tcp",
+			SyslogNetworkAddr: ln.Addr().String(),
+		}).initLogger(tyklog.New())
 
-		awaitPacket(t, syslogConn, func(packet []byte) bool { return bytes.HasPrefix(packet, []byte("<3>")) })
+		tcpListener, ok := ln.(*net.TCPListener)
+		require.True(t, ok)
+		require.NoError(t, tcpListener.SetDeadline(time.Now().Add(100*time.Millisecond)))
+		_, err = ln.Accept()
+		assert.ErrorIs(t, err, os.ErrDeadlineExceeded, "initLogger dialled syslog")
 	})
 }
 
-func Test_GW_attachStorageLogHook(t *testing.T) {
+func Test_GW_attachConnectfulLogHooks(t *testing.T) {
 	cli.InitTest(t, nil)
 	captureStream(t, &os.Stderr)
-	gw := newLoggerTestGateway(t, config.Config{LogLevel: "info", UseRedisLog: true})
+	syslogConn := listenUDP(t)
+	gw := newLoggerTestGateway(t, config.Config{
+		LogLevel:          "info",
+		UseSyslog:         true,
+		SyslogTransport:   "udp",
+		SyslogNetworkAddr: syslogConn.LocalAddr().String(),
+		UseRedisLog:       true,
+	})
 	l := tyklog.New()
 	gw.initLogger(l)
 	before := len(l.Hooks[logrus.InfoLevel])
 	stdBefore := len(logrus.StandardLogger().Hooks[logrus.InfoLevel])
 
-	gw.attachStorageLogHook(l)
+	gw.attachConnectfulLogHooks(l)
 
-	assert.Len(t, l.Hooks[logrus.InfoLevel], before+1)
-	assert.Len(t, logrus.StandardLogger().Hooks[logrus.InfoLevel], stdBefore+1)
+	assert.Len(t, l.Hooks[logrus.InfoLevel], before+2)
+	assert.Len(t, logrus.StandardLogger().Hooks[logrus.InfoLevel], stdBefore+2)
+
+	l.Error("after-attach")
+	awaitPacket(t, syslogConn, func(packet []byte) bool {
+		return bytes.HasPrefix(packet, []byte("<3>")) && bytes.Contains(packet, []byte("after-attach"))
+	})
+}
+
+// The syslog hook formats with the format the logger resolved, so the message body is not empty.
+func Test_GW_syslogHookFormat(t *testing.T) {
+	testCases := []struct {
+		name      string
+		logFormat string
+		want      string
+	}{
+		{name: "text by default", want: `level=error message=after-attach`},
+		{name: "json from TYK_LOGFORMAT", logFormat: "json", want: `"message":"after-attach"`},
+		{name: "text when log_format lists sinks", logFormat: `[{"format":"json","output":"stderr"}]`, want: `level=error message=after-attach`},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cli.InitTest(t, nil)
+			captureStream(t, &os.Stderr)
+			t.Setenv(tyklog.EnvTykLogformat, tc.logFormat)
+			syslogConn := listenUDP(t)
+			gw := newLoggerTestGateway(t, config.Config{
+				LogLevel:          "info",
+				UseSyslog:         true,
+				SyslogTransport:   "udp",
+				SyslogNetworkAddr: syslogConn.LocalAddr().String(),
+			})
+			l := tyklog.New()
+			gw.initLogger(l)
+			gw.attachConnectfulLogHooks(l)
+
+			l.Error("after-attach")
+			awaitPacket(t, syslogConn, func(packet []byte) bool { return bytes.Contains(packet, []byte(tc.want)) })
+		})
+	}
 }
 
 // Startup that blocks on an unreachable KV backend must not hold back the entries logged before it,
