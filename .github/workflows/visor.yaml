@@ -23,7 +23,7 @@ jobs:
   visor:
     runs-on: ubuntu-latest
     steps:
-      - uses: probelabs/visor/prepare@3da27efc5fdebe0f138ce21fe005280ee6aaf95d # Visor review pilot
+      - uses: probelabs/visor/prepare@732b86e5c2d1fe9648aaf8f034853602b65eeadf # Visor native review candidate
         id: review
         with:
           provider: ${{ vars.VISOR_PROVIDER || 'tyk-bedrock' }}
@@ -36,7 +36,7 @@ jobs:
           # Include the merge commit's first parent for local diff inspection on PRs.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - id: visor
-        uses: probelabs/visor@3da27efc5fdebe0f138ce21fe005280ee6aaf95d # Visor review pilot
+        uses: probelabs/visor@732b86e5c2d1fe9648aaf8f034853602b65eeadf # Visor native review candidate
         if: steps.review.outputs.allowed == 'true'
         timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 15 }}
         with:
@@ -60,6 +60,7 @@ jobs:
           VISOR_BEDROCK_PROXY_URL: https://ai-gateway.tyk.technology/llm/stream/amazon-bedrock-ergo
           VISOR_GOOGLE_API_URL: ${{ vars.VISOR_PROVIDER == 'google' && (vars.VISOR_GOOGLE_API_URL || secrets.GOOGLE_API_URL) || '' }}
           VISOR_OPENAI_API_URL: ${{ vars.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_API_URL || '' }}
+          VISOR_REVIEW_THINKING_EFFORT: ${{ github.event_name == 'pull_request' && vars.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_REASONING_EFFORT || '' }}
           AWS_REGION: ${{ vars.VISOR_AWS_REGION || 'us-west-2' }}
           PROBE_MAX_OUTPUT_TOKENS: ${{ vars.VISOR_TOOL_OUTPUT_TOKENS }}
           MAX_RESPONSE_TOKENS: ${{ vars.VISOR_MAX_RESPONSE_TOKENS }}
