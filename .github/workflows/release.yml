@@ -30,6 +30,9 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: false
   # startsWith covers pull_request_target too
   BASE_REF: ${{startsWith(github.event_name, 'pull_request') && github.base_ref || github.ref_name}}
+# Jobs that need more declare it themselves.
+permissions:
+  contents: read
 jobs:
   dep-guard:
     if: github.event_name == 'pull_request'
@@ -201,6 +204,7 @@ jobs:
         with:
           path: dist
           enforce: "false"
+          report-details: ${{ github.event.repository.private && 'true' || 'false' }}
       - name: Publish packages
         if: startsWith(github.ref, 'refs/tags/')
         timeout-minutes: 60
@@ -352,6 +356,7 @@ jobs:
         with:
           image: ${{ steps.ecr.outputs.registry }}/tyk-ee@${{ steps.ci_push_ee.outputs.digest }}
           enforce: "false"
+          report-details: ${{ github.event.repository.private && 'true' || 'false' }}
       - name: Docker metadata for ee tag push
         id: tag_metadata_ee
         if: startsWith(github.ref, 'refs/tags')
@@ -517,6 +522,7 @@ jobs:
         with:
           image: ${{ steps.ecr.outputs.registry }}/tyk-fips@${{ steps.ci_push_fips.outputs.digest }}
           enforce: "false"
+          report-details: ${{ github.event.repository.private && 'true' || 'false' }}
       - name: Docker metadata for fips tag push
         id: tag_metadata_fips
         if: startsWith(github.ref, 'refs/tags')
@@ -679,6 +685,7 @@ jobs:
         with:
           image: ${{ steps.ecr.outputs.registry }}/tyk@${{ steps.ci_push_std.outputs.digest }}
           enforce: "false"
+          report-details: ${{ github.event.repository.private && 'true' || 'false' }}
       - name: Docker metadata for std tag push
         id: tag_metadata_std
         if: startsWith(github.ref, 'refs/tags')
