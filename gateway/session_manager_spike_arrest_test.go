@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"sync"
@@ -24,15 +25,31 @@ import (
 
 // Tests for config.RateLimit.DisableRateLimitSpikeArrest (TT-18061).
 
-// newSpikeArrestLimiter returns a session limiter for the gateway config set by mutate.
+// newSpikeArrestLimiter returns a session limiter for the config set by mutate.
+//
+// The limiter reads only its config and its own Redis client, so no gateway is
+// started: a gateway per subtest leaves its Redis connections open, and
+// repeated runs (-count) run out of them.
 func newSpikeArrestLimiter(t *testing.T, mutate func(*config.Config)) SessionLimiter {
 	t.Helper()
 
-	ts := StartTest(mutate)
-	t.Cleanup(ts.Close)
+	var cfg config.Config
+	require.NoError(t, config.WriteDefault("", &cfg))
+	mutate(&cfg)
 
-	cfg := ts.Gw.GetConfig()
-	return NewSessionLimiter(ts.Gw.ctx, &cfg, &drl.DRL{}, &cfg.ExternalServices)
+	// not t.Context(): it is done before cleanups run, and the key cleanups use it
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	limiter := NewSessionLimiter(ctx, &cfg, &drl.DRL{}, &cfg.ExternalServices)
+
+	// NewSessionLimiter opens a Redis client and nothing closes it. Cleanups run
+	// last in first out, so the key cleanups registered later still have it.
+	t.Cleanup(func() {
+		_ = limiter.limiterStorage.Close()
+	})
+
+	return limiter
 }
 
 // newSpikeArrestKey returns a fresh rate limiter key, deleted with its sentinel key after the test.
@@ -287,6 +304,17 @@ func (s *sentinelLimiter) eventuallyLogLength(want int64) {
 	}, time.Second, 10*time.Millisecond, "sliding log length: want %d, have %d", want, logLength(s.t, s.limiter, s.key))
 }
 
+// eventuallySentinelSet waits for the sentinel key. The background sliding log
+// sets it in a separate call after recording the hit, so a full log does not
+// mean the sentinel is set yet.
+func (s *sentinelLimiter) eventuallySentinelSet() {
+	s.t.Helper()
+
+	require.Eventually(s.t, func() bool {
+		return s.sentinelTTL() > 0
+	}, time.Second, 10*time.Millisecond, "sentinel key not set")
+}
+
 func (s *sentinelLimiter) sentinelTTL() time.Duration {
 	s.t.Helper()
 
@@ -405,7 +433,7 @@ func TestRateLimitChecker_SpikeArrestSentinel(t *testing.T) {
 		s.eventuallyLogLength(passed.Load())
 
 		// the window holds 6 hits: blocked until the 3rd newest leaves it, about a whole period
-		assert.Eventually(t, func() bool { return s.sentinelTTL() > 0 }, time.Second, 10*time.Millisecond)
+		s.eventuallySentinelSet()
 		assert.InDelta(t, per, s.sentinelTTL().Seconds(), .5)
 		assert.False(t, s.check())
 	})
@@ -423,6 +451,7 @@ func TestRateLimitChecker_SpikeArrestSentinel(t *testing.T) {
 
 		require.True(t, s.check(), "no sentinel yet: let through")
 		s.eventuallyLogLength(3)
+		s.eventuallySentinelSet()
 
 		// blocked until the first request leaves the window, 2s from now
 		assert.InDelta(t, 2, s.sentinelTTL().Seconds(), .15)
