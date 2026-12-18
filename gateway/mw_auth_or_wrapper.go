@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 
@@ -65,6 +66,7 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 
 	var lastError error
 	var lastCode int
+	var lastHeader http.Header
 
 	for groupIdx, requirement := range a.Spec.SecurityRequirements {
 		a.Logger().Debugf("OR wrapper: trying security requirement group %d/%d: %v", groupIdx+1, len(a.Spec.SecurityRequirements), requirement)
@@ -72,6 +74,7 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 		groupSuccess := true
 		var groupError error
 		var groupCode int
+		var groupHeader http.Header
 		var lastSuccessfulClone *http.Request
 
 		for _, schemeName := range requirement {
@@ -95,6 +98,7 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 				groupSuccess = false
 				groupError = err
 				groupCode = code
+				groupHeader = recorder.Header()
 				break
 			}
 			a.Logger().Debugf("OR wrapper: auth method %s succeeded", mw.Name())
@@ -128,7 +132,11 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 
 		lastError = groupError
 		lastCode = groupCode
+		lastHeader = groupHeader
 	}
+
+	// Keep headers such as the WWW-Authenticate challenge set by the method that produced the final error.
+	maps.Copy(w.Header(), lastHeader)
 
 	return lastError, lastCode
 }

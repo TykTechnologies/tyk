@@ -15,10 +15,12 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 	jwt "github.com/golang-jwt/jwt/v4"
+	"github.com/stretchr/testify/assert"
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/header"
 	"github.com/TykTechnologies/tyk/test"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -1975,6 +1977,89 @@ func TestMultiAuthMiddleware_OR_AllMethodsFail(t *testing.T) {
 	}
 
 	ts.Run(t, testCases...)
+}
+
+// TestMultiAuthMiddleware_OR_PRMWWWAuthenticate checks that the 401 challenge
+// headers set by the failing auth method reach the client in compliant mode.
+func TestMultiAuthMiddleware_OR_PRMWWWAuthenticate(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.APIID = "or-prm"
+		spec.Name = "Test OR PRM"
+		spec.Proxy.ListenPath = "/or-prm/"
+		spec.UseKeylessAccess = false
+
+		oasDoc := oas.OAS{}
+		oasDoc.T = openapi3.T{
+			OpenAPI: "3.0.3",
+			Info:    &openapi3.Info{Title: spec.Name, Version: "1.0.0"},
+			Paths:   openapi3.NewPaths(),
+			Components: &openapi3.Components{
+				SecuritySchemes: openapi3.SecuritySchemes{
+					"key": &openapi3.SecuritySchemeRef{
+						Value: &openapi3.SecurityScheme{Type: "apiKey", In: "header", Name: "X-API-Key"},
+					},
+					"jwt": &openapi3.SecuritySchemeRef{
+						Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer", BearerFormat: "JWT"},
+					},
+				},
+			},
+			Security: openapi3.SecurityRequirements{
+				openapi3.SecurityRequirement{"key": []string{}},
+				openapi3.SecurityRequirement{"jwt": []string{}},
+			},
+		}
+
+		oasDoc.SetTykExtension(&oas.XTykAPIGateway{
+			Info: oas.Info{ID: spec.APIID, Name: spec.Name, State: oas.State{Active: true}},
+			Server: oas.Server{
+				ListenPath: oas.ListenPath{Value: spec.Proxy.ListenPath, Strip: true},
+				Authentication: &oas.Authentication{
+					Enabled:                true,
+					SecurityProcessingMode: oas.SecurityProcessingModeCompliant,
+					ProtectedResourceMetadata: &oas.ProtectedResourceMetadata{
+						Enabled:              true,
+						Resource:             "https://api.example.com",
+						AuthorizationServers: []string{"https://auth.example.com"},
+					},
+					SecuritySchemes: oas.SecuritySchemes{
+						"key": &oas.Token{
+							Enabled: func() *bool { b := true; return &b }(),
+							AuthSources: oas.AuthSources{
+								Header: &oas.AuthSource{Enabled: true, Name: "X-API-Key"},
+							},
+						},
+						"jwt": &oas.JWT{
+							Enabled:           true,
+							Source:            base64.StdEncoding.EncodeToString([]byte(jwtRSAPubKey)),
+							SigningMethod:     "rsa",
+							IdentityBaseField: "user_id",
+							AuthSources: oas.AuthSources{
+								Header: &oas.AuthSource{Enabled: true, Name: "Authorization"},
+							},
+						},
+					},
+				},
+			},
+			Upstream: oas.Upstream{URL: TestHttpAny},
+		})
+
+		oasDoc.ExtractTo(spec.APIDefinition)
+		spec.IsOAS = true
+		spec.OAS = oasDoc
+	})
+
+	resp, _ := ts.Run(t, test.TestCase{
+		Method: http.MethodPost,
+		Path:   "/or-prm/",
+		Code:   http.StatusUnauthorized,
+	})
+
+	wwwAuth := resp.Header.Get(header.WWWAuthenticate)
+	assert.Contains(t, wwwAuth, `resource_metadata=`)
+	assert.Contains(t, wwwAuth, `.well-known/oauth-protected-resource`)
 }
 
 func createOASAPIWithBasicAndAPIKey(spec *APISpec) {
