@@ -1299,6 +1299,78 @@ func TestOAuth2PRM_MirrorMode(t *testing.T) {
 	assert.Equal(t, "https://upstream.example/docs", doc["resource_documentation"])
 }
 
+// TestOAuth2PRM_StaticSuffixRoute checks that the host-root suffix route
+// serves the static document from oauth2.protectedResourceMetadata, the same
+// one the listen-path route serves, instead of mirroring the upstream.
+func TestOAuth2PRM_StaticSuffixRoute(t *testing.T) {
+	// Upstream has no PRM document, so mirroring would fail with 502.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(upstream.Close)
+
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	const (
+		listenPath = "/mcp-static/"
+		resource   = "https://gw.example/mcp-static/"
+		authServer = "https://auth.example"
+	)
+
+	oasDoc := oas.OAS{
+		T: openapi3.T{
+			OpenAPI: "3.0.3",
+			Info:    &openapi3.Info{Title: "MCP Static New", Version: "1.0"},
+			Paths:   openapi3.NewPaths(),
+		},
+	}
+	oasDoc.SetTykExtension(&oas.XTykAPIGateway{
+		Info:     oas.Info{Name: "mcp-static-new-test", State: oas.State{Active: true}},
+		Upstream: oas.Upstream{URL: upstream.URL},
+		Server: oas.Server{
+			ListenPath: oas.ListenPath{Value: listenPath, Strip: true},
+			Authentication: &oas.Authentication{
+				Enabled: true,
+				SecuritySchemes: oas.SecuritySchemes{
+					"corpOAuth": &oas.OAuth2{
+						Enabled: true,
+						ProtectedResourceMetadata: &oas.OAuth2PRM{
+							Enabled:              true,
+							Resource:             resource,
+							AuthorizationServers: []string{authServer},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.UseKeylessAccess = true
+		spec.MarkAsMCP()
+		spec.Proxy.ListenPath = listenPath
+		spec.Proxy.TargetURL = upstream.URL
+		spec.IsOAS = true
+		spec.OAS = oasDoc
+	})
+
+	for _, path := range []string{
+		"/mcp-static/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp-static",
+		"/.well-known/oauth-protected-resource/mcp-static/",
+	} {
+		t.Run(path, func(t *testing.T) {
+			resp, _ := ts.Run(t, test.TestCase{Method: http.MethodGet, Path: path, Code: http.StatusOK})
+
+			var doc prmResponseDocument
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&doc))
+			assert.Equal(t, resource, doc.Resource)
+			assert.Equal(t, []string{authServer}, doc.AuthorizationServers)
+		})
+	}
+}
+
 // TestPRMMirrorMode_OAuthProxy exercises the full mirror-mode OAuth flow:
 // PRM points clients at Tyk's AS proxy, the AS metadata endpoint serves
 // rewritten `authorization_endpoint`/`token_endpoint`, the authorize
