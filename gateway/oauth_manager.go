@@ -1010,7 +1010,7 @@ func (r *RedisOsinStorageInterface) SaveAccess(accessData *osin.AccessData) erro
 		}
 	}
 
-	sessionLifetime := r.Gw.ApplyLifetime(newSession)
+	sessionLifetime := r.Gw.calculateLifetime(newSession)
 
 	// Use the default session expiry here as this is OAuth
 	r.sessionManager.UpdateSession(accessData.AccessToken, newSession, sessionLifetime, false)
