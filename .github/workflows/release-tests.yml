@@ -40,6 +40,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go module cache
+        uses: TykTechnologies/github-actions/.github/actions/go-cache/restore@TT-20254-go-cache-actions
 
       - name: Install Task
         uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52  # v3.0.0
