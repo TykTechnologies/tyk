@@ -491,14 +491,19 @@ func (a *APISpec) matcher() endpointMatcher {
 	return a.endpointMatcher
 }
 
-// newEndpointMatcher picks the matcher for the API. Tyk OAS APIs match the
-// path proxied upstream unless allow_unsafe_listen_path_matching is set;
-// Tyk Classic APIs keep legacyEndpointMatcher.
+// newEndpointMatcher picks the matcher for the API. Tyk OAS endpoints, and the
+// allow list and ignoreAuthentication entries of Tyk Classic APIs, match the
+// path proxied upstream; allow_unsafe_listen_path_matching restores
+// legacyEndpointMatcher for both.
 func newEndpointMatcher(spec *APISpec) endpointMatcher {
-	if spec.IsOAS && !spec.GlobalConfig.AllowUnsafeListenPathMatching {
+	switch {
+	case spec.GlobalConfig.AllowUnsafeListenPathMatching:
+		return legacyEndpointMatcher{}
+	case spec.IsOAS:
 		return oasEndpointMatcher{}
+	default:
+		return classicEndpointMatcher{}
 	}
-	return legacyEndpointMatcher{}
 }
 
 // legacyEndpointMatcher is the matching every API used before TT-18034: the
@@ -570,6 +575,53 @@ func (oasEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPath st
 
 func (oasEndpointMatcher) grants(r *http.Request, spec *URLSpec, api *APISpec) bool {
 	return api.oasOperationMatches(r, spec)
+}
+
+// classicEndpointMatcher keeps legacyEndpointMatcher for Tyk Classic APIs,
+// except for allow list and ignoreAuthentication entries: those are matched
+// against the path proxied upstream, as matching them against the full URL can
+// approve one endpoint and proxy another. The full URL is still tried for them
+// where it is the path proxied upstream (listen path not stripped) and for VEM
+// paths, which have no listen path. Endpoint-level middleware, block list and
+// internal entries keep the legacy matching unchanged.
+type classicEndpointMatcher struct{}
+
+func (classicEndpointMatcher) matchPath(r *http.Request, path string, api *APISpec) string {
+	return legacyEndpointMatcher{}.matchPath(r, path, api)
+}
+
+func (classicEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPath string, api *APISpec) bool {
+	if !grantsAccess(spec) || fullPathIsProxied(api) || agentprotocol.IsProtocolVEMPath(reqPath) {
+		return legacyEndpointMatcher{}.matchesPath(r, spec, reqPath, api)
+	}
+
+	clean := api.stripListenPathFor(r, reqPath)
+	noVersion := api.StripVersionPath(clean)
+	// match /users
+	if noVersion != clean && spec.spec.MatchString(noVersion) {
+		return true
+	}
+	// match /v3/users; the full URL is not the path proxied upstream, so
+	// matching it could approve one endpoint and proxy another.
+	return spec.spec.MatchString(clean)
+}
+
+// grantsAccess reports whether a matched entry lets a request through the
+// allow list or past authentication.
+func grantsAccess(spec *URLSpec) bool {
+	return spec.Status == WhiteList || spec.Status == Ignored
+}
+
+func (classicEndpointMatcher) grants(*http.Request, *URLSpec, *APISpec) bool {
+	return true
+}
+
+// fullPathIsProxied reports whether the full request path, including the listen
+// path, is the path proxied upstream, so matching against it cannot approve one
+// endpoint and proxy another. Tyk OAS endpoint paths are relative to the listen
+// path by definition, so this only applies to Tyk Classic APIs.
+func fullPathIsProxied(api *APISpec) bool {
+	return !api.IsOAS && !api.Proxy.StripListenPath
 }
 
 // oasOperationMatches reports whether the request targets exactly the OAS
