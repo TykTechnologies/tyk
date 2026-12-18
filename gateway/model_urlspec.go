@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -291,6 +292,6 @@ func (u *URLSpec) matchesMethod(method string) bool {
 
 // matchesPath matches the request path against the internal regex the way
 // the API's endpointMatcher prescribes.
-func (a *URLSpec) matchesPath(reqPath string, api *APISpec) bool {
-	return api.matcher().matchesPath(a, reqPath, api)
+func (a *URLSpec) matchesPath(r *http.Request, reqPath string, api *APISpec) bool {
+	return api.matcher().matchesPath(r, a, reqPath, api)
 }

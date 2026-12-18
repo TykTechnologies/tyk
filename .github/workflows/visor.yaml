@@ -8,6 +8,11 @@ on:
   issue_comment:
     types: [created]
 
+# Give issues and comments independent runs, even when they refer to the same PR.
+concurrency:
+  group: ${{ github.workflow_ref }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   pull-requests: write
@@ -18,7 +23,7 @@ jobs:
   visor:
     runs-on: ubuntu-latest
     steps:
-      - uses: probelabs/visor/prepare@dd42da89ad68ba1a4201728440fcf4588fbafba2 # action-v0.1.202.1
+      - uses: probelabs/visor/prepare@732b86e5c2d1fe9648aaf8f034853602b65eeadf # Visor 0.1.202 + native review diagnostics (732b86e5)
         id: review
         with:
           provider: ${{ vars.VISOR_PROVIDER || 'tyk-bedrock' }}
@@ -28,10 +33,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: probelabs/visor@dd42da89ad68ba1a4201728440fcf4588fbafba2 # action-v0.1.202.1
+          # Include the merge commit's first parent for local diff inspection on PRs.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - uses: probelabs/visor@732b86e5c2d1fe9648aaf8f034853602b65eeadf # Visor 0.1.202 + native review diagnostics (732b86e5)
         if: steps.review.outputs.allowed == 'true'
-        timeout-minutes: 15
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 15 }}
         with:
+          review-concurrency: ${{ github.event_name == 'pull_request' && '4' || '' }}
+          review-trace: ${{ github.event_name == 'pull_request' }}
           review-profile: ${{ steps.review.outputs.profile }}
           app-id: ${{ secrets.PROBE_APP_ID }}
           private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
@@ -43,10 +52,26 @@ jobs:
                 (vars.VISOR_PROVIDER == 'google' && secrets.GOOGLE_API_KEY) ||
                 (vars.VISOR_PROVIDER == 'fireworks' && secrets.FIREWORKS_API_KEY) ||
                 (vars.VISOR_PROVIDER == 'openai' && secrets.VISOR_OPENAI_API_KEY) || '' }}
+          # Use the runner's PR checkout. A separate worktree fetches origin
+          # again and can resolve the default branch instead of the PR.
+          VISOR_WORKSPACE_ENABLED: ${{ github.event_name == 'pull_request' && 'false' || '' }}
           VISOR_MODEL: ${{ steps.review.outputs.profile == 'bedrock-proxy' && 'us.amazon.ergo-1.0' || vars[steps.review.outputs.model_var] || (steps.review.outputs.profile == 'bedrock' && 'us.amazon.ergo-1.0') || '' }}
           VISOR_BEDROCK_PROXY_URL: https://ai-gateway.tyk.technology/llm/stream/amazon-bedrock-ergo
           VISOR_GOOGLE_API_URL: ${{ vars.VISOR_PROVIDER == 'google' && (vars.VISOR_GOOGLE_API_URL || secrets.GOOGLE_API_URL) || '' }}
           VISOR_OPENAI_API_URL: ${{ vars.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_API_URL || '' }}
+          # Include manual reviews on PR comments. Issue conversations keep their defaults.
+          VISOR_REVIEW_THINKING_EFFORT: ${{ (github.event_name == 'pull_request' || github.event.issue.pull_request.url != '') && vars.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_REASONING_EFFORT || '' }}
           AWS_REGION: ${{ vars.VISOR_AWS_REGION || 'us-west-2' }}
           PROBE_MAX_OUTPUT_TOKENS: ${{ vars.VISOR_TOOL_OUTPUT_TOKENS }}
           MAX_RESPONSE_TOKENS: ${{ vars.VISOR_MAX_RESPONSE_TOKENS }}
+
+      # Step outputs can disappear on timeout. Read only the runner-scoped timeline.
+      - name: Attach Visor review timeline
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.review.outputs.allowed == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visor-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/visor-review-${{ github.run_id }}-${{ github.run_attempt }}/review.jsonl
+          retention-days: 3
+          if-no-files-found: warn

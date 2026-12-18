@@ -461,6 +461,15 @@ func (a APIDefinitionLoader) MakeSpec(def *model.MergedAPI, logger *logrus.Entry
 		logger.WithError(err).Error("Could not create OAS router")
 	}
 
+	if httputil.IsMuxTemplate(spec.Proxy.ListenPath) {
+		toolCallSpec := oasSpec
+		toolCallSpec.Servers = openapi3.Servers{{URL: "/"}}
+		spec.oasToolCallRouter, err = gorillamux.NewRouter(&toolCallSpec)
+		if err != nil {
+			logger.WithError(err).Error("Could not create OAS router for MCP tool calls")
+		}
+	}
+
 	return spec, nil
 }
 
@@ -2375,7 +2384,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 	}
 
 	for i := range rxPaths {
-		if !rxPaths[i].matchesPath(r.URL.Path, a) {
+		if !rxPaths[i].matchesPath(r, r.URL.Path, a) {
 			continue
 		}
 
@@ -2395,7 +2404,7 @@ func (a *APISpec) URLAllowedAndIgnored(r *http.Request, rxPaths []URLSpec, white
 
 	// Check if ignored
 	for i := range rxPaths {
-		if !rxPaths[i].matchesPath(r.URL.Path, a) {
+		if !rxPaths[i].matchesPath(r, r.URL.Path, a) {
 			continue
 		}
 
@@ -2544,7 +2553,7 @@ func (a *APISpec) getVersionFromRequest(r *http.Request) string {
 
 		return vName
 	case apidef.URLLocation:
-		uPath := a.StripListenPath(r.URL.Path)
+		uPath := a.stripListenPathFor(r, r.URL.Path)
 		uPath = strings.TrimPrefix(uPath, "/"+a.Slug)
 
 		// First non-empty part of the path is the version ID
@@ -2751,6 +2760,19 @@ func (a *APISpec) StripListenPath(reqPath string) string {
 	return httputil.StripListenPath(a.Proxy.ListenPath, reqPath)
 }
 
+// stripListenPathFor strips the listen path from a path of the request r. A
+// tool call into a source API with a templated listen path carries no listen
+// path (see addSourceListenPath), so nothing is stripped from it. Every listen
+// path strip of a request in the API's chain goes through here. The live
+// listen path is checked, as the loader may resolve it after MakeSpec, and
+// only a templated one, which contains "{", can be marked.
+func (a *APISpec) stripListenPathFor(r *http.Request, reqPath string) string {
+	if strings.Contains(a.Proxy.ListenPath, "{") && mcpToolCallKeepsListenPath(r, a.APIID) {
+		return reqPath
+	}
+	return a.StripListenPath(reqPath)
+}
+
 // isKnownVersion reports whether name is this API's own version or one of its child versions.
 func (a *APISpec) isKnownVersion(name string) bool {
 	_, ok := a.VersionDefinition.Versions[name]
@@ -2792,9 +2814,9 @@ func (a *APISpec) SanitizeProxyPaths(r *http.Request) {
 
 	log.Debug("Stripping proxy listen path: ", a.Proxy.ListenPath)
 
-	r.URL.Path = a.StripListenPath(r.URL.Path)
+	r.URL.Path = a.stripListenPathFor(r, r.URL.Path)
 	if r.URL.RawPath != "" {
-		r.URL.RawPath = a.StripListenPath(r.URL.RawPath)
+		r.URL.RawPath = a.stripListenPathFor(r, r.URL.RawPath)
 	}
 
 	log.Debug("Upstream path is: ", r.URL.Path)
@@ -2829,13 +2851,13 @@ func (a *APISpec) PrepareRequestToLogInPlace(r *http.Request) {
 	}
 }
 
-func (a *APISpec) getRedirectTargetUrl(inputUrl *url.URL) (*url.URL, error) {
+func (a *APISpec) getRedirectTargetUrl(r *http.Request, inputUrl *url.URL) (*url.URL, error) {
 	if inputUrl == nil {
 		return nil, errors.New("input url is nil")
 	}
 
 	cloneUrl := *inputUrl
-	newPath, err := url.JoinPath("/", a.target.Host, a.StripListenPath(cloneUrl.Path))
+	newPath, err := url.JoinPath("/", a.target.Host, a.stripListenPathFor(r, cloneUrl.Path))
 
 	if err != nil {
 		return nil, err

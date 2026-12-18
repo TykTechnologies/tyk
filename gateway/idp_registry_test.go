@@ -2,22 +2,18 @@ package gateway
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v4"
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/header"
-	"github.com/TykTechnologies/tyk/internal/cache"
 	"github.com/TykTechnologies/tyk/rpc"
 	"github.com/TykTechnologies/tyk/test"
 	"github.com/TykTechnologies/tyk/user"
@@ -435,19 +431,6 @@ func TestIdPRegistry_FetchFromDashboard_Forbidden(t *testing.T) {
 	}
 }
 
-// fetchJWKSKey must reject a non-HTTP(S) jwks_uri before building any client or
-// issuing a request — guards against non-HTTP SSRF vectors (file://, gopher://).
-func TestFetchJWKSKey_RejectsNonHTTPScheme(t *testing.T) {
-	spec := &APISpec{APIDefinition: &apidef.APIDefinition{}}
-	k := &JWTMiddleware{BaseMiddleware: &BaseMiddleware{Spec: spec}}
-
-	for _, url := range []string{"file:///etc/passwd", "gopher://127.0.0.1", "ftp://host/jwks"} {
-		if got := k.fetchJWKSKey(url, "kid"); got != nil {
-			t.Errorf("non-HTTP scheme %q must be rejected, got %v", url, got)
-		}
-	}
-}
-
 // doRefresh fetches and rebuilds end-to-end (RPC mode via injected loader).
 func TestIdPRegistry_DoRefresh(t *testing.T) {
 	gw := &Gateway{apisByID: map[string]*APISpec{"api-a": specInOrg("org-1")}}
@@ -842,42 +825,13 @@ func TestUnverifiedIssuerHint(t *testing.T) {
 	}
 }
 
-func TestKeyFromJWKSet(t *testing.T) {
-	if got := keyFromJWKSet(nil, "kid"); got != nil {
-		t.Errorf("nil set must return nil, got %v", got)
-	}
-	if got := keyFromJWKSet(&jose.JSONWebKeySet{}, "kid"); got != nil {
-		t.Errorf("set without kid must return nil, got %v", got)
-	}
-}
-
-func TestCachedJWKSet(t *testing.T) {
-	k := newTestJWTMiddleware("api-a")
-	jwkCache := k.loadOrCreateJWKCache()
-
-	if got := cachedJWKSet(jwkCache, "https://miss"); got != nil {
-		t.Errorf("cache miss must return nil, got %v", got)
-	}
-
-	set := &jose.JSONWebKeySet{}
-	jwkCache.Set("https://hit", set, cache.DefaultExpiration)
-	if got := cachedJWKSet(jwkCache, "https://hit"); got != set {
-		t.Errorf("cache hit must return the set, got %v", got)
-	}
-
-	jwkCache.Set("https://wrong", 1234, cache.DefaultExpiration)
-	if got := cachedJWKSet(jwkCache, "https://wrong"); got != nil {
-		t.Errorf("unexpected cache value type must return nil, got %v", got)
-	}
-}
-
 func TestSecretFromIdPRegistry_EarlyReturns(t *testing.T) {
 	tok := &jwt.Token{Header: map[string]interface{}{KID: "kid-1"}, Claims: jwt.MapClaims{ISS: "https://i1"}}
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 
 	// Gw nil.
 	kNoGw := &JWTMiddleware{BaseMiddleware: &BaseMiddleware{Spec: &APISpec{APIDefinition: &apidef.APIDefinition{}}}}
-	if got := kNoGw.secretFromIdPRegistry(r, tok); got != nil {
+	if got := kNoGw.secretFromIdPRegistry(r, tok, false); got != nil {
 		t.Errorf("nil Gw must return nil, got %v", got)
 	}
 
@@ -885,13 +839,13 @@ func TestSecretFromIdPRegistry_EarlyReturns(t *testing.T) {
 	gw := &Gateway{}
 	gw.SetConfig(config.Config{})
 	kNoReg := &JWTMiddleware{BaseMiddleware: &BaseMiddleware{Spec: &APISpec{APIDefinition: &apidef.APIDefinition{}}, Gw: gw}}
-	if got := kNoReg.secretFromIdPRegistry(r, tok); got != nil {
+	if got := kNoReg.secretFromIdPRegistry(r, tok, false); got != nil {
 		t.Errorf("nil registry must return nil, got %v", got)
 	}
 
 	// Registry present but no bindings for this API.
 	k := newTestJWTMiddleware("api-a")
-	if got := k.secretFromIdPRegistry(r, tok); got != nil {
+	if got := k.secretFromIdPRegistry(r, tok, false); got != nil {
 		t.Errorf("no bindings must return nil, got %v", got)
 	}
 
@@ -907,12 +861,12 @@ func TestSecretFromIdPRegistry_EarlyReturns(t *testing.T) {
 	}
 
 	noKid := &jwt.Token{Header: map[string]interface{}{}, Claims: jwt.MapClaims{ISS: "https://i1"}}
-	if got := k.secretFromIdPRegistry(r, noKid); got != nil {
+	if got := k.secretFromIdPRegistry(r, noKid, false); got != nil {
 		t.Errorf("missing kid must return nil, got %v", got)
 	}
 
 	noIss := &jwt.Token{Header: map[string]interface{}{KID: "kid-1"}, Claims: jwt.MapClaims{}}
-	if got := k.secretFromIdPRegistry(r, noIss); got != nil {
+	if got := k.secretFromIdPRegistry(r, noIss, false); got != nil {
 		t.Errorf("missing iss must return nil, got %v", got)
 	}
 	if ctxGetMatchedBinding(r) != nil {
@@ -923,19 +877,14 @@ func TestSecretFromIdPRegistry_EarlyReturns(t *testing.T) {
 // keyForBinding skips a binding before any JWKS fetch unless Organisation and
 // issuer both match exactly; empty values never match.
 func TestKeyForBinding_SkipBranches(t *testing.T) {
-	k := newTestJWTMiddleware("api-a")
-	set := &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: []byte("secret"), KeyID: "kid"}}}
-	k.loadOrCreateJWKCache().Set("https://i1/jwks", set, cache.DefaultExpiration)
-
-	valid := Binding{OrgID: "org-1", IdPID: "idp-1", Issuer: "https://real", JWKSURI: "https://i1/jwks"}
-	if got := k.keyForBinding(valid, "https://real", "kid", false); got == nil {
-		t.Fatal("matching Organisation and issuer must resolve the key")
-	}
-
-	foreign, noOrg, noIssuer := valid, valid, valid
+	ctx := context.Background()
+	valid := Binding{OrgID: "org-1", IdPID: "idp-1", Issuer: "https://real", JWKSURI: "https://i1/jwks",
+		jwks: seededJWKSEntry("https://i1/jwks", "kid")}
+	foreign, noOrg, noIssuer, noJWKS := valid, valid, valid, valid
 	foreign.OrgID = "org-2"
 	noOrg.OrgID = ""
 	noIssuer.Issuer = ""
+	noJWKS.jwks = nil
 
 	cases := []struct {
 		name    string
@@ -948,16 +897,26 @@ func TestKeyForBinding_SkipBranches(t *testing.T) {
 		{"IdP without issuer, token with one", noIssuer, "https://real"},
 		{"foreign Organisation", foreign, "https://real"},
 		{"binding without Organisation", noOrg, "https://real"},
-	}
-	for _, tc := range cases {
-		if got := k.keyForBinding(tc.binding, tc.iss, "kid", false); got != nil {
-			t.Errorf("%s: must return nil, got %v", tc.name, got)
-		}
+		{"record without a usable jwks_uri", noJWKS, "https://real"},
 	}
 
-	k.Spec.OrgID = ""
-	if got := k.keyForBinding(noOrg, "https://real", "kid", false); got != nil {
-		t.Errorf("empty Organisation on both sides must not match, got %v", got)
+	// The key is cached in every case: the checks must hold for the cached-key
+	// probe exactly as for the normal lookup.
+	for _, cachedOnly := range []bool{false, true} {
+		k := newTestJWTMiddleware("api-a")
+		if got := k.keyForBinding(ctx, valid, "https://real", "kid", false, cachedOnly); got == nil {
+			t.Fatalf("cachedOnly=%v: matching Organisation and issuer must resolve the key", cachedOnly)
+		}
+		for _, tc := range cases {
+			if got := k.keyForBinding(ctx, tc.binding, tc.iss, "kid", false, cachedOnly); got != nil {
+				t.Errorf("cachedOnly=%v: %s: must return nil, got %v", cachedOnly, tc.name, got)
+			}
+		}
+
+		k.Spec.OrgID = ""
+		if got := k.keyForBinding(ctx, noOrg, "https://real", "kid", false, cachedOnly); got != nil {
+			t.Errorf("cachedOnly=%v: empty Organisation on both sides must not match, got %v", cachedOnly, got)
+		}
 	}
 }
 
@@ -987,23 +946,6 @@ func TestIdPRegistry_FetchFromDashboard_Non200(t *testing.T) {
 	r := newIdPRegistry(gw)
 	if _, err := r.fetchFromDashboard(); err == nil {
 		t.Fatal("expected error on non-200 dashboard response")
-	}
-}
-
-func TestFetchJWKSKey_CacheHit(t *testing.T) {
-	k := newTestJWTMiddleware("api-a")
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	set := &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
-		{Key: &priv.PublicKey, KeyID: "kid-1", Algorithm: "RS256", Use: "sig"},
-	}}
-	k.loadOrCreateJWKCache().Set("https://jwks", set, cache.DefaultExpiration)
-
-	// Cache hit: returns the key without any network fetch.
-	if k.fetchJWKSKey("https://jwks", "kid-1") == nil {
-		t.Fatal("cache hit should return the key")
 	}
 }
 
@@ -1054,22 +996,13 @@ func TestIdPRegistry_Refresh_DebouncedRebuild(t *testing.T) {
 	}
 }
 
-// fetchJWKSKey returns nil when every fetch path fails (factory client, plain
-// client, and the x5c legacy fallback) — covers the error + legacy branches.
-func TestFetchJWKSKey_FetchError(t *testing.T) {
-	k := newTestJWTMiddleware("api-a")
-	if got := k.fetchJWKSKey("http://127.0.0.1:1/jwks", "kid-1"); got != nil {
-		t.Errorf("unreachable JWKS must return nil, got %v", got)
-	}
-}
-
 // The client-IdP registry is backed up to Redis on RPC sync and restored from
 // that backup in emergency mode, mirroring API/policy recovery.
 func TestIdPRegistry_RPCBackup(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()
 
-	const payload = `[{"client_idp_id":"idp-1","issuer":"https://i1",` +
+	const payload = `[{"client_idp_id":"idp-1","issuer":"https://i1","jwks_cache_timeout":"2m30s",` +
 		`"api_mappings":{"api-a":{"scope_to_policy":{"read":"pol-read"}}}}]`
 
 	t.Run("save then load round-trips", func(t *testing.T) {
@@ -1085,6 +1018,9 @@ func TestIdPRegistry_RPCBackup(t *testing.T) {
 		}
 		if idps[0].APIMappings["api-a"].ScopeToPolicy["read"] != "pol-read" {
 			t.Errorf("mappings lost in backup: %#v", idps[0].APIMappings)
+		}
+		if idps[0].JWKSCacheTimeout != "2m30s" {
+			t.Errorf("jwks_cache_timeout lost in backup: %q", idps[0].JWKSCacheTimeout)
 		}
 	})
 
