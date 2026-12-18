@@ -23,7 +23,7 @@ jobs:
   visor:
     runs-on: ubuntu-latest
     steps:
-      - uses: probelabs/visor/prepare@732b86e5c2d1fe9648aaf8f034853602b65eeadf # Visor 0.1.202 + native review diagnostics (732b86e5)
+      - uses: probelabs/visor/prepare@ccf880d09fdef5bd5f20d43265bede9bca6ce1aa # action-v0.1.202.5
         id: review
         with:
           provider: ${{ vars.VISOR_PROVIDER || 'tyk-bedrock' }}
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
           # Include the merge commit's first parent for local diff inspection on PRs.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
-      - uses: probelabs/visor@732b86e5c2d1fe9648aaf8f034853602b65eeadf # Visor 0.1.202 + native review diagnostics (732b86e5)
+      - uses: probelabs/visor@ccf880d09fdef5bd5f20d43265bede9bca6ce1aa # action-v0.1.202.5
         if: steps.review.outputs.allowed == 'true'
         timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 15 }}
         with:
@@ -61,6 +61,7 @@ jobs:
           VISOR_OPENAI_API_URL: ${{ vars.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_API_URL || '' }}
           # Include manual reviews on PR comments. Issue conversations keep their defaults.
           VISOR_REVIEW_THINKING_EFFORT: ${{ (github.event_name == 'pull_request' || github.event.issue.pull_request.url != '') && vars.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_REASONING_EFFORT || '' }}
+          VISOR_REVIEW_SERVICE_TIER: ${{ (github.event_name == 'pull_request' || github.event.issue.pull_request.url != '') && vars.VISOR_PROVIDER == 'openai' && vars.VISOR_OPENAI_SERVICE_TIER || '' }}
           AWS_REGION: ${{ vars.VISOR_AWS_REGION || 'us-west-2' }}
           PROBE_MAX_OUTPUT_TOKENS: ${{ vars.VISOR_TOOL_OUTPUT_TOKENS }}
           MAX_RESPONSE_TOKENS: ${{ vars.VISOR_MAX_RESPONSE_TOKENS }}
