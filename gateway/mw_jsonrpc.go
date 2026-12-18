@@ -110,11 +110,13 @@ func (m *JSONRPCMiddleware) readAndParseJSONRPC(w http.ResponseWriter, r *http.R
 		m.writeJSONRPCError(w, r, nil, mcp.JSONRPCParseError, mcp.ErrMsgParseError, nil)
 		return nil, nil, err
 	}
-	// Restore body for upstream
-	r.Body = struct {
+	// Restore body for upstream. Use the rewinding nopCloserBuffer (as REST APIs
+	// do) so that a later full read, e.g. an AuthFailed event encoding the
+	// request in an OR auth chain, does not leave the upstream with an empty body.
+	r.Body, _ = newNopCloserBuffer(struct {
 		io.Reader
 		io.Closer
-	}{Reader: bytes.NewReader(body), Closer: r.Body}
+	}{Reader: bytes.NewReader(body), Closer: r.Body})
 	if len(body) > mcpIngressReadLimit {
 		httpctx.SetMCPProtocolContext(r, mcp.NewProtocolContext(
 			r.Header.Get(mcp.HeaderProtocolVersion), r.Header.Get(mcp.HeaderSessionID), nil, body,
@@ -341,7 +343,7 @@ func (m *JSONRPCMiddleware) writeMCPTraceContext(r *http.Request, body []byte) {
 	if !changed {
 		return
 	}
-	r.Body = io.NopCloser(bytes.NewReader(out))
+	r.Body, _ = newNopCloserBuffer(io.NopCloser(bytes.NewReader(out)))
 	r.ContentLength = int64(len(out))
 	r.Header.Set(httpHeaderContentLength, strconv.Itoa(len(out)))
 }
