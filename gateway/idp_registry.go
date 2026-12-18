@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -33,6 +34,9 @@ type IdP struct {
 	// the conventional "scope" claim. Mirrors the dashboard's model.ClientIdP.
 	ScopeClaimName string                  `json:"scope_claim_name"`
 	APIMappings    map[string]ScopeMapping `json:"api_mappings"`
+	// JWKSCacheTimeout is how long the record's JWKS is cached, as a duration
+	// string ("2m30s"). Empty selects the gateway default (jwks.cache.timeout).
+	JWKSCacheTimeout string `json:"jwks_cache_timeout"`
 }
 
 // ScopeMapping is the value type of IdP.APIMappings; the map key is the api_id.
@@ -62,6 +66,9 @@ type Binding struct {
 	IdPID   string
 	Issuer  string
 	JWKSURI string
+	// jwks is the cached key set of the record this binding was built from,
+	// shared by all of that record's bindings; nil without a usable jwks_uri.
+	jwks *jwksEntry
 	// ScopeClaimName is denormalised from the bound IdP at rebuild time so the
 	// JWT hot path resolves the scope claim without a second registry lookup.
 	ScopeClaimName string
@@ -86,6 +93,13 @@ type IdPRegistry struct {
 	mu            sync.RWMutex // OWN mutex — never apisMu
 	idps          map[idpKey]IdP
 	bindingsByAPI map[string][]Binding // only index the JWT path reads
+	// jwksByIdP holds one cached key set per bound record. Keyed like idps, so
+	// records of two Organisations sharing a client_idp_id never share keys.
+	jwksByIdP map[idpKey]*jwksEntry
+	jwks      *jwksFetcher
+	// bound mirrors len(bindingsByAPI) > 0, so gateways without registry
+	// bindings skip the lock on the cached-key probe.
+	bound atomic.Bool
 
 	warnedMu sync.Mutex
 	// warnedMissingIssuer limits the accepted-without-issuer warning to once
@@ -104,6 +118,8 @@ func newIdPRegistry(gw *Gateway) *IdPRegistry {
 		gw:            gw,
 		idps:          map[idpKey]IdP{},
 		bindingsByAPI: map[string][]Binding{},
+		jwksByIdP:     map[idpKey]*jwksEntry{},
+		jwks:          newJWKSFetcher(gw),
 		rpcLoaderFn:   func() RPCDataLoader { return &RPCStorageHandler{Gw: gw} },
 	}
 }
@@ -146,7 +162,12 @@ func (r *IdPRegistry) allowMissingIssuer() bool {
 //     surviving mappings are omitted). The feed is not trusted to have done
 //     this: a multi-Org gateway legitimately receives every Organisation's
 //     records.
-//  3. Swap both maps under r.mu.Lock() — mirrors loadApps swapping apisByID.
+//  3. Each bound record gets one JWKS cache entry, carried over from the
+//     previous snapshot while its JWKS URI and TTL are unchanged. Entries of
+//     records that are gone, or no longer bound, are dropped with the old map.
+//  4. Swap the maps under r.mu.Lock() — mirrors loadApps swapping apisByID.
+//
+// Callers serialise rebuilds (doRefresh holds refreshMu).
 func (r *IdPRegistry) rebuild(idps []IdP) {
 	r.gw.apisMu.RLock()
 	loaded := make(map[string]string, len(r.gw.apisByID))
@@ -163,6 +184,12 @@ func (r *IdPRegistry) rebuild(idps []IdP) {
 
 	byKey := make(map[idpKey]IdP, len(idps))
 	bindingsByAPI := make(map[string][]Binding, len(loaded))
+	jwksByIdP := make(map[idpKey]*jwksEntry, len(idps))
+
+	gwDefault := r.jwksDefaultTTL()
+	r.mu.RLock()
+	prevJWKS := r.jwksByIdP
+	r.mu.RUnlock()
 
 	for _, idp := range idps {
 		if reason := idp.unusableReason(allowMissingIssuer); reason != "" {
@@ -175,7 +202,10 @@ func (r *IdPRegistry) rebuild(idps []IdP) {
 			continue
 		}
 
-		var indexed bool
+		var (
+			indexed bool
+			entry   *jwksEntry
+		)
 		for apiID, sm := range idp.APIMappings {
 			apiOrgID, ok := loaded[apiID]
 			if !ok {
@@ -187,11 +217,15 @@ func (r *IdPRegistry) rebuild(idps []IdP) {
 				idpSkipLog(idp, apiID).Warn("Ignoring client IdP mapping: API is not owned by the IdP's Organisation")
 				continue
 			}
+			if !indexed { // on first binding, so unbound records hold no entry
+				entry = r.jwksEntryFor(idp, prevJWKS[key], gwDefault)
+			}
 			bindingsByAPI[apiID] = append(bindingsByAPI[apiID], Binding{
 				OrgID:          idp.OrgID,
 				IdPID:          idp.ID,
 				Issuer:         idp.Issuer,
 				JWKSURI:        idp.JWKSURI,
+				jwks:           entry,
 				ScopeToPolicy:  sm.ScopeToPolicy,
 				ScopeClaimName: idp.ScopeClaimName,
 			})
@@ -199,16 +233,30 @@ func (r *IdPRegistry) rebuild(idps []IdP) {
 		}
 		if indexed {
 			byKey[key] = idp
+			if entry != nil {
+				jwksByIdP[key] = entry
+			}
 		}
 	}
 
 	r.mu.Lock()
-	r.idps, r.bindingsByAPI = byKey, bindingsByAPI
+	r.idps, r.bindingsByAPI, r.jwksByIdP = byKey, bindingsByAPI, jwksByIdP
+	r.bound.Store(len(bindingsByAPI) > 0)
 	r.mu.Unlock()
 
 	r.warnedMu.Lock()
 	r.warnedMissingIssuer = nil
 	r.warnedMu.Unlock()
+}
+
+// jwksDefaultTTL is the gateway-level JWKS cache timeout; the built-in default
+// while the gateway has no config loaded.
+func (r *IdPRegistry) jwksDefaultTTL() time.Duration {
+	conf, ok := r.gw.config.Load().(config.Config)
+	if !ok {
+		return jwksDefaultTTL(config.Config{})
+	}
+	return jwksDefaultTTL(conf)
 }
 
 // warnMissingIssuerAccepted logs, once per binding per rebuild, that a request

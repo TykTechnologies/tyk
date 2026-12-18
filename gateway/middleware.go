@@ -747,6 +747,13 @@ func (t *BaseMiddleware) checkSessionAndIdentityForValidKey(originalKey string, 
 		return session, true
 	}
 
+	// The API's auth manager usually reads the same Redis keys as the global
+	// session manager, so asking it would repeat the miss above.
+	if sameSessionLookup(t.Spec.AuthManager, t.Gw.GlobalSessionManager) {
+		session.KeyID = key
+		return session, false
+	}
+
 	if _, ok := t.Spec.AuthManager.Store().(*RPCStorageHandler); ok && rpc.IsEmergencyMode() {
 		session.KeyID = key
 		return session.Clone(), false
@@ -758,6 +765,12 @@ func (t *BaseMiddleware) checkSessionAndIdentityForValidKey(originalKey string, 
 	session, found = t.Spec.AuthManager.SessionDetail(t.Spec.OrgID, key, false)
 	if found {
 		key = session.KeyID
+		if t.Spec.GlobalConfig.HashKeys {
+			// Hash the same way as the local session store path above, so that the
+			// raw key never ends up in session.keyHash (used for OTel span attributes,
+			// rate limiter keys and the in-memory session cache).
+			keyHash = storage.HashStr(session.KeyID)
+		}
 		session := session.Clone()
 		session.SetKeyHash(keyHash)
 		// If not in Session, and got it from AuthHandler, create a session with a new TTL
@@ -798,6 +811,40 @@ func (t *BaseMiddleware) checkSessionAndIdentityForValidKey(originalKey string, 
 	session.KeyID = key
 
 	return session, false
+}
+
+// sameSessionLookup reports whether SessionDetail on both managers reads the
+// same keys from the same Redis, so that a miss on one is a miss on the other.
+// It holds only for two DefaultSessionManagers of one gateway, which derive the
+// candidate keys (key hashing, hash function fallbacks) from the same config,
+// on Redis stores with the same connection, prefix and hashing. Any other
+// manager or store (RPC, LDAP, a custom one) is looked up as before.
+func sameSessionLookup(a, b SessionHandler) bool {
+	ma, okA := a.(*DefaultSessionManager)
+	mb, okB := b.(*DefaultSessionManager)
+	if !okA || !okB || ma.Gw != mb.Gw {
+		return false
+	}
+	return sameKeyStore(ma.store, mb.store)
+}
+
+// sameKeyStore reports whether two handlers read the same keys from the same
+// Redis. A reload builds a new store for the global session manager while
+// unchanged APIs keep the one they were loaded with, so pointer identity alone
+// misses most matches.
+func sameKeyStore(a, b storage.Handler) bool {
+	if a == b {
+		return true
+	}
+	ra, okA := a.(*storage.RedisCluster)
+	rb, okB := b.(*storage.RedisCluster)
+	return okA && okB && ra != nil && rb != nil &&
+		ra.ConnectionHandler == rb.ConnectionHandler &&
+		ra.RedisController == rb.RedisController &&
+		ra.KeyPrefix == rb.KeyPrefix &&
+		ra.HashKeys == rb.HashKeys &&
+		ra.IsCache == rb.IsCache &&
+		ra.IsAnalytics == rb.IsAnalytics
 }
 
 // FireEvent is added to the BaseMiddleware object so it is available across the entire stack
