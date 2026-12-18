@@ -1,6 +1,7 @@
 package rate
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
@@ -129,6 +130,30 @@ func (d *Smoothing) Do(r *http.Request, session *apidef.RateLimitSmoothing, key 
 	}
 
 	// return previous allowance (no smoothing performed)
+	return allowance, nil
+}
+
+// Current returns the allowance in effect for key, without changing it. If no
+// allowance is stored yet, it returns the one Do would create: the threshold.
+//
+// It lets the caller decide on a request before the sliding log is written,
+// which is needed with spike arrest off: Do still has to run afterwards with
+// the window count, so the allowance keeps moving up and down.
+func (d *Smoothing) Current(ctx context.Context, session *apidef.RateLimitSmoothing, key string) (*Allowance, error) {
+	if !session.Valid() {
+		return nil, fmt.Errorf("smoothing invalid: %w", session.Err())
+	}
+
+	allowance, err := d.allowanceStore.Get(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("smoothing: getting allowance: %w", err)
+	}
+
+	if allowance.Delay == 0 {
+		allowance = NewAllowance(session.Delay)
+		allowance.Current = session.Threshold
+	}
+
 	return allowance, nil
 }
 
