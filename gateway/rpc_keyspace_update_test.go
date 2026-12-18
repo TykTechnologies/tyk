@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/TykTechnologies/gorpc"
+	temporalmodel "github.com/TykTechnologies/storage/temporal/model"
 
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/rpc"
@@ -90,13 +93,14 @@ type keyspaceTest struct {
 }
 
 // newKeyspaceTest starts a gateway with the synchroniser and the RPC cache enabled
-// and connects its RPC client to a mock MDCB.
+// and connects its RPC client to a mock MDCB. opts can change that configuration,
+// e.g. withSynchroniser(false).
 //
 // The gateway is started in local mode and the RPC client is connected afterwards:
 // the RPC client always starts in emergency mode and leaving it queues a reload,
 // which blocks while StartTest is still logging in synchronously because the
 // reload loop isn't running yet.
-func newKeyspaceTest(t *testing.T, hashKeys bool) *keyspaceTest {
+func newKeyspaceTest(t *testing.T, hashKeys bool, opts ...func(*config.Config)) *keyspaceTest {
 	t.Helper()
 
 	prevSyncLogin := rpc.UseSyncLoginRPC
@@ -104,11 +108,11 @@ func newKeyspaceTest(t *testing.T, hashKeys bool) *keyspaceTest {
 
 	master := &keyspaceMaster{keys: map[string]string{}}
 	dispatcher := gorpc.NewDispatcher()
-	dispatcher.AddFunc("Login", func(_, userKey string) bool {
+	dispatcher.AddFunc("Login", func(_, _ string) bool {
 		return true
 	})
 	dispatcher.AddFunc("GetKey", master.getKey)
-	dispatcher.AddFunc("GetKeySpaceUpdate", func(_, orgID string) ([]string, error) {
+	dispatcher.AddFunc("GetKeySpaceUpdate", func(_, _ string) ([]string, error) {
 		return nil, nil
 	})
 
@@ -123,6 +127,9 @@ func newKeyspaceTest(t *testing.T, hashKeys bool) *keyspaceTest {
 		globalConf.SlaveOptions.EnableRPCCache = true
 		globalConf.SlaveOptions.SynchroniserEnabled = true
 		globalConf.HashKeys = hashKeys
+		for _, opt := range opts {
+			opt(globalConf)
+		}
 	})
 
 	spy := &spySessionManager{SessionHandler: ts.Gw.GlobalSessionManager}
@@ -158,6 +165,12 @@ func newKeyspaceTest(t *testing.T, hashKeys bool) *keyspaceTest {
 		spy:      spy,
 		listener: listener,
 		hashKeys: hashKeys,
+	}
+}
+
+func withSynchroniser(enabled bool) func(*config.Config) {
+	return func(globalConf *config.Config) {
+		globalConf.SlaveOptions.SynchroniserEnabled = enabled
 	}
 }
 
@@ -295,30 +308,23 @@ func TestProcessKeySpaceChanges_NewKeyIsCreated(t *testing.T) {
 }
 
 // A value cached by the RPC layer may predate the change being processed and must
-// not be written to the data plane Redis.
+// not be written over a key stored locally. Keys that aren't stored locally go
+// through the delete-and-recreate path, whose use of the RPC cache is unchanged.
 func TestProcessKeySpaceChanges_StaleRPCCacheIsNotUsed(t *testing.T) {
 	forEachHashKeys(t, func(t *testing.T, hashKeys bool) {
-		for _, storedLocally := range []bool{true, false} {
-			t.Run(fmt.Sprintf("stored locally=%v", storedLocally), func(t *testing.T) {
-				k := newKeyspaceTest(t, hashKeys)
+		k := newKeyspaceTest(t, hashKeys)
 
-				var local *user.SessionState
-				if storedLocally {
-					local = keyspaceSession("old")
-				}
-				event, keyHash := k.newKey(t, "cached-"+fmt.Sprint(storedLocally), local)
+		event, keyHash := k.newKey(t, "cached", keyspaceSession("old"))
 
-				k.ts.Gw.RPCGlobalCache.Set("apikey-"+keyHash, jsonMarshalString(keyspaceSession("stale")), -1)
-				t.Cleanup(func() { k.ts.Gw.RPCGlobalCache.Delete("apikey-" + keyHash) })
-				k.master.set("apikey-"+keyHash, keyspaceSession("new"))
+		k.ts.Gw.RPCGlobalCache.Set("apikey-"+keyHash, jsonMarshalString(keyspaceSession("stale")), -1)
+		t.Cleanup(func() { k.ts.Gw.RPCGlobalCache.Delete("apikey-" + keyHash) })
+		k.master.set("apikey-"+keyHash, keyspaceSession("new"))
 
-				k.process(event)
+		k.process(event)
 
-				session, found := k.localSession(t, keyHash)
-				require.True(t, found)
-				assert.Equal(t, []string{"new"}, session.Tags)
-			})
-		}
+		session, found := k.localSession(t, keyHash)
+		require.True(t, found)
+		assert.Equal(t, []string{"new"}, session.Tags)
 	})
 }
 
@@ -449,6 +455,294 @@ func TestProcessKeySpaceChanges_ResyncOfSyncedGroupWritesNothing(t *testing.T) {
 		assert.Zero(t, k.spy.removed.Load(), "no key may be removed")
 		assert.Zero(t, k.spy.updated.Load(), "no key may be written")
 		assert.Equal(t, len(events), k.master.getCount(), "each key is checked once")
+	})
+}
+
+// The RPC cache entry of a key is dropped only once MDCB has answered for it. When
+// MDCB can't be reached or times out, the key goes through the delete-and-recreate
+// path, which must still be able to restore it from the RPC cache as before.
+//
+// fetchKeyFromMaster is called directly: storing a key publishes a cache flush
+// notification that the gateway handles asynchronously, which would race with the
+// cache entry set by the test.
+func TestFetchKeyFromMaster_RPCCache(t *testing.T) {
+	const cached = "cached-session"
+
+	setup := func(t *testing.T, name string) (*keyspaceTest, string) {
+		t.Helper()
+		k := newKeyspaceTest(t, true)
+		keyName := "apikey-" + name
+		k.ts.Gw.RPCGlobalCache.Set(keyName, cached, -1)
+		t.Cleanup(func() { k.ts.Gw.RPCGlobalCache.Delete(keyName) })
+		return k, keyName
+	}
+
+	cachedValue := func(k *keyspaceTest, keyName string) any {
+		value, _ := k.ts.Gw.RPCGlobalCache.Get(keyName)
+		return value
+	}
+
+	t.Run("emergency mode keeps the cache", func(t *testing.T) {
+		k, keyName := setup(t, "emergency")
+		rpc.SetEmergencyMode(t, true)
+		t.Cleanup(func() { rpc.SetEmergencyMode(t, false) })
+
+		_, state := k.listener.fetchKeyFromMaster(keyName)
+
+		assert.Equal(t, masterKeyUnavailable, state)
+		assert.Equal(t, cached, cachedValue(k, keyName))
+	})
+
+	t.Run("timeout keeps the cache", func(t *testing.T) {
+		k, keyName := setup(t, "timeout")
+		k.master.set(keyName, keyspaceSession("new"))
+		k.slowMaster(t, 1)
+
+		_, state := k.listener.fetchKeyFromMaster(keyName)
+
+		assert.Equal(t, masterKeyTimeout, state)
+		assert.Equal(t, cached, cachedValue(k, keyName))
+	})
+
+	t.Run("found drops the cache", func(t *testing.T) {
+		k, keyName := setup(t, "found")
+		k.master.set(keyName, keyspaceSession("new"))
+
+		_, state := k.listener.fetchKeyFromMaster(keyName)
+
+		assert.Equal(t, masterKeyFound, state)
+		assert.Nil(t, cachedValue(k, keyName))
+	})
+
+	t.Run("not found drops the cache", func(t *testing.T) {
+		k, keyName := setup(t, "not-found")
+
+		_, state := k.listener.fetchKeyFromMaster(keyName)
+
+		assert.Equal(t, masterKeyNotFound, state)
+		assert.Nil(t, cachedValue(k, keyName))
+	})
+}
+
+// Without the synchroniser a key that isn't stored locally is not pulled from the
+// control plane, as before.
+func TestProcessKeySpaceChanges_SynchroniserDisabled_AbsentKeyIsNotPulled(t *testing.T) {
+	forEachHashKeys(t, func(t *testing.T, hashKeys bool) {
+		k := newKeyspaceTest(t, hashKeys, withSynchroniser(false))
+
+		event, keyHash := k.newKey(t, "absent", nil)
+		k.master.set("apikey-"+keyHash, keyspaceSession("a"))
+
+		k.process(event)
+
+		_, found := k.localSession(t, keyHash)
+		assert.False(t, found, "key must not be pulled without the synchroniser")
+		assert.Zero(t, k.master.getCount(), "MDCB must not be asked for the key")
+		assert.Zero(t, k.spy.updated.Load())
+	})
+}
+
+// Without the synchroniser a key stored locally is still refreshed, now in place.
+func TestProcessKeySpaceChanges_SynchroniserDisabled_ChangedKeyIsUpdatedInPlace(t *testing.T) {
+	forEachHashKeys(t, func(t *testing.T, hashKeys bool) {
+		k := newKeyspaceTest(t, hashKeys, withSynchroniser(false))
+
+		event, keyHash := k.newKey(t, "changed", keyspaceSession("old"))
+		k.master.set("apikey-"+keyHash, keyspaceSession("new"))
+
+		k.process(event)
+
+		assert.Zero(t, k.spy.removed.Load(), "key must not be removed")
+		assert.Equal(t, int32(1), k.spy.updated.Load())
+
+		session, found := k.localSession(t, keyHash)
+		require.True(t, found)
+		assert.Equal(t, []string{"new"}, session.Tags)
+	})
+}
+
+// A quota reset keeps going through the delete-and-recreate path, even when the key
+// didn't change: the session is removed and the quota counter cleared.
+func TestProcessKeySpaceChanges_ResetQuotaUsesDeleteAndRecreate(t *testing.T) {
+	forEachHashKeys(t, func(t *testing.T, hashKeys bool) {
+		k := newKeyspaceTest(t, hashKeys)
+
+		event, keyHash := k.newKey(t, "reset-quota", keyspaceSession("a"))
+		k.master.set("apikey-"+keyHash, keyspaceSession("a"))
+
+		store := k.spy.SessionHandler.Store()
+		quotaKey := QuotaKeyPrefix + keyHash
+		require.NoError(t, store.SetRawKey(quotaKey, "3", 0))
+		t.Cleanup(func() { store.DeleteRawKey(quotaKey) })
+
+		resetEvent := strings.Split(event, ":")[0] + ":" + ResetQuota
+		k.process(resetEvent, event)
+
+		assert.NotZero(t, k.spy.removed.Load(), "quota reset must remove the session")
+		_, err := store.GetRawKey(quotaKey)
+		assert.Error(t, err, "quota counter must be cleared")
+
+		session, found := k.localSession(t, keyHash)
+		require.True(t, found, "key must be recreated from the control plane")
+		assert.Equal(t, []string{"a"}, session.Tags)
+	})
+}
+
+// keyspaceNotifications receives the KeySpaceUpdateNotification payloads published
+// on the gateway notification channel.
+type keyspaceNotifications struct {
+	received chan string
+}
+
+func (k *keyspaceTest) captureNotifications(t *testing.T) *keyspaceNotifications {
+	t.Helper()
+
+	c := &keyspaceNotifications{received: make(chan string, 100)}
+
+	store := storage.RedisCluster{ConnectionHandler: k.ts.Gw.StorageConnectionHandler}
+	store.Connect()
+
+	ctx, cancel := context.WithCancel(k.ts.Gw.ctx)
+	subscribed := make(chan struct{})
+	done := make(chan struct{})
+	var once sync.Once
+
+	go func() {
+		defer close(done)
+		_ = store.StartPubSubHandler(ctx, RedisPubSubChannel, func(v interface{}) {
+			msg, ok := v.(temporalmodel.Message)
+			if !ok {
+				return
+			}
+
+			switch msg.Type() {
+			case temporalmodel.MessageTypeSubscription:
+				once.Do(func() { close(subscribed) })
+			case temporalmodel.MessageTypeMessage:
+				payload, err := msg.Payload()
+				if err != nil {
+					return
+				}
+				n := Notification{}
+				if json.Unmarshal([]byte(payload), &n) != nil || n.Command != KeySpaceUpdateNotification {
+					return
+				}
+				c.received <- n.Payload
+			}
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	select {
+	case <-subscribed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("couldn't subscribe to the notification channel")
+	}
+
+	return c
+}
+
+// published returns the payloads published so far. It publishes a marker and waits
+// for it, so a notification that wasn't sent isn't mistaken for a late one.
+func (c *keyspaceNotifications) published(t *testing.T, gw *Gateway) []string {
+	t.Helper()
+
+	marker := fmt.Sprintf("keyspace-test-marker-%d", time.Now().UnixNano())
+	gw.MainNotifier.Notify(Notification{Command: KeySpaceUpdateNotification, Payload: marker, Gw: gw})
+
+	var payloads []string
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case payload := <-c.received:
+			if payload == marker {
+				return payloads
+			}
+			payloads = append(payloads, payload)
+		case <-timeout:
+			t.Fatal("marker notification not received")
+			return nil
+		}
+	}
+}
+
+// notifiedKeys returns the keys named by the notification payloads, without the
+// event suffix (e.g. ":hashed").
+func notifiedKeys(payloads []string) []string {
+	var keys []string
+	for _, payload := range payloads {
+		for _, event := range strings.Split(payload, ",") {
+			keys = append(keys, strings.Split(event, ":")[0])
+		}
+	}
+	return keys
+}
+
+// TT-15569: other gateways are told to flush only the keys that changed, not the
+// unchanged ones nor the ones kept for a retry.
+//
+// Notifications are captured after the keys are stored, since storing a key also
+// publishes a notification for it. A key written or removed while processing the
+// batch is notified on its own too (DefaultSessionManager.clearCacheForKey), as before.
+func TestProcessKeySpaceChanges_NotificationPayload(t *testing.T) {
+	forEachHashKeys(t, func(t *testing.T, hashKeys bool) {
+		t.Run("unchanged batch", func(t *testing.T) {
+			k := newKeyspaceTest(t, hashKeys)
+
+			events := make([]string, 0, 3)
+			for i := 0; i < 3; i++ {
+				event, keyHash := k.newKey(t, fmt.Sprintf("unchanged-%d", i), keyspaceSession("a"))
+				k.master.set("apikey-"+keyHash, keyspaceSession("a"))
+				events = append(events, event)
+			}
+
+			notifications := k.captureNotifications(t)
+			k.process(events...)
+
+			assert.Empty(t, notifications.published(t, k.ts.Gw))
+		})
+
+		t.Run("timed out key waiting for retry", func(t *testing.T) {
+			k := newKeyspaceTest(t, hashKeys)
+
+			event, keyHash := k.newKey(t, "timeout", keyspaceSession("old"))
+			k.master.set("apikey-"+keyHash, keyspaceSession("new"))
+
+			notifications := k.captureNotifications(t)
+			k.slowMaster(t, 1)
+			k.process(event)
+
+			assert.Empty(t, notifications.published(t, k.ts.Gw))
+		})
+
+		t.Run("mixed batch", func(t *testing.T) {
+			k := newKeyspaceTest(t, hashKeys)
+
+			// processed first, so it gets the slow answer
+			timedOut, timedOutHash := k.newKey(t, "mixed-timeout", keyspaceSession("old"))
+			k.master.set("apikey-"+timedOutHash, keyspaceSession("new"))
+
+			unchanged, unchangedHash := k.newKey(t, "mixed-unchanged", keyspaceSession("a"))
+			k.master.set("apikey-"+unchangedHash, keyspaceSession("a"))
+
+			changed, changedHash := k.newKey(t, "mixed-changed", keyspaceSession("old"))
+			k.master.set("apikey-"+changedHash, keyspaceSession("new"))
+
+			removed, _ := k.newKey(t, "mixed-removed", keyspaceSession("a"))
+
+			notifications := k.captureNotifications(t)
+			k.slowMaster(t, 1)
+			k.process(timedOut, unchanged, changed, removed)
+
+			payloads := notifications.published(t, k.ts.Gw)
+			assert.Contains(t, payloads, changed+","+removed, "the batch notification names only the changed keys")
+			keys := notifiedKeys(payloads)
+			assert.NotContains(t, keys, unchangedHash, "unchanged key must not be notified")
+			assert.NotContains(t, keys, timedOutHash, "key waiting for a retry must not be notified")
+		})
 	})
 }
 

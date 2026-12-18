@@ -1038,10 +1038,6 @@ func (gw *Gateway) getSessionAndCreate(keyName string, r *RPCStorageHandler, isH
 		key = storage.HashKey(keyName, gw.GetConfig().HashKeys)
 	}
 
-	// a cached value may predate the change being processed, e.g. a key that was
-	// just removed on the control plane would be recreated from it
-	gw.RPCGlobalCache.Delete("apikey-" + key)
-
 	sessionString, err := r.GetRawKey("apikey-" + key)
 	if err != nil {
 		log.Error("Key not found in master - skipping")

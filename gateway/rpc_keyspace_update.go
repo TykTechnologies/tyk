@@ -109,10 +109,12 @@ func (r *RPCStorageHandler) updateKeyInPlace(event string, isHashed bool, orgId 
 
 // fetchKeyFromMaster reads a key from MDCB, bypassing the RPC cache. Unlike GetRawKey it
 // tells a key that MDCB couldn't return apart from MDCB being unreachable.
+//
+// The RPC cache entry is dropped only once MDCB has answered for the key. When MDCB
+// can't be reached or times out the key goes through the delete-and-recreate path,
+// which must still be able to restore it from the RPC cache as before (e.g. in
+// emergency mode).
 func (r *RPCStorageHandler) fetchKeyFromMaster(keyName string) (string, masterKeyState) {
-	// a cached value may predate the change being processed
-	r.Gw.RPCGlobalCache.Delete(keyName)
-
 	if rpc.IsEmergencyMode() {
 		return "", masterKeyUnavailable
 	}
@@ -127,6 +129,8 @@ func (r *RPCStorageHandler) fetchKeyFromMaster(keyName string) (string, masterKe
 	if err != nil {
 		switch {
 		case isMasterAnswer(err) && !isAccessDenied(err):
+			// a cached value may predate the removal being processed
+			r.Gw.RPCGlobalCache.Delete(keyName)
 			return "", masterKeyNotFound
 		case isRPCTimeout(err):
 			log.WithError(err).Debug("Timed out fetching key from master")
@@ -141,6 +145,9 @@ func (r *RPCStorageHandler) fetchKeyFromMaster(keyName string) (string, masterKe
 	if !ok {
 		return "", masterKeyUnavailable
 	}
+
+	// a cached value may predate the change being processed
+	r.Gw.RPCGlobalCache.Delete(keyName)
 
 	return session, masterKeyFound
 }
