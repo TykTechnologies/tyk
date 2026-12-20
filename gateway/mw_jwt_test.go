@@ -4236,6 +4236,93 @@ func TestGetSecretFromMultipleJWKURIs(t *testing.T) {
 	}
 }
 
+func TestGetSecretFromURLCachedAPIDefinition(t *testing.T) {
+	originalGetJWK := GetJWK
+	defer func() { GetJWK = originalGetJWK }()
+
+	const jwksURL = "http://127.0.0.1:1/.well-known/jwks.json"
+
+	stubJWK := func(calls *int) {
+		GetJWK = func(_ string, _ bool) (*jose.JSONWebKeySet, error) {
+			*calls++
+			return &jose.JSONWebKeySet{
+				Keys: []jose.JSONWebKey{{KeyID: "test-kid", Key: "secret-key"}},
+			}, nil
+		}
+	}
+
+	newMiddleware := func(apiID, jwtSource string) *JWTMiddleware {
+		gw := &Gateway{}
+		gw.SetConfig(config.Config{})
+
+		m := &JWTMiddleware{
+			BaseMiddleware: &BaseMiddleware{
+				Gw: gw,
+			},
+		}
+		m.Spec = &APISpec{
+			APIDefinition: &apidef.APIDefinition{
+				APIID:     apiID,
+				OrgID:     "org",
+				JWTSource: jwtSource,
+			},
+		}
+		return m
+	}
+
+	t.Run("plain URL jwt_source", func(t *testing.T) {
+		calls := 0
+		stubJWK(&calls)
+
+		m := newMiddleware("jwt-source-plain", jwksURL)
+		for i := 1; i <= 2; i++ {
+			key, err := m.getSecretFromURL(jwksURL, "test-kid", "RS256")
+			require.NoError(t, err, "request %d", i)
+			assert.Equal(t, "secret-key", key, "request %d", i)
+		}
+		assert.Equal(t, 1, calls, "second request must be served from the cache")
+	})
+
+	t.Run("base64 jwt_source", func(t *testing.T) {
+		calls := 0
+		stubJWK(&calls)
+
+		m := newMiddleware("jwt-source-base64", base64.StdEncoding.EncodeToString([]byte(jwksURL)))
+		for i := 1; i <= 2; i++ {
+			key, err := m.getSecretFromURL(jwksURL, "test-kid", "RS256")
+			require.NoError(t, err, "request %d", i)
+			assert.Equal(t, "secret-key", key, "request %d", i)
+		}
+		assert.Equal(t, 1, calls, "second request must be served from the cache")
+	})
+
+	t.Run("cached definition of unexpected type", func(t *testing.T) {
+		calls := 0
+		stubJWK(&calls)
+
+		m := newMiddleware("jwt-source-unexpected", jwksURL)
+		m.loadOrCreateJWKCache().Set(JWKsAPIDef+"jwt-source-unexpected"+"org", "invalid-format", cache.DefaultExpiration)
+
+		key, err := m.getSecretFromURL(jwksURL, "test-kid", "RS256")
+		require.NoError(t, err)
+		assert.Equal(t, "secret-key", key)
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("cached typed nil definition", func(t *testing.T) {
+		calls := 0
+		stubJWK(&calls)
+
+		m := newMiddleware("jwt-source-typed-nil", jwksURL)
+		m.loadOrCreateJWKCache().Set(JWKsAPIDef+"jwt-source-typed-nil"+"org", (*apidef.APIDefinition)(nil), cache.DefaultExpiration)
+
+		key, err := m.getSecretFromURL(jwksURL, "test-kid", "RS256")
+		require.NoError(t, err)
+		assert.Equal(t, "secret-key", key)
+		assert.Equal(t, 1, calls)
+	})
+}
+
 func TestJWT_ExtractOAuthClientIDForDCR(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()

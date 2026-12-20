@@ -232,17 +232,25 @@ func (k *JWTMiddleware) getSecretFromURL(url string, kidVal interface{}, keyType
 	cachedAPIDefRaw, foundDef := jwkCache.Get(cacheAPIDef)
 	if foundDef {
 		cachedAPIDef, ok := cachedAPIDefRaw.(*apidef.APIDefinition)
-		if !ok {
+		if !ok || cachedAPIDef == nil {
 			cacheOutdated = true
 		}
 
-		decodedURL, err := base64.StdEncoding.DecodeString(cachedAPIDef.JWTSource)
-		if err != nil {
-			k.Logger().WithError(err).Errorf("JWKS source decode failed: %s is not a base64 string", cachedAPIDef.JWTSource)
-			return nil, err
+		// jwt_source holds either a plain http(s) URL or a base64-encoded URL.
+		cachedURL := ""
+		if !cacheOutdated {
+			cachedURL = cachedAPIDef.JWTSource
+			if !httpScheme.MatchString(cachedURL) {
+				decodedURL, err := base64.StdEncoding.DecodeString(cachedURL)
+				if err != nil {
+					k.Logger().WithError(err).Errorf("JWKS source decode failed: %s is not a base64 string", cachedAPIDef.JWTSource)
+					return nil, err
+				}
+				cachedURL = string(decodedURL)
+			}
 		}
 
-		if string(decodedURL) != url {
+		if cacheOutdated || cachedURL != url {
 			cacheOutdated = true
 		} else {
 			cachedJWK, ok := jwkCache.Get(url)
