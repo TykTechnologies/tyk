@@ -166,6 +166,31 @@ func TestVirtualEndpointNotCached(t *testing.T) {
 	}
 }
 
+func TestVirtualEndpointMultipleResponseHeaders(t *testing.T) {
+	const js = `
+function testVirtData(request, session, config) {
+	return TykJsResponse({
+		Code: 200,
+		Headers: {"Set-Cookie": "theme=dark", "X-Example": "single"},
+		MultiValueHeaders: {"Set-Cookie": ["lang=en; Path=/", "tz=utc; Path=/"]}
+	}, session.meta_data);
+}`
+	for _, driver := range drivers {
+		t.Run(string(driver), func(t *testing.T) {
+			ts := StartTest(nil)
+			defer ts.Close()
+
+			ts.testPrepareVirtualEndpointWithDriver(js, "GET", "/cookies",
+				proxyOnErrorDisabled, keylessAuthEnabled, cacheDisabled, false, driver)
+			resp, err := ts.Run(t, test.TestCase{Path: "/cookies", Code: http.StatusOK})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.Equal(t, []string{"theme=dark", "lang=en; Path=/", "tz=utc; Path=/"}, resp.Header.Values("Set-Cookie"))
+			assert.Equal(t, "single", resp.Header.Get("X-Example"))
+		})
+	}
+}
+
 func TestVirtualEndpoint500(t *testing.T) {
 	for _, driver := range drivers {
 		t.Run(string(driver), func(t *testing.T) {

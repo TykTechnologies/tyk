@@ -35,6 +35,9 @@ type ResponseObject struct {
 	Body    string
 	Headers map[string]string
 	Code    int
+	// MultiValueHeaders adds separate field values after any value in Headers.
+	// Use it for headers such as Set-Cookie that cannot be joined with commas.
+	MultiValueHeaders http.Header `json:",omitempty"`
 }
 
 type VMResponseObject struct {
@@ -269,6 +272,9 @@ func (gw *Gateway) forceResponse(
 	ignoreCanonical := gw.GetConfig().IgnoreCanonicalMIMEHeaderKey
 	for header, value := range newResponseData.Response.Headers {
 		setCustomHeader(newResponse.Header, header, value, ignoreCanonical)
+	}
+	for header, values := range newResponseData.Response.MultiValueHeaders {
+		addCustomHeader(newResponse.Header, header, values, ignoreCanonical)
 	}
 
 	newResponse.ContentLength = int64(len(responseMessage))
