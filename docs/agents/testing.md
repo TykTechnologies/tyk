@@ -30,4 +30,4 @@ CI runs the tests on pull requests to `master` and `release-*`, with Redis 7. Dr
 
 ## Across repositories
 
-API tests that cross Gateway and Dashboard live in `TykTechnologies/tyk-analytics` under `tests/api`. When both repositories change, give both branches the same name: CI looks for it.
+API tests that cross Gateway and Dashboard live in `TykTechnologies/tyk-analytics:tests/api`. When both repositories change, give both branches the same name: CI looks for it.
