@@ -6,6 +6,7 @@ import (
 	stdlog "log"
 	"testing"
 
+	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 )
@@ -147,6 +148,59 @@ func TestBuilder(t *testing.T) {
 		})
 
 		assert.Empty(t, stdLogger.Hooks)
+	})
+
+	t.Run("AttachHook with propagate reaches both loggers", func(t *testing.T) {
+		stdLogger := logrus.New()
+		stdLogger.SetOutput(io.Discard)
+		logger := Build(func(b *Builder) {
+			b.WithStdLog(stdLogger)
+			b.WithLevel(logrus.InfoLevel)
+			b.WithPropagate()
+		})
+
+		hook := NewHook(nil)
+		logger.AttachHook(hook)
+		logger.Info("inner-entry")
+		stdLogger.Info("std-entry")
+
+		messages := lo.Map(hook.AllEntries(), func(e *logrus.Entry, _ int) string { return e.Message })
+		assert.Equal(t, []string{"inner-entry", "std-entry"}, messages)
+	})
+
+	t.Run("AttachHook without propagate reaches only the inner logger", func(t *testing.T) {
+		stdLogger := logrus.New()
+		stdLogger.SetOutput(io.Discard)
+		logger := Build(func(b *Builder) {
+			b.WithStdLog(stdLogger)
+			b.WithLevel(logrus.InfoLevel)
+		})
+
+		hook := NewHook(nil)
+		logger.AttachHook(hook)
+		logger.Info("inner-entry")
+		stdLogger.Info("std-entry")
+
+		messages := lo.Map(hook.AllEntries(), func(e *logrus.Entry, _ int) string { return e.Message })
+		assert.Equal(t, []string{"inner-entry"}, messages)
+		assert.Empty(t, stdLogger.Hooks)
+	})
+
+	t.Run("AttachSinker with propagate reaches both loggers", func(t *testing.T) {
+		stdLogger := logrus.New()
+		stdLogger.SetOutput(io.Discard)
+		logger := Build(func(b *Builder) {
+			b.WithStdLog(stdLogger)
+			b.WithLevel(logrus.InfoLevel)
+			b.WithPropagate()
+		})
+
+		var buf bytes.Buffer
+		logger.AttachSinker(NewSink(&buf, &mockFormatter{}, AcceptorAllowAll))
+		logger.Info("inner-entry;")
+		stdLogger.Info("std-entry")
+
+		assert.Equal(t, "inner-entry;std-entry", buf.String())
 	})
 }
 
