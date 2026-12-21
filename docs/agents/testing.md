@@ -15,7 +15,7 @@ Commands for one test, the suite, lint and benchmarks are in [AGENTS.md](../../A
 | Enterprise release | `goplugin,ee` (FIPS builds add `fips`) |
 | CI tests | `goplugin dev` |
 
-CI runs the tests on pull requests to `master` and `release-*`, with Redis 7. Draft pull requests skip them.
+CI runs the tests with Redis 7. Which pull requests it skips, and the local setup the suite needs: [pitfalls.md](pitfalls.md).
 
 - `dev` turns on the Enterprise code that `ee` does, plus development-only settings in `config/development.go`. Release builds use only `goplugin`, `ee` and `fips`, so code behind `dev`, `jq` or `lua` does not ship. The `gateway/*_ee.go` files that join Enterprise code in have `//go:build ee || dev`; each has an open source counterpart with `//go:build !ee && !dev`. Change both sides together.
 - When a change touches the `!ee && !dev` side, run its tests without the `dev` tag: `go test -tags goplugin ./gateway/ -run '^TestName$'`.

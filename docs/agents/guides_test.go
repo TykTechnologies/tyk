@@ -39,6 +39,7 @@ var requiredFiles = []string{
 	topicsDir + "/internals.md",
 	topicsDir + "/api-definitions.md",
 	topicsDir + "/security.md",
+	topicsDir + "/pitfalls.md",
 }
 
 type lineLimit struct {
@@ -503,7 +504,7 @@ func TestRepositoryAgentGuidesHoldTogether(t *testing.T) {
 
 const rootGuide = "# Guide\n\nStart with `/tyk-engineering:implement TT-1234`.\n\n" +
 	"[testing](docs/agents/testing.md) [compatibility](docs/agents/compatibility.md) " +
-	"[internals](docs/agents/internals.md) [api-definitions](docs/agents/api-definitions.md) [security](docs/agents/security.md)\n"
+	"[internals](docs/agents/internals.md) [api-definitions](docs/agents/api-definitions.md) [security](docs/agents/security.md) [pitfalls](docs/agents/pitfalls.md)\n"
 
 func validRepository(t *testing.T) fstest.MapFS {
 	t.Helper()
@@ -535,7 +536,7 @@ slots: {verify: gateway-verify-extra}
 		skillsDir + "/gateway-verify-extra/SKILL.md": {Data: []byte("# Verify\n")},
 		"gateway/mw_auth_key.go":                     {Data: []byte("package gateway\n")},
 	}
-	for _, name := range []string{"testing", "compatibility", "internals", "api-definitions", "security"} {
+	for _, name := range []string{"testing", "compatibility", "internals", "api-definitions", "security", "pitfalls"} {
 		repo[topicsDir+"/"+name+".md"] = &fstest.MapFile{Data: []byte(topic)}
 	}
 	return repo

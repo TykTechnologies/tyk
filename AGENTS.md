@@ -80,3 +80,4 @@ What each of them relies on, and the order to merge in: [docs/agents/compatibili
 | [docs/agents/compatibility.md](docs/agents/compatibility.md) | Changing an exported package, a setting, an RPC call, a plugin message, stored data, or anything another repository uses |
 | [docs/agents/testing.md](docs/agents/testing.md) | Adding or changing a test, choosing build tags, or deciding whether a pull request is ready |
 | [docs/agents/security.md](docs/agents/security.md) | Touching authentication or access middleware, the control API, keys, certificates, secrets in settings or definitions, or what the Gateway logs |
+| [docs/agents/pitfalls.md](docs/agents/pitfalls.md) | A CI check fails for no clear reason, running the suite locally, or changing `go.mod` or a workflow |
