@@ -84,8 +84,9 @@ func TestClassicAllowList_ListenPathPrefixOfEndpoints(t *testing.T) {
 }
 
 // TestClassicAllowList_ListenPathNotStripped checks that an endpoint declared
-// with the listen path still matches when the listen path is not stripped, as
-// the full request path is then the path proxied upstream.
+// with the listen path still matches when the listen path is not stripped. Such
+// APIs keep the legacy matching, which also matches the path with the listen
+// path stripped.
 func TestClassicAllowList_ListenPathNotStripped(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()

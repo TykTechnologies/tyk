@@ -144,7 +144,7 @@ func TestURLSpec_matchesPath_ListenPathNotStripped(t *testing.T) {
 		spec:   regexp.MustCompile(httputil.PreparePathRegexp("/employees/static", true, true)),
 	}
 
-	// The full request path is proxied upstream, so Tyk Classic matches it.
+	// Tyk Classic keeps the legacy matching, which includes the full request path.
 	assert.True(t, urlSpec.matchesPath(nil, "/employees/static", newAPI(false)))
 	// Tyk OAS endpoint paths are relative to the listen path.
 	assert.False(t, urlSpec.matchesPath(nil, "/employees/static", newAPI(true)))

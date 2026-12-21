@@ -1197,8 +1197,10 @@ type Config struct {
 	// only reject more requests.
 	// For Tyk Classic APIs, the setting applies to allow list and ignore
 	// authentication entries only; other endpoint-level middleware keeps the
-	// legacy matching. Tyk Classic APIs with strip_listen_path disabled also
-	// match the full request path, as that is the path proxied upstream.
+	// legacy matching. Tyk Classic APIs with strip_listen_path disabled keep
+	// the legacy matching regardless of this setting: entries match both the
+	// full request path, which is the path proxied upstream, and the path with
+	// the listen path stripped, which is not.
 	// Enable it only if your API definitions declare allowed endpoint paths
 	// that include the listen path.
 	AllowUnsafeListenPathMatching bool `json:"allow_unsafe_listen_path_matching"`

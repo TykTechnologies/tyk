@@ -578,12 +578,14 @@ func (oasEndpointMatcher) grants(r *http.Request, spec *URLSpec, api *APISpec) b
 }
 
 // classicEndpointMatcher keeps legacyEndpointMatcher for Tyk Classic APIs,
-// except for allow list and ignoreAuthentication entries: those are matched
-// only against the path proxied upstream, as matching them against the full
-// URL or a version-stripped form can approve one endpoint and proxy another.
-// They keep the legacy matching where the listen path is not stripped and for
-// VEM paths, which have no listen path. Endpoint-level middleware, block list
-// and internal entries keep the legacy matching unchanged.
+// except for allow list and ignoreAuthentication entries on APIs that strip the
+// listen path: those are matched only against the path proxied upstream, as
+// matching them against the full URL or a version-stripped form can approve
+// one endpoint and proxy another. Endpoint-level middleware, block list and
+// internal entries, VEM paths and APIs that do not strip the listen path keep
+// the legacy matching unchanged. For the latter, legacy matching also accepts
+// the path with the listen path stripped, which is not the path proxied
+// upstream.
 type classicEndpointMatcher struct{}
 
 func (classicEndpointMatcher) matchPath(r *http.Request, path string, api *APISpec) string {
@@ -614,9 +616,12 @@ func (classicEndpointMatcher) grants(*http.Request, *URLSpec, *APISpec) bool {
 }
 
 // fullPathIsProxied reports whether the full request path, including the listen
-// path, is the path proxied upstream, so matching against it cannot approve one
-// endpoint and proxy another. Tyk OAS endpoint paths are relative to the listen
-// path by definition, so this only applies to Tyk Classic APIs.
+// path, is the path proxied upstream, i.e. a Tyk Classic API that does not strip
+// the listen path. Such APIs keep the legacy matching, which also accepts the
+// path with the listen path stripped: entries may be written either relative to
+// the listen path or with it, and the gateway cannot tell which. Tyk OAS
+// endpoint paths are relative to the listen path by definition, so this only
+// applies to Tyk Classic APIs.
 func fullPathIsProxied(api *APISpec) bool {
 	return !api.IsOAS && !api.Proxy.StripListenPath
 }
