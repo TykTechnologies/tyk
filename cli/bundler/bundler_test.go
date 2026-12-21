@@ -11,9 +11,12 @@ import (
 	"testing"
 
 	"github.com/alecthomas/kingpin/v2"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/TykTechnologies/tyk/apidef"
+	tyklog "github.com/TykTechnologies/tyk/log"
 )
 
 var (
@@ -34,15 +37,22 @@ var (
 
 func TestMain(m *testing.M) {
 	testApp = kingpin.New("tyk-cli", "")
-	AddTo(testApp)
-
-	// Setup default values:
-	bundlePath := defaultBundlePath
-	bundler.bundlePath = &bundlePath
-	manifestPath := defaultManifestPath
-	bundler.manifestPath = &manifestPath
+	AddTo(testApp, tyklog.New())
 
 	os.Exit(m.Run())
+}
+
+// newTestBundler returns a Bundler with the default paths that logs through log.
+func newTestBundler(log *tyklog.Logger) *Bundler {
+	keyPath, bundlePath, manifestPath, skipSigning := "", defaultBundlePath, defaultManifestPath, false
+	return &Bundler{
+		keyPath:      &keyPath,
+		bundlePath:   &bundlePath,
+		manifestPath: &manifestPath,
+		skipSigning:  &skipSigning,
+		log:          log.WithField("prefix", "tyk"),
+		stdin:        os.Stdin,
+	}
 }
 
 func writeManifestFile(t testing.TB, manifest interface{}, filename string) *string {
@@ -77,6 +87,7 @@ func TestCommands(t *testing.T) {
 
 func TestBuild(t *testing.T) {
 	defer os.Remove(defaultManifestPath)
+	bundler := newTestBundler(tyklog.New())
 
 	// Test for common errors first:
 	t.Run("Bundle errors", func(t *testing.T) {
@@ -234,4 +245,84 @@ func TestValidateBundle(t *testing.T) {
 
 		assert.NoError(t, err)
 	})
+}
+
+// writeTestBundleSources writes a manifest with a single python file into the current directory.
+func writeTestBundleSources(t *testing.T) {
+	t.Helper()
+	require.NoError(t, os.WriteFile("middleware.py", []byte(""), 0600))
+	writeManifestFile(t, &apidef.BundleManifest{
+		FileList: []string{"middleware.py"},
+		CustomMiddleware: apidef.MiddlewareSection{
+			Pre:    []apidef.MiddlewareDefinition{{Name: "MyPreHook"}},
+			Driver: "python",
+		},
+	}, defaultManifestPath)
+}
+
+type loggedEntry struct {
+	level   logrus.Level
+	message string
+}
+
+func loggedEntries(hook *tyklog.Hook) []loggedEntry {
+	entries := make([]loggedEntry, 0, len(hook.AllEntries()))
+	for _, e := range hook.AllEntries() {
+		entries = append(entries, loggedEntry{level: e.Level, message: e.Message})
+	}
+	return entries
+}
+
+func TestBuild_logsToInjectedLogger(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeTestBundleSources(t)
+
+	log, hook := tyklog.NewNullLogger()
+	b := newTestBundler(log)
+	*b.skipSigning = true
+
+	require.NoError(t, b.Build(&kingpin.ParseContext{}))
+
+	entries := loggedEntries(hook)
+	require.Len(t, entries, 4)
+	assert.Equal(t, []loggedEntry{
+		{logrus.InfoLevel, "Building bundle using 'manifest.json'"},
+		{logrus.WarnLevel, "Using default bundle path 'bundle.zip'"},
+		{logrus.WarnLevel, "The bundle will be unsigned"},
+	}, entries[:3])
+	assert.Equal(t, logrus.InfoLevel, entries[3].level)
+	assert.True(t, strings.HasPrefix(entries[3].message, "Wrote 'bundle.zip' ("), entries[3].message)
+	for _, e := range hook.AllEntries() {
+		assert.Equal(t, "tyk", e.Data["prefix"])
+	}
+}
+
+// readerFunc is an io.Reader backed by a function.
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestBuild_promptBeforeStdinRead(t *testing.T) {
+	const prompt = `The bundle will be unsigned, type "y" or "yes" to confirm:`
+	t.Chdir(t.TempDir())
+	writeTestBundleSources(t)
+
+	log, hook := tyklog.NewNullLogger()
+	b := newTestBundler(log)
+
+	var promptBeforeRead, read bool
+	b.stdin = readerFunc(func(p []byte) (int, error) {
+		promptBeforeRead = !read && hook.SomeBy(func(e *logrus.Entry) bool {
+			return e.Level == logrus.WarnLevel && e.Message == prompt
+		})
+		read = true
+		return copy(p, "y\n"), nil
+	})
+
+	require.NoError(t, b.Build(&kingpin.ParseContext{}))
+
+	assert.True(t, promptBeforeRead, "the prompt must be logged before stdin is read")
+	assert.True(t, strings.HasPrefix(hook.LastEntry().Message, "Wrote 'bundle.zip' ("), hook.LastEntry().Message)
+	_, err := os.Stat(defaultBundlePath)
+	assert.NoError(t, err)
 }
