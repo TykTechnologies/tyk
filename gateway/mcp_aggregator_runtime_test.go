@@ -188,8 +188,24 @@ func ordersRESTSourceSpec(upstreamURL string, withCancel bool) *APISpec {
 	return requireToken(mcpRuntimeOASSpec(doc, false))
 }
 
+// ordersMCPProxyRuntimeSpec is an API-to-MCP proxy over orders-rest that
+// allows every orders-rest operation, including the optional cancel_order.
 func ordersMCPProxyRuntimeSpec() *APISpec {
-	return requireToken(mcpRuntimeOASSpec(mcpRuntimeDoc("orders-mcp", oas.AdapterLoopURL("orders-rest")), false))
+	doc := mcpRuntimeDoc("orders-mcp", oas.AdapterLoopURL("orders-rest"))
+	doc.SetTykMCPServerExtension(allowMCPServerPrimitives("list_orders", "create_order", "cancel_order"))
+	return requireToken(mcpRuntimeOASSpec(doc, false))
+}
+
+func allowMCPServerPrimitives(operationIDs ...string) *oas.TykMCPServer {
+	primitives := make([]oas.TykMCPServerPrimitive, 0, len(operationIDs))
+	for _, operationID := range operationIDs {
+		allow := true
+		primitives = append(primitives, oas.TykMCPServerPrimitive{
+			Source: oas.TykMCPServerSource{OperationID: operationID},
+			Allow:  &allow,
+		})
+	}
+	return &oas.TykMCPServer{Primitives: primitives}
 }
 
 func githubMCPProxyRuntimeSpec(upstreamURL string) *APISpec {
@@ -486,7 +502,7 @@ func TestMCPAggregatorLoopTrustRejectsUpstreamNotAdmitted(t *testing.T) {
 	code, req := process(github, &mcpAggregatorLoopTrust{OrgID: mcpAggregatorRuntimeOrg, AggregatorAPIID: "company-tools", UpstreamAPIID: "github-mcp"})
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, StatusOkAndIgnore, ctxGetRequestStatus(req))
-	assert.False(t, isMCPAggregatorLoopRequest(req), "trust is consumed by the hop it was issued for")
+	assert.True(t, isMCPAggregatorLoopRequest(req), "trust stays for the aggregated proxy's own self-loops")
 
 	code, _ = process(payments, &mcpAggregatorLoopTrust{OrgID: mcpAggregatorRuntimeOrg, AggregatorAPIID: "company-tools", UpstreamAPIID: "payments-mcp"})
 	assert.Equal(t, http.StatusForbidden, code, "an upstream the aggregator does not reference is not trusted")
@@ -510,7 +526,7 @@ func TestMCPAggregatorLoopTrustDoesNotAuthenticateFurtherLoops(t *testing.T) {
 	res := postModernToolsList(t, ts, "/company-tools/", companyToolsKey(t, ts))
 
 	require.Equal(t, http.StatusServiceUnavailable, res.status, "the only aggregated proxy did not answer: %s", res.body)
-	assert.Empty(t, res.tools, "the aggregator's per-hop trust must not reach secret-rest")
+	assert.Empty(t, res.tools, "the aggregator's trust must not reach secret-rest")
 	warnings := mcpAggregatorOmissionWarnings(hook, "github-mcp")
 	require.Len(t, warnings, 1)
 	assert.Contains(t, warnings[0].Data["reason"], "HTTP 401")
@@ -548,6 +564,7 @@ func TestMCPAggregatorLoopSessionIsScopedToTheAdmittedProxy(t *testing.T) {
 	httpctx.SetSelfLooping(req, true)
 	endMCPAggregatorLoopSession(req)
 	assert.Nil(t, ctxGetSession(req))
+	assert.False(t, isMCPAggregatorLoopRequest(req), "trust is dropped before the request reaches another API")
 	assert.False(t, httpctx.IsSelfLooping(req))
 
 	userReq := httptest.NewRequest(http.MethodPost, "/", nil)

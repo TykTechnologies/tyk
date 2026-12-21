@@ -403,9 +403,17 @@ type HealthCheckConfig struct {
 }
 
 type LivenessCheckConfig struct {
-	// Frequencies of performing interval healthchecks for Redis, Dashboard, and RPC layer.
-	// Expressed in Nanoseconds. For example: 1000000000 -> 1s.
-	// Default: 10 seconds.
+	// The interval between health checks of Gateway dependencies reported in the liveness and readiness endpoints:
+	// Redis, Tyk Dashboard and the RPC layer (Tyk MDCB).
+	// The accepted format depends on how the option is set:
+	//
+	// * In `tyk.conf`: an integer number of nanoseconds.
+	//   For example, `10000000000` means 10 seconds and `10` means 10 nanoseconds.
+	//   A duration string such as `"10s"` is not accepted.
+	// * In the environment variable `TYK_GW_LIVENESSCHECK_CHECKDURATION`: a Go duration string.
+	//   For example, `10s` or `500ms`. A bare integer is not accepted.
+	//
+	// Default: 10 seconds, also used when the value is 0 or negative.
 	CheckDuration time.Duration `json:"check_duration"`
 }
 
@@ -650,11 +658,11 @@ type HttpServerOptionsConfig struct {
 	ServerName string `json:"server_name"`
 
 	// Minimum TLS version is inherited from Go library, but can be overridden here.
-	// For details see: https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-&-cipher-suites
+	// For details, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	MinVersion uint16 `json:"min_version"`
 
 	// Maximum TLS version is inherited from Go library, but can be overridden here.
-	// For details see: https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-&-cipher-suites
+	// For details, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	MaxVersion uint16 `json:"max_version"`
 
 	// When mTLS enabled, this option allows to skip client CA announcement in the TLS handshake.
@@ -673,7 +681,7 @@ type HttpServerOptionsConfig struct {
 	// Disable automatic character escaping, allowing to path original URL data to the upstream.
 	SkipTargetPathEscaping bool `json:"skip_target_path_escaping"`
 
-	// Custom SSL ciphers applicable when using TLS version 1.2. See the list of ciphers here https://tyk.io/docs/api-management/certificates#supported-tls-cipher-suites
+	// Custom SSL ciphers applicable when using TLS version 1.2. For the supported ciphers, see [Controlling TLS Version and Cipher Suites](https://tyk.io/docs/api-management/implement-tls#controlling-tls-version-and-cipher-suites).
 	Ciphers []string `json:"ssl_ciphers"`
 
 	// MaxRequestBodySize configures a maximum size limit for request body size (in bytes) for all APIs on the Gateway.
@@ -686,8 +694,7 @@ type HttpServerOptionsConfig struct {
 	//
 	// A value of zero (default) means that no maximum is set and API requests will not be tested.
 	//
-	// See more information about setting request size limits here:
-	// https://tyk.io/docs/api-management/traffic-transformation/#request-size-limits
+	// For more information, see [Request Size Limit](https://tyk.io/docs/api-management/traffic-transformation#request-size-limit).
 	MaxRequestBodySize int64 `json:"max_request_body_size"`
 
 	// XFFDepth controls which position in the X-Forwarded-For chain to use for determining client IP address.
@@ -934,7 +941,7 @@ type Config struct {
 	// Custom hostname for the Control API
 	ControlAPIHostname string `json:"control_api_hostname"`
 
-	// Set this to expose the Tyk Gateway API on a separate port. You can protect it behind a firewall if needed. Please make sure you follow this guide when setting the control port https://tyk.io/docs/tyk-self-managed/#change-your-control-port.
+	// Set this to expose the Tyk Gateway API on a separate port. You can protect it behind a firewall if needed. When you set the control port, follow [Change your Control Port](https://tyk.io/docs/planning-for-production#change-your-control-port).
 	ControlAPIPort int `json:"control_api_port"`
 
 	// This should be changed as soon as Tyk is installed on your system.
@@ -1016,7 +1023,7 @@ type Config struct {
 	Policies PoliciesConfig `json:"policies"`
 
 	// Defines the ports that will be available for the API services to bind to in the format
-	// documented here https://tyk.io/docs/api-management/non-http-protocols/#allowing-specific-ports.
+	// documented in [Allowing specific ports](https://tyk.io/docs/key-concepts/tcp-proxy#allowing-specific-ports).
 	// Ports can be configured per protocol, e.g. https, tls etc.
 	// If configuring via environment variable `TYK_GW_PORTWHITELIST` then remember to escape
 	// JSON strings.
@@ -1139,6 +1146,15 @@ type Config struct {
 	// Allow list of ciphers for connection between Tyk and your upstream service.
 	ProxySSLCipherSuites []string `json:"proxy_ssl_ciphers"`
 
+	// Keeps the TLS cipher suites that Tyk offered before it was built with Go 1.27, for TLS connections whose configuration leaves the cipher suites unset.
+	// When enabled, the Gateway listeners and its outgoing connections (upstreams, Redis, KV stores such as Vault, Consul, AWS Secrets Manager and Azure Key Vault, MDCB, webhooks, JWKS and others) accept and offer the 3DES and RSA key exchange cipher suites.
+	// It does not change TLS versions: the Gateway requires TLS 1.2 unless `http_server_options.min_version` or `proxy_ssl_min_version` say otherwise.
+	// Explicit settings such as `http_server_options.min_version`, `http_server_options.ssl_ciphers`, `proxy_ssl_min_version` and `proxy_ssl_ciphers` always take precedence.
+	//
+	// When not set, the default of the release applies: disabled in this release.
+	// This setting is temporary and will be removed in a future release.
+	LegacyTLSDefaults *bool `json:"legacy_tls_defaults,omitempty"`
+
 	// This can specify a default timeout in seconds for upstream API requests.
 	// Default: 30 seconds
 	//
@@ -1176,12 +1192,14 @@ type Config struct {
 	// This section enables the configuration of the health-check API endpoint and the size of the sample data cache (in seconds).
 	HealthCheck HealthCheckConfig `json:"health_check"`
 
-	// HealthCheckEndpointName Enables you to change the liveness endpoint.
-	// Default is "/hello"
+	// The name of the liveness endpoint, without the leading slash.
+	// A leading slash makes the endpoint return `404`.
+	// Default: "hello", served at `/hello`.
 	HealthCheckEndpointName string `json:"health_check_endpoint_name"`
 
-	// ReadinessCheckEndpointName Enables you to change the readiness endpoint
-	// Default is "/ready"
+	// The name of the readiness endpoint, without the leading slash.
+	// A leading slash makes the endpoint return `404`.
+	// Default: "ready", served at `/ready`.
 	ReadinessCheckEndpointName string `json:"readiness_check_endpoint_name"`
 
 	// GracefulShutdownTimeoutDuration sets how many seconds the gateway should wait for an existing connection
@@ -1354,7 +1372,7 @@ type Config struct {
 
 	NewRelic NewRelicConfig `json:"newrelic"`
 
-	// Enable debugging of your Tyk Gateway by exposing profiling information through https://tyk.io/docs/api-management/troubleshooting-debugging
+	// Enable debugging of your Tyk Gateway by exposing profiling information. See [Troubleshooting and Debugging](https://tyk.io/docs/api-management/troubleshooting-debugging).
 	HTTPProfile bool `json:"enable_http_profiler"`
 
 	// Enables the real-time Gateway log view in the Dashboard.
@@ -1419,7 +1437,7 @@ type Config struct {
 
 	// Configure the Key-Value stores for secure storage of secrets and other configuration values.
 	// From Tyk 5.15.0 the dedicated Consul, Vault and File methods are deprecated in favour of the more flexible Stores approach.
-	// See more details https://tyk.io/docs/tyk-self-managed/#store-configuration-with-key-value-store
+	// For more details, see [Secrets Management](https://tyk.io/docs/tyk-configuration-reference/kv-store).
 	KV struct {
 		Consul ConsulConfig `json:"consul"`
 		Vault  VaultConfig  `json:"vault"`
@@ -1437,7 +1455,7 @@ type Config struct {
 	// The secret value may be used as `secrets://key1` from the API definition.
 	// In versions before gateway 5.3, only `listen_path` and `target_url` fields
 	// have had the secrets replaced.
-	// See more details https://tyk.io/docs/tyk-self-managed/#how-to-access-the-externally-stored-data
+	// For more details, see [Local Secrets](https://tyk.io/docs/tyk-configuration-reference/kv-store-legacy#local-secrets).
 	Secrets map[string]string `json:"secrets" structviewer:"obfuscate"`
 
 	// Override the default error code and or message returned by middleware.
@@ -1824,4 +1842,18 @@ func processCustom(prefix string, c *Config, custom ...func(prefix string, c *Co
 		}
 	}
 	return nil
+}
+
+// DefaultLegacyTLSDefaults is the value of legacy_tls_defaults when it is not set.
+// It differs per release line: off on master, on in LTS lines that kept the
+// pre-Go 1.27 TLS defaults.
+const DefaultLegacyTLSDefaults = false
+
+// LegacyTLSDefaultsEnabled returns legacy_tls_defaults, or the release default
+// when it is not set.
+func (c *Config) LegacyTLSDefaultsEnabled() bool {
+	if c == nil || c.LegacyTLSDefaults == nil {
+		return DefaultLegacyTLSDefaults
+	}
+	return *c.LegacyTLSDefaults
 }

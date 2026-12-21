@@ -164,10 +164,10 @@ func TestMCPAggregatorSelectsByTheNameTheProxyExposes(t *testing.T) {
 		Post: &openapi3.Operation{OperationID: "create_issue", Summary: "Create issue", Responses: openapi3.NewResponses()},
 	})
 	proxyDoc := mcpRuntimeDoc("github-mcp", oas.AdapterLoopURL("github-rest"))
-	proxyDoc.SetTykMCPServerExtension(&oas.TykMCPServer{Primitives: []oas.TykMCPServerPrimitive{{
-		Source: oas.TykMCPServerSource{OperationID: "list_issues"},
-		Name:   "list_open_issues",
-	}}})
+	proxyDoc.SetTykMCPServerExtension(&oas.TykMCPServer{Primitives: []oas.TykMCPServerPrimitive{
+		{Source: oas.TykMCPServerSource{OperationID: "list_issues"}, Name: "list_open_issues", Allow: boolPtr(true)},
+		{Source: oas.TykMCPServerSource{OperationID: "create_issue"}, Allow: boolPtr(true)},
+	}})
 	load := func(tools ...string) {
 		ts.Gw.LoadAPI(
 			requireToken(mcpRuntimeOASSpec(source, false)),

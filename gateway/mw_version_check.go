@@ -137,7 +137,7 @@ outside:
 	if v.Spec.IsMCP() && httpctx.IsJsonRPCRouting(r) && mcp.IsPrimitiveVEMPath(r.URL.Path) {
 		allowListEnabled := v.getPrimitiveAllowListFlag(r.URL.Path)
 		if allowListEnabled {
-			if err := v.checkVEMWhiteListEntry(r.URL.Path, versionPaths, "access to this resource has been disallowed"); err != nil {
+			if err := v.checkVEMWhiteListEntry(r, r.URL.Path, versionPaths, "access to this resource has been disallowed"); err != nil {
 				return err, http.StatusForbidden
 			}
 		}
@@ -149,7 +149,7 @@ outside:
 	// path, e.g., /mcp-operation:tools/call, /mcp-operation:resources/read, /mcp-operation:prompts/get
 	if v.Spec.IsMCP() && httpctx.IsJsonRPCRouting(r) && strings.HasPrefix(r.URL.Path, jsonrpc.MethodVEMPrefix) {
 		if v.Spec.OperationsAllowListEnabled {
-			if err := v.checkVEMWhiteListEntry(r.URL.Path, versionPaths, "Access to this operation has been disallowed"); err != nil {
+			if err := v.checkVEMWhiteListEntry(r, r.URL.Path, versionPaths, "Access to this operation has been disallowed"); err != nil {
 				return err, http.StatusForbidden
 			}
 		}
@@ -242,9 +242,9 @@ func (v *VersionCheck) getPrimitiveAllowListFlag(path string) bool {
 
 // checkVEMWhiteListEntry checks if a VEM path has a WhiteList entry.
 // Returns an error if allowlist is active but no WhiteList entry is found.
-func (v *VersionCheck) checkVEMWhiteListEntry(path string, versionPaths []URLSpec, errorMessage string) error {
+func (v *VersionCheck) checkVEMWhiteListEntry(r *http.Request, path string, versionPaths []URLSpec, errorMessage string) error {
 	for i := range versionPaths {
-		if versionPaths[i].Status == WhiteList && versionPaths[i].matchesPath(path, v.Spec) {
+		if versionPaths[i].Status == WhiteList && versionPaths[i].matchesPath(r, path, v.Spec) {
 			return nil // WhiteList entry found
 		}
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/TykTechnologies/gorpc"
 
 	"github.com/TykTechnologies/tyk-pump/serializer"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/uuid"
 	tyklog "github.com/TykTechnologies/tyk/log"
 )
@@ -299,11 +300,11 @@ func initializeClient() {
 	}
 
 	if values.Config().UseSSL {
-		clientCfg := &tls.Config{
+		clientCfg := crypto.ClientTLSDefaults(&tls.Config{
 			InsecureSkipVerify: values.Config().SSLInsecureSkipVerify,
 			MinVersion:         values.Config().SSLMinVersion,
 			MaxVersion:         values.Config().SSLMaxVersion,
-		}
+		})
 		clientSingleton = gorpc.NewTLSClient(values.Config().ConnectionString, clientCfg)
 	} else {
 		clientSingleton = gorpc.NewTCPClient(values.Config().ConnectionString)
@@ -334,11 +335,11 @@ func setupDialFunction(connID string) {
 		useSSL := values.Config().UseSSL
 
 		if useSSL {
-			cfg := &tls.Config{
+			cfg := crypto.ClientTLSDefaults(&tls.Config{
 				InsecureSkipVerify: values.Config().SSLInsecureSkipVerify,
 				MinVersion:         values.Config().SSLMinVersion,
 				MaxVersion:         values.Config().SSLMaxVersion,
-			}
+			})
 
 			conn, err = tls.DialWithDialer(dialer, "tcp", addr, cfg)
 		} else {

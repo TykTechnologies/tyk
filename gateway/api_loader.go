@@ -841,6 +841,7 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		r.URL.Scheme = "http"
+		ctxClearMCPToolCallKeepsListenPath(r)
 		if methodOverride := r.URL.Query().Get("method"); methodOverride != "" {
 			r.Method = methodOverride
 		}
@@ -898,8 +899,11 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if d.SH.Spec.target.Scheme == "tyk" {
 		// Paired proxies hand their session to the synthetic adapter, which
-		// derives the MCP session owner from it.
-		if !d.SH.Spec.IsPairedMCPAdapterProxy() {
+		// derives the MCP session owner from it. The aggregator's loop trust
+		// ends at the member: only the session is handed over.
+		if d.SH.Spec.IsPairedMCPAdapterProxy() {
+			ctxSetMCPAggregatorLoopTrust(r, nil)
+		} else {
 			endMCPAggregatorLoopSession(r)
 		}
 		handler, targetSpec, found := d.Gw.findInternalHTTPHandlerForLoop(d.SH.Spec.target.Host, d.SH.Spec, r)
@@ -910,7 +914,7 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		targetUrl, err := d.SH.Spec.getRedirectTargetUrl(ctxGetInternalRedirectTarget(r))
+		targetUrl, err := d.SH.Spec.getRedirectTargetUrl(r, ctxGetInternalRedirectTarget(r))
 
 		if err != nil {
 			log.Errorf("failed to create internal redirect url: %s", err)
@@ -926,6 +930,9 @@ func (d *DummyProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		d.SH.Spec.SanitizeProxyPaths(r)
+		// Defensive: the mark only applies to the source API and its child
+		// versions, so it matters only if this upstream loops back into them.
+		ctxClearMCPToolCallKeepsListenPath(r)
 		ctxSetInternalRedirectTarget(r, targetUrl)
 		ctxSetVersionInfo(r, nil)
 		handler.ServeHTTP(w, r)
