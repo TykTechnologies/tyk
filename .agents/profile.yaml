@@ -11,6 +11,7 @@ repositories:
 base_branches:
   - master
   - "release-**"
+  - "feature/**"
 linked_repos:
   - TykTechnologies/tyk-analytics
   - TykTechnologies/tyk-sink
@@ -23,6 +24,9 @@ linked_repos:
   - TykTechnologies/gorpc
 kyt:
   environment: dashboard
+  lane_setup:
+    - ./kyt.sh cp-worktree --from main
+    - ./kyt.sh go-version gomod
 docs:
   guide: AGENTS.md
   topics: docs/agents/

@@ -38,6 +38,7 @@ var requiredFiles = []string{
 	topicsDir + "/compatibility.md",
 	topicsDir + "/internals.md",
 	topicsDir + "/api-definitions.md",
+	topicsDir + "/security.md",
 }
 
 type lineLimit struct {
@@ -502,7 +503,7 @@ func TestRepositoryAgentGuidesHoldTogether(t *testing.T) {
 
 const rootGuide = "# Guide\n\nStart with `/tyk-engineering:implement TT-1234`.\n\n" +
 	"[testing](docs/agents/testing.md) [compatibility](docs/agents/compatibility.md) " +
-	"[internals](docs/agents/internals.md) [api-definitions](docs/agents/api-definitions.md)\n"
+	"[internals](docs/agents/internals.md) [api-definitions](docs/agents/api-definitions.md) [security](docs/agents/security.md)\n"
 
 func validRepository(t *testing.T) fstest.MapFS {
 	t.Helper()
@@ -514,14 +515,14 @@ func validRepository(t *testing.T) fstest.MapFS {
 	if err != nil {
 		t.Fatal(err)
 	}
-	topic := "---\ndescription: When to read it.\npaths: [\"dispatcher/**\"]\n---\n\n# Topic\n"
+	topic := "---\ndescription: When to read it.\npaths: [\"gateway/**\"]\n---\n\n# Topic\n"
 	repo := fstest.MapFS{
-		"AGENTS.md":            {Data: []byte(rootGuide)},
-		"CLAUDE.md":            {Data: []byte("@AGENTS.md\n")},
-		"dispatcher/AGENTS.md": {Data: []byte("# Dispatcher\n")},
-		"dispatcher/CLAUDE.md": {Data: []byte("@AGENTS.md\n")},
-		profileSchemaPath:      {Data: schema},
-		verifySchemaPath:       {Data: verifySchema},
+		"AGENTS.md":         {Data: []byte(rootGuide)},
+		"CLAUDE.md":         {Data: []byte("@AGENTS.md\n")},
+		"gateway/AGENTS.md": {Data: []byte("# Gateway\n")},
+		"gateway/CLAUDE.md": {Data: []byte("@AGENTS.md\n")},
+		profileSchemaPath:   {Data: schema},
+		verifySchemaPath:    {Data: verifySchema},
 		profilePath: {Data: []byte(`schema: project-profile-v1
 contract_version: 2
 product: Tyk Gateway
@@ -532,9 +533,9 @@ docs: {guide: AGENTS.md, topics: docs/agents/}
 slots: {verify: gateway-verify-extra}
 `)},
 		skillsDir + "/gateway-verify-extra/SKILL.md": {Data: []byte("# Verify\n")},
-		"dispatcher/handlers.go":                     {Data: []byte("package dispatcher\n")},
+		"gateway/mw_auth_key.go":                     {Data: []byte("package gateway\n")},
 	}
-	for _, name := range []string{"testing", "compatibility", "internals", "api-definitions"} {
+	for _, name := range []string{"testing", "compatibility", "internals", "api-definitions", "security"} {
 		repo[topicsDir+"/"+name+".md"] = &fstest.MapFile{Data: []byte(topic)}
 	}
 	return repo
@@ -633,12 +634,12 @@ func TestAgentGuideCheckReportsEachBreak(t *testing.T) {
 			want: "SKILL.md: 501 lines, limit 500",
 		},
 		"folder guide without CLAUDE.md": {
-			breakIt: func(repo fstest.MapFS) { delete(repo, "dispatcher/CLAUDE.md") },
-			want:    "dispatcher/AGENTS.md: needs a CLAUDE.md with @AGENTS.md beside it",
+			breakIt: func(repo fstest.MapFS) { delete(repo, "gateway/CLAUDE.md") },
+			want:    "gateway/AGENTS.md: needs a CLAUDE.md with @AGENTS.md beside it",
 		},
 		"CLAUDE.md that does not load the guide": {
-			breakIt: func(repo fstest.MapFS) { repo["dispatcher/CLAUDE.md"].Data = []byte("# Dispatcher\n") },
-			want:    "dispatcher/AGENTS.md: needs a CLAUDE.md with @AGENTS.md beside it",
+			breakIt: func(repo fstest.MapFS) { repo["gateway/CLAUDE.md"].Data = []byte("# Gateway\n") },
+			want:    "gateway/AGENTS.md: needs a CLAUDE.md with @AGENTS.md beside it",
 		},
 		"topic without a header": {
 			breakIt: func(repo fstest.MapFS) { repo[topicsDir+"/compatibility.md"].Data = []byte("# Compatibility\n") },
@@ -652,15 +653,15 @@ func TestAgentGuideCheckReportsEachBreak(t *testing.T) {
 		},
 		"topic paths entry that matches no file": {
 			breakIt: func(repo fstest.MapFS) {
-				repo[topicsDir+"/testing.md"].Data = []byte("---\ndescription: When to read it.\npaths: [\"dispatcher/**\", \"themes/**\"]\n---\n# Testing\n")
+				repo[topicsDir+"/testing.md"].Data = []byte("---\ndescription: When to read it.\npaths: [\"gateway/**\", \"portal/**\"]\n---\n# Testing\n")
 			},
-			want: `docs/agents/testing.md: paths entry "themes/**" matches no file`,
+			want: `docs/agents/testing.md: paths entry "portal/**" matches no file`,
 		},
 		"guide naming a ticket": {
 			breakIt: func(repo fstest.MapFS) {
-				repo["dispatcher/AGENTS.md"].Data = []byte("# Dispatcher\n\nSee TT-19316 for why.\n")
+				repo["gateway/AGENTS.md"].Data = []byte("# Gateway\n\nSee TT-19316 for why.\n")
 			},
-			want: "dispatcher/AGENTS.md: names ticket TT-19316",
+			want: "gateway/AGENTS.md: names ticket TT-19316",
 		},
 		"guide linking an internal page": {
 			breakIt: func(repo fstest.MapFS) {
@@ -670,9 +671,9 @@ func TestAgentGuideCheckReportsEachBreak(t *testing.T) {
 		},
 		"guide names a repository path that does not exist": {
 			breakIt: func(repo fstest.MapFS) {
-				repo[topicsDir+"/compatibility.md"].Data = append(repo[topicsDir+"/compatibility.md"].Data, []byte("Handlers live in `dispatcher/handlers.go` and `dispatcher/gone.go`, beside `TykTechnologies/tyk-analytics:dashboard/api.go`.\n")...)
+				repo[topicsDir+"/compatibility.md"].Data = append(repo[topicsDir+"/compatibility.md"].Data, []byte("Handlers live in `gateway/mw_auth_key.go` and `gateway/gone.go`, beside `TykTechnologies/tyk-analytics:dashboard/api.go`.\n")...)
 			},
-			want: "docs/agents/compatibility.md: names dispatcher/gone.go, which does not exist",
+			want: "docs/agents/compatibility.md: names gateway/gone.go, which does not exist",
 		},
 		"profile names a gate script that does not exist": {
 			breakIt: func(repo fstest.MapFS) {

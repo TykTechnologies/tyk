@@ -25,7 +25,7 @@ File names in `gateway/` show the role: `mw_*` request middleware, `res_handler_
 ## Build and run
 
 - `task setup`: once, installs the development tools and git hooks.
-- `go build -tags goplugin .`: open source build. Use `-tags goplugin,dev` to include Enterprise code. Go plugins need cgo.
+- `go build -tags goplugin .`: open source build. `-tags goplugin,ee` builds the Enterprise edition. `dev` also turns on Enterprise code, plus development-only settings, so keep it for tests and local runs ([docs/agents/testing.md](docs/agents/testing.md#editions-and-build-tags)). Go plugins need cgo.
 
 ## Tests
 
@@ -46,7 +46,7 @@ Tyk engineers: put the Jira key in both the branch name and the pull request tit
 - Everything in the chain runs on every request. Do work at load (`Init`, `EnabledForSpec`), not per request; avoid reading whole bodies and extra Redis calls. Add a `-benchmem` benchmark for changes to the hot path and put before and after numbers in the pull request.
 - Upgrades must not change behaviour: add fields and settings, do not rename or remove them, and keep status codes and error bodies. When a change cannot be compatible, stop and ask. Details: [docs/agents/compatibility.md](docs/agents/compatibility.md).
 - New authentication, access and limit checks fail closed: when one cannot decide, it rejects the request. Ask before changing how an existing check behaves.
-- Never log keys, tokens or secrets.
+- Never log keys, tokens or secrets. Access checks, key handling and secrets: [docs/agents/security.md](docs/agents/security.md).
 - Enterprise features belong in `ee/`. Import them only from files with the `ee || dev` tag, so they stay out of the open source build.
 - A control API change updates `swagger.yml` in the same pull request.
 - Doc comments in `config/` and `apidef/oas/` feed the public reference documentation: write them for customers.
@@ -79,3 +79,4 @@ What each of them relies on, and the order to merge in: [docs/agents/compatibili
 | [docs/agents/api-definitions.md](docs/agents/api-definitions.md) | Adding or changing a field in a Classic or OAS API definition, or building an OAS-only feature |
 | [docs/agents/compatibility.md](docs/agents/compatibility.md) | Changing an exported package, a setting, an RPC call, a plugin message, stored data, or anything another repository uses |
 | [docs/agents/testing.md](docs/agents/testing.md) | Adding or changing a test, choosing build tags, or deciding whether a pull request is ready |
+| [docs/agents/security.md](docs/agents/security.md) | Touching authentication or access middleware, the control API, keys, certificates, secrets in settings or definitions, or what the Gateway logs |
