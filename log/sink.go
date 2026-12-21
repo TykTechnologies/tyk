@@ -60,6 +60,15 @@ func NewSink(
 	}
 }
 
+// NewHookSink passes entries to hook formatted with formatter. A hook that formats with
+// entry.String() (the logrus syslog hook) gets nothing from the logger itself, whose
+// formatter writes nothing since output is formatted per sink.
+func NewHookSink(hook logrus.Hook, formatter logrus.Formatter) *Sink {
+	sink := NewSink(io.Discard, formatter, AcceptorAllowAll)
+	sink.logger.AddHook(hook)
+	return sink
+}
+
 // NewSinkFromConfig builds a sink. Level, format and output names are case-insensitive;
 // anything missing or unrecognised is an error.
 func NewSinkFromConfig(cfg SinkConfig) (*Sink, error) {

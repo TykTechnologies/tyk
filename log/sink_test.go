@@ -211,3 +211,29 @@ func TestUncoveredLevels(t *testing.T) {
 	assert.Equal(t, []logrus.Level{logrus.PanicLevel, logrus.FatalLevel, logrus.ErrorLevel}, UncoveredLevels(logrus.InfoLevel, debugToWarn))
 	assert.Len(t, UncoveredLevels(logrus.DebugLevel), 6, "no sinks at all")
 }
+
+// stringHook records what entry.String() gives, as the logrus syslog hook sends it.
+type stringHook struct {
+	lines []string
+}
+
+func (h *stringHook) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (h *stringHook) Fire(entry *logrus.Entry) error {
+	line, err := entry.String()
+	h.lines = append(h.lines, line)
+	return err
+}
+
+func TestNewHookSink(t *testing.T) {
+	hook := &stringHook{}
+	logger := Build(func(b *Builder) {
+		b.WithLevel(logrus.InfoLevel)
+	})
+
+	logger.AttachSinker(NewHookSink(hook, &mockFormatter{}))
+	logger.WithField("prefix", "main").Error("error-entry")
+	logger.Info("info-entry")
+
+	assert.Equal(t, []string{"error-entry", "info-entry"}, hook.lines, "the hook formats with the sink formatter, not the logger's")
+}
