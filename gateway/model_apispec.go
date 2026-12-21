@@ -579,11 +579,11 @@ func (oasEndpointMatcher) grants(r *http.Request, spec *URLSpec, api *APISpec) b
 
 // classicEndpointMatcher keeps legacyEndpointMatcher for Tyk Classic APIs,
 // except for allow list and ignoreAuthentication entries: those are matched
-// against the path proxied upstream, as matching them against the full URL can
-// approve one endpoint and proxy another. The full URL is still tried for them
-// where it is the path proxied upstream (listen path not stripped) and for VEM
-// paths, which have no listen path. Endpoint-level middleware, block list and
-// internal entries keep the legacy matching unchanged.
+// only against the path proxied upstream, as matching them against the full
+// URL or a version-stripped form can approve one endpoint and proxy another.
+// They keep the legacy matching where the listen path is not stripped and for
+// VEM paths, which have no listen path. Endpoint-level middleware, block list
+// and internal entries keep the legacy matching unchanged.
 type classicEndpointMatcher struct{}
 
 func (classicEndpointMatcher) matchPath(r *http.Request, path string, api *APISpec) string {
@@ -595,15 +595,12 @@ func (classicEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPat
 		return legacyEndpointMatcher{}.matchesPath(r, spec, reqPath, api)
 	}
 
-	clean := api.stripListenPathFor(r, reqPath)
-	noVersion := api.StripVersionPath(clean)
-	// match /users
-	if noVersion != clean && spec.spec.MatchString(noVersion) {
-		return true
-	}
-	// match /v3/users; the full URL is not the path proxied upstream, so
-	// matching it could approve one endpoint and proxy another.
-	return spec.spec.MatchString(clean)
+	// Match only the path proxied upstream. The full URL is not it, and
+	// neither is StripVersionPath(clean): VersionCheck has already removed a
+	// stripped URL version segment from the request path, and with header or
+	// query versioning there is none, so StripVersionPath would drop a
+	// segment that is still proxied (/admin/users would match /users).
+	return spec.spec.MatchString(api.stripListenPathFor(r, reqPath))
 }
 
 // grantsAccess reports whether a matched entry lets a request through the

@@ -342,3 +342,66 @@ func TestClassicAllowList_URLVersioning(t *testing.T) {
 		})
 	}
 }
+
+// TestClassicAllowList_VersioningPrefixMatching checks that a Tyk Classic
+// allow list entry does not match a path with an extra leading segment when
+// strip_versioning_data is on. VersionCheck has already removed a URL version
+// segment before the allow list runs, and header or query versioning puts no
+// version in the path, so stripping a "version" segment again would approve
+// /admin/users for /users and proxy /admin/users upstream.
+func TestClassicAllowList_VersioningPrefixMatching(t *testing.T) {
+	const versionKey = "x-api-version"
+
+	testCases := []struct {
+		location string
+		path     func(path string) string
+		headers  map[string]string
+	}{
+		{
+			location: apidef.URLLocation,
+			path:     func(path string) string { return "/lp/v1" + path },
+		},
+		{
+			location: apidef.HeaderLocation,
+			path:     func(path string) string { return "/lp" + path },
+			headers:  map[string]string{versionKey: "v1"},
+		},
+		{
+			location: apidef.URLParamLocation,
+			path:     func(path string) string { return "/lp" + path + "?" + versionKey + "=v1" },
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run("location="+tc.location, func(t *testing.T) {
+			ts := StartTest(func(globalConf *config.Config) {
+				globalConf.HttpServerOptions.EnablePathPrefixMatching = true
+			})
+			defer ts.Close()
+
+			ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+				spec.Proxy.ListenPath = "/lp"
+				spec.Proxy.StripListenPath = true
+				spec.UseKeylessAccess = true
+				spec.VersionData.NotVersioned = false
+				spec.VersionDefinition.Location = tc.location
+				spec.VersionDefinition.Key = versionKey
+				spec.VersionDefinition.StripVersioningData = true
+				spec.VersionData.Versions = map[string]apidef.VersionInfo{
+					"v1": {
+						Name:             "v1",
+						UseExtendedPaths: true,
+						ExtendedPaths: apidef.ExtendedPathsSet{
+							WhiteList: []apidef.EndPointMeta{{Path: "/users", Method: http.MethodGet}},
+						},
+					},
+				}
+			})
+
+			_, _ = ts.Run(t, []test.TestCase{
+				{Path: tc.path("/users"), Headers: tc.headers, Code: http.StatusOK, BodyMatch: `"Url":"/users`},
+				{Path: tc.path("/admin/users"), Headers: tc.headers, Code: http.StatusForbidden},
+			}...)
+		})
+	}
+}
