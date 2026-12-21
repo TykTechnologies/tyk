@@ -1,0 +1,11 @@
+# How /verify builds and tests the Gateway after merge. Follows .agents/verify-slot-v1.schema.json.
+schema: verify-slot-v1
+product: Tyk Gateway
+environment: dashboard
+paired: [TykTechnologies/tyk-analytics]
+tests:
+  - name: test-databases
+    run: ./kyt.sh test-env up
+  - name: go
+    run: ./kyt.sh tool test-go run gateway --base={parent}
+transition: Ready for Testing

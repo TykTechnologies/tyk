@@ -21,10 +21,15 @@ linked_repos:
   - TykTechnologies/opentelemetry
   - TykTechnologies/kin-openapi
   - TykTechnologies/gorpc
+kyt:
+  environment: dashboard
 docs:
   guide: AGENTS.md
+  topics: docs/agents/
   api: swagger.yml
   public: TykTechnologies/tyk-docs:api-management/
+proof:
+  project: tyk
 review:
   lenses: [correctness, tests, security, compatibility]
   known_failing_checks:
@@ -38,4 +43,7 @@ review:
       why: Explained only on a draft, or while dep-guard is red, which it waits for.
     - name: validate
       why: The Jira linter. Explained only on a release-bot pull request, whose branch starts with merge/release-; the linter rejects the bot's branch and title.
+    - name: Visor
+      why: The AI reviewer's lenses fail when they post findings. Read them; a red lens is review feedback, not a broken build.
   paired_repos: [TykTechnologies/tyk-analytics]
+  gate_script: .agents/review/check.sh
