@@ -9,12 +9,12 @@ import (
 	"os"
 	"strings"
 
-	log "github.com/sirupsen/logrus"
-
 	kingpin "github.com/alecthomas/kingpin/v2"
+	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/importer"
+	tyklog "github.com/TykTechnologies/tyk/log"
 )
 
 const (
@@ -23,8 +23,6 @@ const (
 )
 
 var (
-	imp *Importer = &Importer{}
-
 	errUnknownMode = errors.New("unknown mode")
 )
 
@@ -41,10 +39,12 @@ type Importer struct {
 	asMock         *bool
 	forAPI         *string
 	asVersion      *string
+	log            *logrus.Entry
 }
 
-// AddTo initializes an importer object.
-func AddTo(app *kingpin.Application) {
+// AddTo registers the import command on app; it logs through log.
+func AddTo(app *kingpin.Application, log *tyklog.Logger) {
+	imp := &Importer{log: log.NewEntry()}
 	cmd := app.Command(cmdName, cmdDesc)
 	imp.input = cmd.Arg("input file", "e.g. blueprint.json, swagger.json, service.wsdl etc.").String()
 	imp.swaggerMode = cmd.Flag("swagger", "Use Swagger mode").Bool()
@@ -65,20 +65,20 @@ func (i *Importer) Import(_ *kingpin.ParseContext) (err error) {
 	if *i.swaggerMode {
 		err = i.handleSwaggerMode()
 		if err != nil {
-			log.Fatal(err)
+			i.log.Fatal(err)
 		}
 	} else if *i.bluePrintMode {
 		err = i.handleBluePrintMode()
 		if err != nil {
-			log.Fatal(err)
+			i.log.Fatal(err)
 		}
 	} else if *i.wsdlMode {
 		err = i.handleWSDLMode()
 		if err != nil {
-			log.Fatal(err)
+			i.log.Fatal(err)
 		}
 	} else {
-		log.Fatal(errUnknownMode)
+		i.log.Fatal(errUnknownMode)
 	}
 	os.Exit(0)
 	return nil
@@ -276,7 +276,7 @@ func (i *Importer) handleWSDLMode() error {
 func (i *Importer) printDef(def *apidef.APIDefinition) {
 	asJSON, err := json.MarshalIndent(def, "", "    ")
 	if err != nil {
-		log.Error("Marshalling failed: ", err)
+		i.log.Error("Marshalling failed: ", err)
 	}
 
 	// The id attribute is for BSON only and breaks the parser if it's empty, cull it here.
