@@ -101,6 +101,8 @@ jobs:
       - name: Save Go caches
         if: ${{ !cancelled() && steps.golangci.conclusion != 'skipped' }}
         uses: TykTechnologies/github-actions/.github/actions/go-cache-save@TT-20254-go-cache-actions
+        with:
+          build-succeeded: ${{ steps.golangci.outcome == 'success' }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: ${{ always() }}
@@ -200,6 +202,7 @@ jobs:
         if: ${{ !cancelled() && steps.ci-tests.conclusion != 'skipped' }}
         uses: TykTechnologies/github-actions/.github/actions/go-cache-save@TT-20254-go-cache-actions
         with:
+          build-succeeded: ${{ steps.ci-tests.outcome == 'success' }}
           modules: true
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
