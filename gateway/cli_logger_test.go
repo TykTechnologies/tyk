@@ -12,7 +12,7 @@ import (
 	tyklog "github.com/TykTechnologies/tyk/log"
 )
 
-func Test_initCLILogger(t *testing.T) {
+func Test_initEnvLogger(t *testing.T) {
 	run := func(t *testing.T, env map[string]string, logEntries func(l *tyklog.Logger)) (stdout, stderr string) {
 		t.Helper()
 		cli.InitTest(t, nil)
@@ -25,7 +25,7 @@ func Test_initCLILogger(t *testing.T) {
 		captureStdout := captureStream(t, &os.Stdout)
 		captureStderr := captureStream(t, &os.Stderr)
 		l := tyklog.New()
-		initCLILogger(l)
+		initEnvLogger(l)
 		logEntries(l)
 		stdout, stderr = captureStdout(), captureStderr()
 

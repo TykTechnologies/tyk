@@ -1251,7 +1251,7 @@ func (s *Test) newGateway(genConf func(globalConf *config.Config)) *Gateway {
 		}
 	}
 
-	cli.Init(confPaths, log, initCLILogger)
+	cli.Init(confPaths, log, initEnvLogger)
 
 	gw.initLogger(log)
 	err = gw.initSystem()

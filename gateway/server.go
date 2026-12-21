@@ -1730,8 +1730,9 @@ func (gw *Gateway) initLogger(l *tyklog.Logger) {
 	gw.logFormat = initLoggerFrom(l, gw.GetConfig(), gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == "")
 }
 
-// initCLILogger sets up l for CLI subcommands from the environment only; the configuration file is not read.
-func initCLILogger(l *tyklog.Logger) {
+// initEnvLogger sets up l from the environment only, for CLI subcommands and for a start-up
+// that fails before any configuration is loaded.
+func initEnvLogger(l *tyklog.Logger) {
 	initLoggerFrom(l, config.Config{}, false)
 }
 
@@ -2391,7 +2392,7 @@ func Start() {
 	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGINT)
 
 	// Initialize everything else as normal
-	cli.Init(confPaths, log, initCLILogger)
+	cli.Init(confPaths, log, initEnvLogger)
 	cli.Parse()
 	// Stop gateway process if not running in "start" mode:
 	if !cli.DefaultMode {
@@ -2551,6 +2552,7 @@ func initGateway(ctx context.Context, l *tyklog.Logger) (*Gateway, config.Config
 
 		defaultConfig, err := config.NewDefaultWithEnv()
 		if err != nil {
+			initEnvLogger(l)
 			mainLog.Fatalf("Error falling back to default config with env: %v", err)
 		}
 		gwConfig = *defaultConfig

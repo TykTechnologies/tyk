@@ -461,6 +461,46 @@ func Test_GW_startupEntriesWrittenWhileKVBlocks(t *testing.T) {
 	assert.Equal(t, "info", version["level"])
 }
 
+// A start-up that cannot build any configuration logs its fatal in the format and level from the environment.
+func Test_GW_initGateway_fatalWithoutConfigUsesEnvLogger(t *testing.T) {
+	logSetupMu.Lock()
+	t.Cleanup(logSetupMu.Unlock)
+	cli.InitTest(t, nil)
+	restoreStandardLogger(t)
+	t.Setenv(tyklog.EnvTykGwLogformat, "json")
+	t.Setenv("TYK_GW_LISTENPORT", "notanumber")
+
+	confPath := filepath.Join(t.TempDir(), "tyk.conf")
+	require.NoError(t, os.WriteFile(confPath, []byte(`{}`), 0o600))
+	*cli.Conf = confPath
+	origConfPaths := confPaths
+	t.Cleanup(func() { confPaths = origConfPaths })
+
+	stderr := captureStream(t, &os.Stderr)
+	inner := log.AsLogrus()
+	restoreLogrusLogger(t, inner)
+	origExit := inner.ExitFunc
+	t.Cleanup(func() { inner.ExitFunc = origExit })
+	inner.ExitFunc = func(int) { runtime.Goexit() }
+	t.Cleanup(log.Reset())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = initGateway(t.Context(), log)
+	}()
+	<-done
+
+	lines := nonEmptyLines(stderr())
+	require.NotEmpty(t, lines)
+	for _, line := range lines {
+		var entry map[string]any
+		require.NoErrorf(t, json.Unmarshal([]byte(line), &entry), "not a JSON line: %s", line)
+		assert.NotEqual(t, "debug", entry["level"], line)
+	}
+	assert.Contains(t, lines[len(lines)-1], `"message":"Error falling back to default config with env:`)
+}
+
 func Test_GW_setupLogger_propagatesToStandardLogger(t *testing.T) {
 	cli.InitTest(t, nil)
 	stderr := captureStream(t, &os.Stderr)
