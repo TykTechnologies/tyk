@@ -15,9 +15,10 @@ import (
 
 	"github.com/TykTechnologies/goverify"
 	"github.com/TykTechnologies/tyk/apidef"
-	logger "github.com/TykTechnologies/tyk/log"
+	tyklog "github.com/TykTechnologies/tyk/log"
 
 	kingpin "github.com/alecthomas/kingpin/v2"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -30,15 +31,11 @@ const (
 )
 
 var (
-	bundler *Bundler = &Bundler{}
-
 	errNoHooks      = errors.New("No hooks defined")
 	errNoDriver     = errors.New("No driver specified")
 	errManifestLoad = errors.New("Couldn't load manifest file")
 	errBundleData   = errors.New("Couldn't read/write bundle data")
 	errBundleSign   = errors.New("Couldn't sign bundle")
-
-	log = logger.Get().WithField("prefix", "tyk")
 )
 
 // Bundler wraps the bundler data structure.
@@ -47,6 +44,8 @@ type Bundler struct {
 	bundlePath   *string
 	skipSigning  *bool
 	manifestPath *string
+	log          *logrus.Entry
+	stdin        io.Reader
 }
 
 // Bundle is the entrypoint function for this subcommand.
@@ -61,13 +60,13 @@ func (b *Bundler) Build(ctx *kingpin.ParseContext) error {
 	skipSigning := *b.skipSigning
 	key := *b.keyPath
 
-	log.Infof("Building bundle using '%s'", manifestPath)
+	b.log.Infof("Building bundle using '%s'", manifestPath)
 	manifest, err := b.loadManifest(manifestPath)
 	if err != nil {
 		return err
 	}
 	if bundlePath == defaultBundlePath {
-		log.Warningf("Using default bundle path '%s'", defaultBundlePath)
+		b.log.Warningf("Using default bundle path '%s'", defaultBundlePath)
 	}
 
 	// Write the file:
@@ -89,14 +88,14 @@ func (b *Bundler) Build(ctx *kingpin.ParseContext) error {
 
 	if key == "" {
 		if skipSigning {
-			log.Warning("The bundle will be unsigned")
+			b.log.Warning("The bundle will be unsigned")
 		} else {
-			log.Warning("The bundle will be unsigned, type \"y\" or \"yes\" to confirm:")
-			reader := bufio.NewReader(os.Stdin)
+			b.log.Warning("The bundle will be unsigned, type \"y\" or \"yes\" to confirm:")
+			reader := bufio.NewReader(b.stdin)
 			text, _ := reader.ReadString('\n')
 			ch := text[0:1]
 			if ch != "y" {
-				log.Fatal("Aborting")
+				b.log.Fatal("Aborting")
 			}
 		}
 	} else {
@@ -141,7 +140,7 @@ func (b *Bundler) Build(ctx *kingpin.ParseContext) error {
 	if err != nil {
 		return err
 	}
-	log.Infof("Wrote '%s' (%d bytes)", bundlePath, buf.Len())
+	b.log.Infof("Wrote '%s' (%d bytes)", bundlePath, buf.Len())
 	return nil
 }
 
@@ -155,7 +154,7 @@ func (b *Bundler) sign(key string, manifest *apidef.BundleManifest, bundle *byte
 		return err
 	}
 	manifest.Signature = base64.StdEncoding.EncodeToString(signed)
-	log.Infof("Signing bundle with key '%s'", key)
+	b.log.Infof("Signing bundle with key '%s'", key)
 	return nil
 }
 
@@ -207,14 +206,15 @@ func (b *Bundler) loadManifest(path string) (manifest *apidef.BundleManifest, er
 	return manifest, err
 }
 
-// AddTo initializes an importer object.
-func AddTo(app *kingpin.Application) {
+// AddTo registers the bundle commands on app; they log through log.
+func AddTo(app *kingpin.Application, log *tyklog.Logger) {
+	b := &Bundler{log: log.WithField("prefix", "tyk"), stdin: os.Stdin}
 	cmd := app.Command(cmdName, cmdDesc)
 
 	buildCmd := cmd.Command("build", "Build a new plugin bundle using a manifest file and its specified files")
-	bundler.keyPath = buildCmd.Flag("key", "Key for bundle signature").Short('k').String()
-	bundler.bundlePath = buildCmd.Flag("output", "Output file").Short('o').Default(defaultBundlePath).String()
-	bundler.skipSigning = buildCmd.Flag("skip-signing", "Skip bundle signing").Short('y').Bool()
-	bundler.manifestPath = buildCmd.Flag("manifest", "Path to manifest file").Default(defaultManifestPath).Short('m').String()
-	buildCmd.Action(bundler.Build)
+	b.keyPath = buildCmd.Flag("key", "Key for bundle signature").Short('k').String()
+	b.bundlePath = buildCmd.Flag("output", "Output file").Short('o').Default(defaultBundlePath).String()
+	b.skipSigning = buildCmd.Flag("skip-signing", "Skip bundle signing").Short('y').Bool()
+	b.manifestPath = buildCmd.Flag("manifest", "Path to manifest file").Default(defaultManifestPath).Short('m').String()
+	buildCmd.Action(b.Build)
 }
