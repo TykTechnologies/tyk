@@ -60,7 +60,13 @@ jobs:
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          cache: false
+
+      - name: Restore Go caches
+        id: go-cache
+        uses: TykTechnologies/github-actions/.github/actions/go-cache-restore@production
+        with:
+          name: lint
 
       - name: Setup CI Tooling
         uses: shrink/actions-docker-extract@04c17c51a5b9fd93b7aed2e05e86c8fe2d90ee52  # v3
@@ -79,6 +85,7 @@ jobs:
           task --exit-code lint:check-git-state MESSAGE="task tidy made git state dirty, please run task lint locally and update PR"
 
       - name: golangci-lint
+        id: golangci
         uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9  # v8
         timeout-minutes: 20
         with:
@@ -88,7 +95,13 @@ jobs:
           # Generates: text to stdout + checkstyle JSON for SonarQube
           args: --issues-exit-code=0 -v ./...
           skip-cache: false
-          skip-save-cache: false
+          skip-save-cache: ${{ steps.go-cache.outputs.save != 'true' }}
+
+      - name: Save Go caches
+        if: ${{ !cancelled() && steps.golangci.conclusion != 'skipped' }}
+        uses: TykTechnologies/github-actions/.github/actions/go-cache-save@production
+        with:
+          build-succeeded: ${{ steps.golangci.outcome == 'success' }}
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: ${{ always() }}
@@ -151,7 +164,13 @@ jobs:
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          cache: false
+
+      - name: Restore Go caches
+        id: go-cache
+        uses: TykTechnologies/github-actions/.github/actions/go-cache-restore@production
+        with:
+          name: test
 
       - name: Install Dependencies
         id: dependencies
@@ -175,6 +194,13 @@ jobs:
         run: |
           task test:e2e-combined args="-race -timeout=15m"
           task test:coverage
+
+      - name: Save Go caches
+        if: ${{ !cancelled() && steps.ci-tests.conclusion != 'skipped' }}
+        uses: TykTechnologies/github-actions/.github/actions/go-cache-save@production
+        with:
+          build-succeeded: ${{ steps.ci-tests.outcome == 'success' }}
+          modules: true
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: ${{ always() }}
