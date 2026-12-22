@@ -25,6 +25,7 @@ const (
 	stormWindow             = time.Second
 	stormInitialInterval    = 10 * time.Millisecond
 	stormMaxInterval        = 100 * time.Millisecond
+	stormEarlyDropThreshold = 200 * time.Millisecond
 	stormStepsToMaxInterval = 4 // 10, 20, 40, 80 ms, then 100 ms
 	stormGrowWindow         = 5 * stormMaxInterval
 
@@ -163,24 +164,21 @@ func useStormBackOff(t *testing.T) *atomic.Int64 {
 			backoff.WithMaxElapsedTime(0),
 		)
 	})
-	useStormHealthPolicy(t, func() healthPolicy { return newAnyBytePolicy(earlyDropThreshold) })
-	t.Cleanup(func() { SetReconnectBackOff(newDefaultReconnectBackOff) })
+	oldThreshold := useStormThreshold(stormEarlyDropThreshold)
+	t.Cleanup(func() {
+		SetReconnectBackOff(newDefaultReconnectBackOff)
+		useStormThreshold(oldThreshold)
+	})
 
 	return &created
 }
 
-func useStormHealthPolicy(t *testing.T, newPolicy func() healthPolicy) {
-	t.Helper()
-
+func useStormThreshold(threshold time.Duration) (old time.Duration) {
 	reconnectBackOffMu.Lock()
-	reconnectHealthFactory = newPolicy
-	reconnectBackOffMu.Unlock()
+	defer reconnectBackOffMu.Unlock()
 
-	t.Cleanup(func() {
-		reconnectBackOffMu.Lock()
-		reconnectHealthFactory = newDefaultHealthPolicy
-		reconnectBackOffMu.Unlock()
-	})
+	old, earlyDropThreshold = earlyDropThreshold, threshold
+	return old
 }
 
 func stormOneByteAccepted(t *testing.T) (accepted, bound int64) {
@@ -276,7 +274,7 @@ func TestReconnectStorm(t *testing.T) {
 		assert.Empty(t, entriesWithMessage(hook, earlyDropMessage))
 	})
 
-	t.Run("a successful call resets the backoff so the next reconnect is not delayed", func(t *testing.T) {
+	t.Run("a connection open past the threshold resets the backoff", func(t *testing.T) {
 		useStormBackOff(t)
 		server := startStormServer(t, true)
 		startStormClient(t, server.ln.Addr().String())
@@ -284,6 +282,7 @@ func TestReconnectStorm(t *testing.T) {
 		time.Sleep(stormGrowWindow)
 		server.dropping.Store(false)
 		require.NoError(t, callUntil(time.Now().Add(stormMaxInterval+stormRecoveryMargin)))
+		time.Sleep(stormMaxInterval + stormEarlyDropThreshold)
 
 		before := server.accepted.Load()
 		start := time.Now()
@@ -323,7 +322,6 @@ func TestReconnectStorm(t *testing.T) {
 
 	t.Run("a peer that writes one byte and closes sees a bounded number of connection attempts", func(t *testing.T) {
 		useStormBackOff(t)
-		useStormHealthPolicy(t, newDefaultHealthPolicy)
 
 		accepted, bound := stormOneByteAccepted(t)
 

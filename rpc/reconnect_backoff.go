@@ -15,14 +15,12 @@ const (
 	reconnectMultiplier          = 2
 	reconnectRandomizationFactor = 0.5
 	reconnectMaxInterval         = 10 * time.Second
-
-	earlyDropThreshold = 5 * time.Second
 )
 
 var (
 	reconnectBackOffMu      sync.RWMutex
 	reconnectBackOffFactory = newDefaultReconnectBackOff
-	reconnectHealthFactory  = newDefaultHealthPolicy
+	earlyDropThreshold      = 5 * time.Second
 )
 
 // SetReconnectBackOff sets the strategy used to delay redials after connections dropped right after opening.
@@ -49,7 +47,7 @@ var errReconnectStopped = errors.New("rpc client stopped, not dialling")
 type reconnectBackOff struct {
 	mu          sync.Mutex
 	newStrategy func() backoff.BackOff
-	newPolicy   func() healthPolicy
+	threshold   time.Duration
 	free        []*reconnectSlot
 	stopped     chan struct{}
 	stopOnce    sync.Once
@@ -65,12 +63,12 @@ type reconnectSlot struct {
 
 func newReconnectBackOff() *reconnectBackOff {
 	reconnectBackOffMu.RLock()
-	newStrategy, newPolicy := reconnectBackOffFactory, reconnectHealthFactory
+	newStrategy, threshold := reconnectBackOffFactory, earlyDropThreshold
 	reconnectBackOffMu.RUnlock()
 
 	return &reconnectBackOff{
 		newStrategy: newStrategy,
-		newPolicy:   newPolicy,
+		threshold:   threshold,
 		stopped:     make(chan struct{}),
 		now:         time.Now,
 		after:       time.After,
@@ -165,7 +163,6 @@ func (r *reconnectBackOff) track(conn net.Conn, slot *reconnectSlot) net.Conn {
 		backOff:  r,
 		slot:     slot,
 		openedAt: r.now(),
-		policy:   r.newPolicy(),
 	}
 }
 
@@ -175,14 +172,7 @@ type trackedConn struct {
 	backOff   *reconnectBackOff
 	slot      *reconnectSlot
 	openedAt  time.Time
-	policy    healthPolicy
 	closeOnce sync.Once
-}
-
-func (c *trackedConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	c.policy.observe(n)
-	return n, err
 }
 
 func (c *trackedConn) Close() error {
@@ -191,7 +181,7 @@ func (c *trackedConn) Close() error {
 			c.backOff.release(c.slot)
 			return
 		}
-		if !c.policy.healthy(c.backOff.now().Sub(c.openedAt)) {
+		if c.backOff.now().Sub(c.openedAt) < c.backOff.threshold {
 			c.backOff.onEarlyDrop(c.slot, c.RemoteAddr())
 			return
 		}
