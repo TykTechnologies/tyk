@@ -4,16 +4,25 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/sirupsen/logrus"
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/ctx"
+	"github.com/TykTechnologies/tyk/internal/httputil"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	restmcpadapter "github.com/TykTechnologies/tyk/internal/mcp/adapter"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
+)
+
+const (
+	mcpProxyPairingOmittedMsg  = "REST-as-MCP proxy omitted from pairing"
+	mcpSourceAdapterOmittedMsg = "REST-as-MCP adapter omitted for source API"
 )
 
 type mcpAdapterCatalogue struct {
@@ -32,6 +41,9 @@ type pendingMCPProxyPairing struct {
 	restAPIID string
 }
 
+// synthesizeMCPAdapterSpecs appends one hidden adapter per paired REST source.
+// A source whose adapter cannot be built is left out with a warning, and the
+// returned snapshot pairs only the proxies whose adapter was synthesised.
 func synthesizeMCPAdapterSpecs(specs []*APISpec, existing map[string]*APISpec) ([]*APISpec, pairing.Snapshot, error) {
 	analysis, err := analyzeMCPPairingsForSynthesis(specs)
 	if err != nil {
@@ -39,25 +51,25 @@ func synthesizeMCPAdapterSpecs(specs []*APISpec, existing map[string]*APISpec) (
 	}
 
 	out := append([]*APISpec(nil), specs...)
+	omittedSource := false
 	for _, restID := range analysis.snapshot.ReferencedRESTAPIIDs() {
-		source := analysis.sourcesByID[restID]
-		if source == nil {
-			return specs, pairing.Snapshot{}, fmt.Errorf("paired REST API %q is not loaded", restID)
-		}
-
+		proxies := analysis.proxiesByRESTID[restID]
 		adapterID := pairing.CanonicalAdapterAPIID(restID)
-		var existingAdapter *APISpec
-		if existing != nil {
-			existingAdapter = existing[adapterID]
-		}
-
-		adapterSpec, err := buildMCPAdapterSpec(source, analysis.proxiesByRESTID[restID], existingAdapter)
+		adapterSpec, err := buildMCPAdapterSpec(analysis.sourcesByID[restID], proxies, existing[adapterID])
 		if err != nil {
-			return specs, pairing.Snapshot{}, err
+			logMCPSourceAdapterOmitted(restID, callerProxyIDs(proxies), err.Error())
+			delete(analysis.proxiesByRESTID, restID)
+			omittedSource = true
+			continue
 		}
 		out = append(out, adapterSpec)
 	}
 
+	if omittedSource {
+		if analysis.snapshot, err = newMCPPairingSnapshot(analysis.proxiesByRESTID, analysis.sourcesByID); err != nil {
+			return specs, pairing.Snapshot{}, err
+		}
+	}
 	return out, analysis.snapshot, nil
 }
 
@@ -102,14 +114,15 @@ func (gw *Gateway) findInternalHTTPHandlerForLoop(apiNameOrID string, caller *AP
 	return handler, targetAPI, true
 }
 
+// computeMCPPairing returns the pairing snapshot loadApps would install for specs.
 func computeMCPPairing(specs []*APISpec) (pairing.Snapshot, error) {
-	analysis, err := analyzeMCPPairingsForSynthesis(specs)
-	if err != nil {
-		return pairing.Snapshot{}, err
-	}
-	return analysis.snapshot, nil
+	_, snapshot, err := synthesizeMCPAdapterSpecs(specs, nil)
+	return snapshot, err
 }
 
+// analyzeMCPPairingsForSynthesis indexes the specs and pairs each MCP proxy
+// with its source REST API. A proxy whose source cannot be paired is left out
+// with a warning; the other proxies are unaffected.
 func analyzeMCPPairingsForSynthesis(specs []*APISpec) (mcpPairingSynthesisAnalysis, error) {
 	analysis := mcpPairingSynthesisAnalysis{
 		sourcesByID:     make(map[string]*APISpec, len(specs)),
@@ -126,41 +139,74 @@ func analyzeMCPPairingsForSynthesis(specs []*APISpec) (mcpPairingSynthesisAnalys
 		if !spec.IsPairedMCPAdapterProxy() {
 			continue
 		}
-		_, restAPIID, ok := pairedMCPAdapterTarget(spec.Proxy.TargetURL)
-		if ok {
+		if _, restAPIID, ok := pairedMCPAdapterTarget(spec.Proxy.TargetURL); ok {
 			pairedProxies = append(pairedProxies, pendingMCPProxyPairing{spec: spec, restAPIID: restAPIID})
-			analysis.proxiesByRESTID[restAPIID] = append(analysis.proxiesByRESTID[restAPIID], spec)
 		}
 	}
 
-	records := make([]pairing.Record, 0, len(pairedProxies))
 	for _, paired := range pairedProxies {
-		source := analysis.sourcesByID[paired.restAPIID]
-		if source == nil || source.APIDefinition == nil {
-			return mcpPairingSynthesisAnalysis{}, fmt.Errorf("paired REST API %q is not loaded", paired.restAPIID)
+		if reason := mcpProxyPairingRefusal(paired.spec, analysis.sourcesByID[paired.restAPIID]); reason != "" {
+			logMCPProxyPairingOmitted(paired.spec.APIID, paired.restAPIID, reason)
+			continue
 		}
-		if !source.IsOAS {
-			return mcpPairingSynthesisAnalysis{}, fmt.Errorf("paired REST API %q is a Classic API; REST-as-MCP sources must be Tyk OAS APIs", paired.restAPIID)
-		}
-
-		records = append(records, pairing.Record{
-			SourceRESTAPIID:  paired.restAPIID,
-			SourceOrgID:      source.OrgID,
-			CallerProxyAPIID: paired.spec.APIID,
-			CallerProxyOrgID: paired.spec.OrgID,
-		})
+		analysis.proxiesByRESTID[paired.restAPIID] = append(analysis.proxiesByRESTID[paired.restAPIID], paired.spec)
 	}
 
 	for _, proxies := range analysis.proxiesByRESTID {
 		sort.Slice(proxies, func(i, j int) bool { return proxies[i].APIID < proxies[j].APIID })
 	}
 
-	snapshot, err := pairing.NewSnapshot(records)
+	snapshot, err := newMCPPairingSnapshot(analysis.proxiesByRESTID, analysis.sourcesByID)
 	if err != nil {
 		return mcpPairingSynthesisAnalysis{}, err
 	}
 	analysis.snapshot = snapshot
 	return analysis, nil
+}
+
+// mcpProxyPairingRefusal returns why proxy cannot be paired with source, or
+// an empty string when it can.
+func mcpProxyPairingRefusal(proxy, source *APISpec) string {
+	switch {
+	case source == nil || source.APIDefinition == nil:
+		return "source API not loaded"
+	case !source.IsOAS:
+		return "source API is a Classic API; REST-as-MCP sources must be Tyk OAS APIs"
+	case !pairing.OrgsCompatible(source.OrgID, proxy.OrgID):
+		return "source API belongs to another organisation"
+	}
+	return ""
+}
+
+func newMCPPairingSnapshot(proxiesByRESTID map[string][]*APISpec, sourcesByID map[string]*APISpec) (pairing.Snapshot, error) {
+	var records []pairing.Record
+	for restID, proxies := range proxiesByRESTID {
+		for _, proxy := range proxies {
+			records = append(records, pairing.Record{
+				SourceRESTAPIID:  restID,
+				SourceOrgID:      sourcesByID[restID].OrgID,
+				CallerProxyAPIID: proxy.APIID,
+				CallerProxyOrgID: proxy.OrgID,
+			})
+		}
+	}
+	return pairing.NewSnapshot(records)
+}
+
+func logMCPProxyPairingOmitted(proxyAPIID, sourceRESTAPIID, reason string) {
+	log.WithFields(logrus.Fields{
+		"proxy_api_id":       proxyAPIID,
+		"source_rest_api_id": sourceRESTAPIID,
+		"reason":             reason,
+	}).Warn(mcpProxyPairingOmittedMsg)
+}
+
+func logMCPSourceAdapterOmitted(sourceRESTAPIID string, proxyAPIIDs []string, reason string) {
+	log.WithFields(logrus.Fields{
+		"source_rest_api_id": sourceRESTAPIID,
+		"proxy_api_ids":      proxyAPIIDs,
+		"reason":             reason,
+	}).Warn(mcpSourceAdapterOmittedMsg)
 }
 
 func buildMCPAdapterSpec(rest *APISpec, proxies []*APISpec, existing *APISpec) (*APISpec, error) {
@@ -420,14 +466,109 @@ func (gw *Gateway) callMCPAdapterTool(operationCtx context.Context, parentReq *h
 		CallerProxyAPIID: callerProxyID,
 	})
 
-	handler, _, ok := gw.findInternalHttpHandlerByNameOrID(sourceRESTAPIID)
+	handler, sourceSpec, ok := gw.findInternalHttpHandlerByNameOrID(sourceRESTAPIID)
 	if !ok {
 		return nil, fmt.Errorf("source REST API %q handler not found", sourceRESTAPIID)
 	}
+	pinSourceVersionArgument(upstreamReq, sourceSpec)
+	addSourceURLVersion(upstreamReq, sourceSpec)
+	addSourceListenPath(upstreamReq, sourceSpec)
+	// The tool call carries the context of the request that looped into the
+	// adapter, including the internal redirect target of that loop. Clear it,
+	// so the source API routes the tool call's own, current URL: versioning
+	// may still change it. An untyped nil, as a typed nil *url.URL would be
+	// returned as the target.
+	setCtxValue(upstreamReq, ctx.InternalRedirectTarget, nil)
+	// The version resolved for the proxy must not pick the source API's
+	// version: the version key or path segment pinned above does, and
+	// getVersionFromRequest then strips it, or keeps it, as for a direct call.
+	ctxSetVersionInfo(upstreamReq, nil)
+	ctxSetVersionName(upstreamReq, nil)
 
 	rec := restmcpadapter.NewRecorder()
 	handler.ServeHTTP(rec, upstreamReq)
 	return rec, nil
+}
+
+// pinSourceVersionArgument sets the version key of a tool call to a source
+// API versioned by header or query parameter to the source API's own version.
+// The tool call's tools come from that API's own OAS document, so the call goes
+// to it, as addSourceURLVersion does for versioning by URL, and not to the
+// default version or one a tool argument names. The key is set, not removed,
+// as the operation may require it.
+func pinSourceVersionArgument(r *http.Request, sourceSpec *APISpec) {
+	version := sourceVersionName(sourceSpec)
+	if version == "" {
+		return
+	}
+	key := sourceSpec.VersionDefinition.Key
+	if key == "" {
+		return
+	}
+	switch sourceSpec.VersionDefinition.Location {
+	case apidef.HeaderLocation:
+		r.Header.Set(key, version)
+	case apidef.URLParamLocation:
+		if query := r.URL.Query(); query.Get(key) != version || len(query[key]) != 1 {
+			query.Set(key, version)
+			r.URL.RawQuery = query.Encode()
+		}
+	}
+}
+
+// sourceVersionName is the source API's own version name, or "" when the
+// source API is not versioned. A child version, paired with an adapter of its
+// own, has no versioning of its own and gets nothing pinned.
+func sourceVersionName(sourceSpec *APISpec) string {
+	if sourceSpec == nil || sourceSpec.APIDefinition == nil || !sourceSpec.VersionDefinition.Enabled {
+		return ""
+	}
+	return sourceSpec.VersionDefinition.Name
+}
+
+// addSourceURLVersion puts the source API's own version in front of a tool
+// call to a source API versioned by URL, so it reaches that version as a direct
+// call naming it does, instead of taking the operation path's first segment
+// for the version.
+func addSourceURLVersion(r *http.Request, sourceSpec *APISpec) {
+	version := sourceVersionName(sourceSpec)
+	if version == "" || sourceSpec.VersionDefinition.Location != apidef.URLLocation {
+		return
+	}
+	r.URL.Path = "/" + version + r.URL.Path
+	if r.URL.RawPath != "" {
+		r.URL.RawPath = (&url.URL{Path: "/" + version}).EscapedPath() + r.URL.RawPath
+	}
+}
+
+// addSourceListenPath sends a tool call to the source API as a direct call to
+// the operation: its path starts with the source API's listen path, which the
+// source API then strips, or keeps, by its own setting, before it looks up the
+// operation. Without it, an operation path that starts with the listen path
+// loses that part, and an API that keeps its listen path never sends it
+// upstream.
+//
+// A templated listen path (/{tenant}/) has no value to put in front. The call
+// is marked instead, so the source API strips nothing from its path: the
+// operation's middleware applies, and a source API that strips its listen path
+// sends upstream what a direct call sends. One that keeps its listen path sends
+// the operation path without the tenant, as a tool call has none to send.
+func addSourceListenPath(r *http.Request, sourceSpec *APISpec) {
+	if sourceSpec == nil || sourceSpec.APIDefinition == nil {
+		return
+	}
+	listenPath := strings.TrimSuffix(sourceSpec.Proxy.ListenPath, "/")
+	if listenPath == "" {
+		return
+	}
+	if httputil.IsMuxTemplate(listenPath) {
+		ctxSetMCPToolCallKeepsListenPath(r, sourceSpec.APIID)
+		return
+	}
+	r.URL.Path = listenPath + r.URL.Path
+	if r.URL.RawPath != "" {
+		r.URL.RawPath = (&url.URL{Path: listenPath}).EscapedPath() + r.URL.RawPath
+	}
 }
 
 func logMCPToolHiddenFromCaller(adapterSpec *APISpec, callerProxyID, toolName string) {

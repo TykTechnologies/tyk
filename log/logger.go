@@ -21,6 +21,7 @@ type (
 		emergencyLogger        *logrus.Logger
 		osExit                 func(int)
 		legacyLogFormatEnabled bool
+		propagateTo            *logrus.Logger
 	}
 
 	CancelFn func()
@@ -91,6 +92,19 @@ func (l *Logger) NewEntry() *logrus.Entry {
 
 func (l *Logger) AsLogrus() *logrus.Logger {
 	return l.innerLogger
+}
+
+// AttachHook adds a hook to a logger that is already set up, and to the logger it propagates to.
+func (l *Logger) AttachHook(hook logrus.Hook) {
+	l.AddHook(hook)
+	if l.propagateTo != nil {
+		l.propagateTo.AddHook(hook)
+	}
+}
+
+// AttachSinker adds sinkers to a logger that is already set up, and to the logger it propagates to.
+func (l *Logger) AttachSinker(sinkers ...Sinker) {
+	l.AttachHook(&multiSinkHook{sinks: sinkers})
 }
 
 func (l *Logger) RemoveHook(hookToRemove logrus.Hook) {
