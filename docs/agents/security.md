@@ -5,7 +5,7 @@ paths: ["gateway/mw_auth_*.go", "gateway/mw_jwt*.go", "gateway/mw_basic_auth.go"
 
 # Security
 
-The code is public; these are the rules for changing it. Report a weakness you find through Tyk's private security process, never in an issue, a pull request, a commit or these files.
+The code is public; these are the rules for changing it. Report a weakness you find by email to security@tyk.io, as Tyk's [responsible disclosure policy](https://tyk.io/responsible-disclosure/) describes, never in an issue, a pull request, a commit or these files.
 
 ## Where the checks are
 
@@ -30,6 +30,7 @@ The code is public; these are the rules for changing it. Report a weakness you f
 ## Keys and logging
 
 - Keys are stored under `storage.HashKey`, which hashes them when `hash_keys` is on. Look keys up through the same helper so both settings work.
+- `hash_key_function` sets the algorithm for new keys. When it changes, `hash_key_function_fallback` lists the previous ones, so custom keys made before the change are still found. A new key lookup must try them, as `SessionDetail` in `gateway/auth_manager.go` does.
 - Never log a key, token, password, certificate or session body. Log keys through `obfuscateKey` in `gateway/log_helpers.go`, which shows the last four characters unless `enable_key_logging` is on.
 - Analytics records carry the hashed key when `hash_keys` is on (`gateway/analytics.go`); keep it that way for a new record field that holds a credential.
 

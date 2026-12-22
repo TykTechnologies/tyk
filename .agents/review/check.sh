@@ -20,8 +20,8 @@
 # by |) and KV_PAIRED (owner/repo, space separated); both are validated before use.
 set -euo pipefail
 
-SYSTEMIC=${KV_SYSTEMIC:-'drift / drift-check|dep-guard|Unit Tests|Aggregated CI Status|validate|Visor'}
-PAIRED=${KV_PAIRED:-'TykTechnologies/tyk TykTechnologies/tyk-analytics'}
+SYSTEMIC=${KV_SYSTEMIC:-'drift / drift-check|dep-guard|Unit Tests|Aggregated CI Status|validate|Visor|SonarCloud Code Analysis'}
+PAIRED=${KV_PAIRED:-'TykTechnologies/tyk TykTechnologies/tyk-analytics TykTechnologies/tyk-sink'}
 
 # Plain names joined by |: letters, digits, spaces and - _ / only, so no name is read as regex syntax.
 [[ "$SYSTEMIC" =~ ^[A-Za-z0-9\ _/-]+(\|[A-Za-z0-9\ _/-]+)*$ ]] || { echo "KV_SYSTEMIC: check names separated by |" >&2; exit 2; }
@@ -100,10 +100,11 @@ for url in "$@"; do
 
   echo
   echo "### Annotations of failing check runs"
-  # One call per failing run that is not on the systemic list, at most ten: annotations have no list endpoint.
+  # One call per failing run, at most ten: annotations have no list endpoint. Runs on the systemic list are left out,
+  # except Visor's, whose annotations are its findings.
   # Collected first: with head cutting the list short, pipefail would otherwise add "- none" after real annotations.
   notes=$(gh api "repos/$REPO/commits/$head/check-runs?per_page=100" --paginate --jq '.check_runs[] | select(.conclusion=="failure" or .conclusion=="timed_out") | "\(.id)\t\(.name)"' |
-  grep -v -E $'\t'"($SYSTEMIC)" | head -10 |
+  awk -F'\t' -v s="^($SYSTEMIC)" '$2 ~ /^Visor/ || $2 !~ s' | head -10 |
   while IFS=$'\t' read -r id name; do
     gh api "repos/$REPO/check-runs/$id/annotations?per_page=100" | jq -r --arg n "$name" "$ESC"' .[] | select(.annotation_level!="notice") | "- \($n|esc(80)): \(.annotation_level) \(.path|esc(120)):\(.start_line) :: \(.message|esc(220))"'
   done || true)

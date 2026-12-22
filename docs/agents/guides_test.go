@@ -660,9 +660,9 @@ func TestAgentGuideCheckReportsEachBreak(t *testing.T) {
 		},
 		"guide naming a ticket": {
 			breakIt: func(repo fstest.MapFS) {
-				repo["gateway/AGENTS.md"].Data = []byte("# Gateway\n\nSee TT-19316 for why.\n")
+				repo["gateway/AGENTS.md"].Data = []byte("# Gateway\n\nSee TT-9999999 for why.\n")
 			},
-			want: "gateway/AGENTS.md: names ticket TT-19316",
+			want: "gateway/AGENTS.md: names ticket TT-9999999",
 		},
 		"guide linking an internal page": {
 			breakIt: func(repo fstest.MapFS) {
