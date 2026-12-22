@@ -60,6 +60,7 @@ func TestRPCLogReducer(t *testing.T) {
 
 		e := entries[0]
 		assert.Equal(t, logrus.WarnLevel, e.Level)
+		assert.Contains(t, e.Message, "within 5s of opening")
 		for _, cause := range []string{"slave_options.use_ssl", "server_options.max_connections", "no healthy backend"} {
 			assert.Contains(t, e.Message, cause)
 		}

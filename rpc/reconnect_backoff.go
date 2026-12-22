@@ -145,7 +145,7 @@ func (r *reconnectBackOff) onEarlyDrop(slot *reconnectSlot, remoteAddr net.Addr)
 	reportEarlyDrop(remoteAddr, next)
 }
 
-const earlyDropMessage = "RPC connection closed right after opening, before any response from the server. " +
+const earlyDropMessage = "RPC connection closed within 5s of opening. " +
 	"Likely causes: slave_options.use_ssl does not match MDCB server_options.use_ssl, " +
 	"MDCB server_options.max_connections reached, or a proxy in front of MDCB has no healthy backend"
 
