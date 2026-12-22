@@ -6,12 +6,15 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,7 +26,7 @@ import (
 	"github.com/TykTechnologies/tyk/config"
 )
 
-// TT-14782 reproductions: each test asserts the expected behaviour and fails on the current code.
+// Tests for plugin bundle directories shared by several gateways (TT-14782).
 
 const raceMiddlewareJS = `var raceMW = new TykJS.TykMiddleware.NewMiddleware({});
 raceMW.NewProcessRequest(function(request, session) {
@@ -86,11 +89,18 @@ func buildRaceBundle(t *testing.T, paddingBytes int) raceBundle {
 
 func serveRaceBundle(t *testing.T, b raceBundle) string {
 	t.Helper()
+	return serveRaceBundleHook(t, b, func(string) {})
+}
+
+// serveRaceBundleHook calls onHit with the requested file name before it serves the bundle.
+func serveRaceBundleHook(t *testing.T, b raceBundle, onHit func(name string)) string {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, ".zip") {
 			http.NotFound(w, r)
 			return
 		}
+		onHit(filepath.Base(r.URL.Path))
 		if _, err := w.Write(b.zip); err != nil {
 			t.Logf("serving bundle: %v", err)
 		}
@@ -172,6 +182,7 @@ func testBundleRaceSharedDirConcurrentFirstLoad(t *testing.T) {
 				}
 				close(start)
 				wg.Wait()
+				assertNoTempDirs(t, middlewarePath)
 
 				for i := range gws {
 					switch {
@@ -254,17 +265,42 @@ func TestBundleExistingDirMissingFileKeepsLegacyBehaviour(t *testing.T) {
 			spec := raceSpec(tc.bundle)
 			fs := afero.NewOsFs()
 
-			names := parseBundleNames(tc.bundle)
-			if len(names) == 1 {
-				writeBrokenDir(t, fs, gw.getBundleDestPath(spec))
-			} else {
-				for _, name := range names {
-					writeBrokenDir(t, fs, filepath.Join(gw.getBundleDestPath(spec), bundleSubdirName(name)))
-				}
+			for _, dest := range raceBundleDests(gw, spec) {
+				writeBrokenDir(t, fs, dest)
 			}
 
 			require.NoError(t, gw.loadBundleWithFs(spec, fs))
 			assert.Len(t, spec.CustomMiddleware.Pre, tc.wantPre)
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		bundle  string
+		wantPre int
+	}{
+		{"single bundle, skip verify", "race-bundle.zip", 1},
+		{"multi bundle, skip verify", "race-a.zip,race-b.zip", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			baseURL := serveRaceBundleHook(t, b, func(string) { hits.Add(1) })
+			gw := newRaceGateway(t, t.TempDir(), baseURL)
+			setSkipVerify(gw, true)
+			spec := raceSpec(tc.bundle)
+			fs := afero.NewOsFs()
+
+			dests := raceBundleDests(gw, spec)
+			for _, dest := range dests {
+				writeBrokenDir(t, fs, dest)
+			}
+
+			require.NoError(t, gw.loadBundleWithFs(spec, fs))
+			assert.Len(t, spec.CustomMiddleware.Pre, tc.wantPre)
+			assert.Zero(t, hits.Load(), "bundle must not be fetched again")
+			for _, dest := range dests {
+				assert.NoFileExists(t, filepath.Join(dest, "padding.js"))
+			}
 		})
 	}
 
@@ -394,4 +430,279 @@ func assertFileExists(t *testing.T, fs afero.Fs, path string) {
 	t.Helper()
 	_, err := fs.Stat(path)
 	assert.NoError(t, err)
+}
+
+func assertNoTempDirs(t *testing.T, middlewarePath string) {
+	t.Helper()
+	for _, pattern := range []string{bundleTmpDirPrefix + "*", filepath.Join("*", bundleTmpDirPrefix+"*")} {
+		left, err := filepath.Glob(filepath.Join(middlewarePath, "bundles", pattern))
+		assert.NoError(t, err)
+		assert.Empty(t, left, "temporary directories must be removed")
+	}
+}
+
+func setSkipVerify(gw *Gateway, skip bool) {
+	conf := gw.GetConfig()
+	conf.SkipVerifyExistingPluginBundle = skip
+	gw.SetConfig(conf)
+}
+
+// raceBundleDests returns the directory of every bundle of spec, in declaration order.
+func raceBundleDests(gw *Gateway, spec *APISpec) []string {
+	root := gw.getBundleDestPath(spec)
+	names := parseBundleNames(spec.CustomMiddlewareBundle)
+	if len(names) == 1 {
+		return []string{root}
+	}
+	dests := make([]string, 0, len(names))
+	for _, name := range names {
+		dests = append(dests, filepath.Join(root, bundleSubdirName(name)))
+	}
+	return dests
+}
+
+// withHook returns b with its pre hook renamed; the checksum covers only the listed files, so it stays valid.
+func (b raceBundle) withHook(t *testing.T, hook, checksum string) raceBundle {
+	t.Helper()
+	var m apidef.BundleManifest
+	require.NoError(t, json.Unmarshal(b.manifest, &m))
+	m.CustomMiddleware.Pre[0].Name = hook
+	if checksum != "" {
+		m.Checksum = checksum
+	}
+	manifest, err := json.Marshal(m)
+	require.NoError(t, err)
+	b.manifest = manifest
+	return b
+}
+
+// writeTo unpacks b into dir without the skipped files. It is also called from server handlers, so it returns the error.
+func (b raceBundle) writeTo(fs afero.Fs, dir string, skipFiles ...string) error {
+	if err := fs.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	files := map[string][]byte{"manifest.json": b.manifest}
+	for name, data := range b.files {
+		files[name] = data
+	}
+	for _, name := range skipFiles {
+		delete(files, name)
+	}
+	for name, data := range files {
+		if err := afero.WriteFile(fs, filepath.Join(dir, name), data, 0600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func assertBundleOnDisk(t *testing.T, gw *Gateway, fs afero.Fs, dir, wantHook string) {
+	t.Helper()
+	data, err := afero.ReadFile(fs, filepath.Join(dir, "manifest.json"))
+	require.NoError(t, err)
+	onDisk := Bundle{Path: dir, Gw: gw}
+	require.NoError(t, json.Unmarshal(data, &onDisk.Manifest))
+	assert.Equal(t, wantHook, onDisk.Manifest.CustomMiddleware.Pre[0].Name)
+	_, err = defaultBundleVerifyFunction(&onDisk, fs)
+	assert.NoError(t, err)
+}
+
+func TestStaleCleanupKeepsLiveBundle(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+	baseURL := serveRaceBundle(t, b)
+
+	for _, name := range []string{".tmp-auth.zip", ".tmp-auth-123456789.zip"} {
+		t.Run(name, func(t *testing.T) {
+			gw := newRaceGateway(t, t.TempDir(), baseURL)
+			bundle := name + ",race-b.zip"
+			spec := raceSpec(bundle)
+			fs := afero.NewOsFs()
+			require.NoError(t, gw.loadBundleWithFs(spec, fs))
+
+			root := gw.getBundleDestPath(spec)
+			live := filepath.Join(root, bundleSubdirName(name))
+			crashed := filepath.Join(root, ".tmp-race-b-111111111")
+			movedAside := crashed + "-old"
+			require.NoError(t, fs.RemoveAll(filepath.Join(root, "race-b")))
+			old := time.Now().Add(-2 * bundleStaleTmpAge)
+			for _, dir := range []string{live, crashed, movedAside} {
+				require.NoError(t, fs.MkdirAll(dir, 0700))
+				require.NoError(t, fs.Chtimes(dir, old, old))
+			}
+
+			spec = raceSpec(bundle)
+			require.NoError(t, gw.loadBundleWithFs(spec, fs))
+			assert.Len(t, spec.CustomMiddleware.Pre, 2)
+			assert.FileExists(t, filepath.Join(live, "middleware.js"))
+			assert.NoDirExists(t, crashed)
+			assert.NoDirExists(t, movedAside)
+		})
+	}
+}
+
+func TestBundleLostPublish(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+	valid := b.withHook(t, "winnerMW", "")
+	badChecksum := b.withHook(t, "winnerMW", "bad")
+
+	for _, tc := range []struct {
+		name         string
+		brokenBefore bool
+		winner       raceBundle
+		skipFiles    []string
+		skipVerify   bool
+		wantHook     string
+	}{
+		{name: "valid winner", winner: valid, wantHook: "winnerMW"},
+		{name: "repaired meanwhile", brokenBefore: true, winner: valid, wantHook: "winnerMW"},
+		{name: "bad checksum", winner: badChecksum, wantHook: "raceMW"},
+		{name: "bad checksum, skip verify", winner: badChecksum, skipVerify: true, wantHook: "raceMW"},
+		{name: "half-written winner", winner: valid, skipFiles: []string{"padding.js"}, wantHook: "raceMW"},
+	} {
+		for _, bundle := range []string{"race-bundle.zip", "race-a.zip,race-b.zip"} {
+			t.Run(tc.name+"/"+bundle, func(t *testing.T) {
+				fs := afero.NewOsFs()
+				middlewarePath := t.TempDir()
+				first := parseBundleNames(bundle)[0]
+
+				var dest string
+				baseURL := serveRaceBundleHook(t, b, func(name string) {
+					if name == first {
+						assert.NoError(t, tc.winner.writeTo(fs, dest, tc.skipFiles...))
+					}
+				})
+				gw := newRaceGateway(t, middlewarePath, baseURL)
+				setSkipVerify(gw, tc.skipVerify)
+				spec := raceSpec(bundle)
+				dest = raceBundleDests(gw, spec)[0]
+				if tc.brokenBefore {
+					require.NoError(t, b.writeTo(fs, dest, "manifest.json"))
+				}
+
+				require.NoError(t, gw.loadBundleWithFs(spec, fs))
+				require.NotEmpty(t, spec.CustomMiddleware.Pre)
+				assert.Equal(t, tc.wantHook, spec.CustomMiddleware.Pre[0].Name)
+				assertBundleOnDisk(t, gw, fs, dest, tc.wantHook)
+				assertNoTempDirs(t, middlewarePath)
+			})
+		}
+	}
+}
+
+// renameHookFs calls beforeRename before every Rename and fails the rename if it returns an error.
+type renameHookFs struct {
+	afero.Fs
+	beforeRename func(oldname, newname string) error
+}
+
+func (f renameHookFs) Rename(oldname, newname string) error {
+	if err := f.beforeRename(oldname, newname); err != nil {
+		return err
+	}
+	return f.Fs.Rename(oldname, newname)
+}
+
+func TestPublishBundleAttemptsAreLimited(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+	badChecksum := b.withHook(t, "winnerMW", "bad")
+
+	setup := func(t *testing.T) (afero.Fs, *Bundle, string) {
+		t.Helper()
+		gw := newRaceGateway(t, t.TempDir(), "")
+		spec := raceSpec("race-bundle.zip")
+		fs := afero.NewOsFs()
+		dest := gw.getBundleDestPath(spec)
+		tmp, err := stageBundleDir(spec, fs, dest)
+		require.NoError(t, err)
+		require.NoError(t, b.writeTo(fs, tmp))
+		return fs, &Bundle{Name: "race-bundle.zip", Path: tmp, Spec: spec, Gw: gw}, dest
+	}
+
+	t.Run("every winner is unusable", func(t *testing.T) {
+		fs, bundle, dest := setup(t)
+		renames := 0
+		hooked := renameHookFs{Fs: fs, beforeRename: func(_, newname string) error {
+			if newname != dest {
+				return nil
+			}
+			renames++
+			return badChecksum.writeTo(fs, dest)
+		}}
+
+		assert.ErrorContains(t, publishBundle(bundle.Spec, hooked, bundle, dest), "nvalid checksum")
+		assert.Equal(t, bundlePublishAttempts, renames)
+	})
+
+	t.Run("winner moved away by another gateway", func(t *testing.T) {
+		fs, bundle, dest := setup(t)
+		renames := 0
+		hooked := renameHookFs{Fs: fs, beforeRename: func(_, newname string) error {
+			if newname != dest {
+				return nil
+			}
+			renames++
+			if renames == 1 {
+				return os.ErrExist
+			}
+			return nil
+		}}
+
+		require.NoError(t, publishBundle(bundle.Spec, hooked, bundle, dest))
+		assert.Equal(t, dest, bundle.Path)
+		assert.FileExists(t, filepath.Join(dest, "manifest.json"))
+	})
+
+	t.Run("no other gateway", func(t *testing.T) {
+		fs, bundle, dest := setup(t)
+		require.NoError(t, publishBundle(bundle.Spec, fs, bundle, dest))
+		assert.Equal(t, dest, bundle.Path)
+	})
+}
+
+func TestBundleFallbackWhenPublishFails(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+	baseURL := serveRaceBundle(t, b)
+
+	for _, bundle := range []string{"race-bundle.zip", "race-a.zip,race-b.zip"} {
+		for _, tc := range []struct {
+			name       string
+			failRename func(oldname, newname, dest string) bool
+			wantErr    bool
+		}{
+			{"existing directory cannot be moved", func(oldname, _, dest string) bool { return oldname == dest }, false},
+			{"existing directory is put back", func(oldname, newname, dest string) bool {
+				_, err := afero.NewOsFs().Stat(dest)
+				return newname == dest && err != nil && !strings.HasSuffix(oldname, "-old")
+			}, false},
+			{"existing directory cannot be put back", func(_, newname, dest string) bool {
+				_, err := afero.NewOsFs().Stat(dest)
+				return newname == dest && err != nil
+			}, true},
+		} {
+			t.Run(tc.name+"/"+bundle, func(t *testing.T) {
+				gw := newRaceGateway(t, t.TempDir(), baseURL)
+				spec := raceSpec(bundle)
+				osFs := afero.NewOsFs()
+				dests := raceBundleDests(gw, spec)
+				for _, dest := range dests {
+					require.NoError(t, b.writeTo(osFs, dest, "padding.js"))
+				}
+				fs := renameHookFs{Fs: osFs, beforeRename: func(oldname, newname string) error {
+					if tc.failRename(oldname, newname, dests[0]) {
+						return errors.New("rename refused")
+					}
+					return nil
+				}}
+
+				err := gw.loadBundleWithFs(spec, fs)
+				if tc.wantErr {
+					assert.ErrorContains(t, err, "rename refused")
+					return
+				}
+				require.NoError(t, err)
+				assert.Len(t, spec.CustomMiddleware.Pre, len(dests))
+				assert.FileExists(t, filepath.Join(dests[0], "manifest.json"))
+			})
+		}
+	}
 }

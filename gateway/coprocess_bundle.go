@@ -15,6 +15,7 @@ import (
 	"io/ioutil"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -37,8 +38,9 @@ var (
 )
 
 const (
-	bundleTmpDirPrefix = ".tmp-"
-	bundleStaleTmpAge  = time.Hour
+	bundleTmpDirPrefix    = ".tmp-"
+	bundleStaleTmpAge     = time.Hour
+	bundlePublishAttempts = 5
 )
 
 type bundleChecksumVerifyFunction func(bundle *Bundle, bundleFs afero.Fs) (sha256Hash hash.Hash, err error)
@@ -637,21 +639,8 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error
 		return useFallbackBundle(fallback, err)
 	}
 
-	replace := existingErr != nil && !gw.bundleDirUsable(bundleFs, spec, destPath, spec.CustomMiddlewareBundle)
-	published, err := publishBundleDir(spec, bundleFs, tmpPath, destPath, replace)
-	if err != nil {
-		return bundleError(spec, err, "Couldn't publish bundle")
-	}
-
-	bundle.Path = destPath
-
-	if !published {
-		logBundlePublishedElsewhere(spec.CustomMiddlewareBundle)
-
-		bundle.Manifest = apidef.BundleManifest{}
-		if err := gw.verifyPublishedBundle(bundleFs, &bundle, spec.CustomMiddlewareBundle); err != nil {
-			return bundleError(spec, err, "Couldn't load bundle")
-		}
+	if err := publishBundle(spec, bundleFs, &bundle, destPath); err != nil {
+		return useFallbackBundle(fallbackOnDisk(bundleFs, fallback), bundleError(spec, err, "Couldn't publish bundle"))
 	}
 
 	log.WithFields(logrus.Fields{
@@ -729,23 +718,10 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName)))
 		}
 
-		replace := existingErr != nil && !gw.bundleDirUsable(bundleFs, spec, destPath, bundleName)
-		published, err := publishBundleDir(spec, bundleFs, tmpPath, destPath, replace)
-		if err != nil {
-			return bundleError(spec, err, fmt.Sprintf("Couldn't publish bundle %q", bundleName))
+		if err := publishBundle(spec, bundleFs, &fetched, destPath); err != nil {
+			return mergeFallbackBundle(spec, fallbackOnDisk(bundleFs, fallback), subdir, bundleError(spec, err, fmt.Sprintf("Couldn't publish bundle %q", bundleName)))
 		}
-
 		bundle = fetched
-		bundle.Path = destPath
-
-		if !published {
-			logBundlePublishedElsewhere(bundleName)
-
-			bundle.Manifest = apidef.BundleManifest{}
-			if err := gw.verifyPublishedBundle(bundleFs, &bundle, bundleName); err != nil {
-				return bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName))
-			}
-		}
 	}
 
 	return mergeLoadedBundle(spec, &bundle, subdir, bundleName)
@@ -839,7 +815,7 @@ func (gw *Gateway) verifyPublishedBundle(bundleFs afero.Fs, bundle *Bundle, bund
 }
 
 // checkExistingBundle verifies a published bundle dir; a nil error means use it as is. On error, a non-nil
-// fallback is the existing bundle, usable only if the refetch fails before publishing.
+// fallback is the existing bundle, to be used if it cannot be fetched again or replaced.
 func (gw *Gateway) checkExistingBundle(bundleFs afero.Fs, b *Bundle, bundleName string) (fallback *Bundle, err error) {
 	err = gw.verifyPublishedBundle(bundleFs, b, bundleName)
 	switch {
@@ -872,16 +848,28 @@ func warnIncompleteBundle(bundleName string, err error) {
 	}).WithError(err).Warning("Published bundle has missing files and could not be fetched again, using it as is: ", bundleName)
 }
 
-// bundleDirUsable re-checks dest before it is replaced, so a bundle another gateway published there meanwhile is kept.
-func (gw *Gateway) bundleDirUsable(bundleFs afero.Fs, spec *APISpec, dest, bundleName string) bool {
-	b := Bundle{Name: bundleName, Path: dest, Spec: spec, Gw: gw}
-	return gw.verifyPublishedBundle(bundleFs, &b, bundleName) == nil
+// fallbackOnDisk returns fallback unless its directory was moved aside.
+func fallbackOnDisk(bundleFs afero.Fs, fallback *Bundle) *Bundle {
+	if fallback == nil {
+		return nil
+	}
+	if _, err := bundleFs.Stat(filepath.Join(fallback.Path, "manifest.json")); err != nil {
+		logBundleError(fallback.Spec, err, "Couldn't load bundle")
+		return nil
+	}
+	return fallback
 }
 
 func warnUnusableBundle(bundleName string, err error) {
 	log.WithFields(logrus.Fields{
 		"prefix": "main",
 	}).WithError(err).Warning("Published bundle is unusable, fetching it again: ", bundleName)
+}
+
+func warnReplacingBundle(bundleName string, err error) {
+	log.WithFields(logrus.Fields{
+		"prefix": "main",
+	}).WithError(err).Warning("Published bundle is unusable, replacing it: ", bundleName)
 }
 
 func logBundlePublishedElsewhere(bundleName string) {
@@ -901,21 +889,63 @@ func stageBundleDir(spec *APISpec, bundleFs afero.Fs, dest string) (string, erro
 	return afero.TempDir(bundleFs, parent, bundleTmpDirPrefix+filepath.Base(dest)+"-")
 }
 
+// publishBundle moves the verified bundle b to dest, or switches b to a valid copy another gateway published there.
+// An unusable copy is replaced, with a limited number of attempts as other gateways may be replacing it too.
+func publishBundle(spec *APISpec, bundleFs afero.Fs, b *Bundle, dest string) error {
+	for attempt := 1; ; attempt++ {
+		published, err := publishBundleDir(spec, bundleFs, b.Path, dest, attempt > 1)
+		if err != nil {
+			return err
+		}
+		if published {
+			b.Path = dest
+			return nil
+		}
+
+		err = adoptPublishedBundle(bundleFs, b, dest)
+		if err == nil || attempt == bundlePublishAttempts {
+			return err
+		}
+		warnReplacingBundle(b.Name, err)
+	}
+}
+
+// adoptPublishedBundle switches b to the bundle at dest if that passes full verification.
+func adoptPublishedBundle(bundleFs afero.Fs, b *Bundle, dest string) error {
+	winner := *b
+	winner.Path = dest
+	winner.Manifest = apidef.BundleManifest{}
+	if err := loadBundleManifestNamed(bundleFs, &winner, b.Name, false, false); err != nil {
+		return err
+	}
+
+	logBundlePublishedElsewhere(b.Name)
+	*b = winner
+	return nil
+}
+
 // publishBundleDir renames tmp to dest and returns false if another gateway published dest first.
-// With replace, a broken dest is moved aside first and removed afterwards.
+// With replace, a broken dest is moved aside first, then removed, or put back if publishing fails.
 func publishBundleDir(spec *APISpec, bundleFs afero.Fs, tmp, dest string, replace bool) (bool, error) {
+	old := tmp + "-old"
+	movedAside := false
 	if replace {
-		old := tmp + "-old"
 		if err := bundleFs.Rename(dest, old); err != nil {
 			logBundleError(spec, err, "Couldn't move aside unusable bundle")
 		} else {
+			movedAside = true
 			defer removeBundleDir(spec, bundleFs, old)
 		}
 	}
 
 	if err := bundleFs.Rename(tmp, dest); err != nil {
-		if _, statErr := bundleFs.Stat(dest); statErr == nil {
+		if _, statErr := bundleFs.Stat(dest); statErr == nil || errors.Is(err, os.ErrExist) {
 			return false, nil
+		}
+		if movedAside {
+			if restoreErr := bundleFs.Rename(old, dest); restoreErr != nil {
+				logBundleError(spec, restoreErr, "Couldn't restore bundle")
+			}
 		}
 		return false, err
 	}
@@ -923,14 +953,21 @@ func publishBundleDir(spec *APISpec, bundleFs afero.Fs, tmp, dest string, replac
 }
 
 // removeStaleBundleDirs removes temporary directories left behind by a gateway that crashed while saving a bundle.
+// Directories of the spec's own bundles are kept, even if their name looks temporary.
 func removeStaleBundleDirs(spec *APISpec, bundleFs afero.Fs, parent string) {
 	entries, err := afero.ReadDir(bundleFs, parent)
 	if err != nil {
 		logBundleError(spec, err, "Couldn't list bundle directory")
 		return
 	}
+
+	live := map[string]bool{}
+	for _, name := range parseBundleNames(spec.CustomMiddlewareBundle) {
+		live[bundleSubdirName(name)] = true
+	}
+
 	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), bundleTmpDirPrefix) && time.Since(e.ModTime()) > bundleStaleTmpAge {
+		if e.IsDir() && strings.HasPrefix(e.Name(), bundleTmpDirPrefix) && !live[e.Name()] && time.Since(e.ModTime()) > bundleStaleTmpAge {
 			removeBundleDir(spec, bundleFs, filepath.Join(parent, e.Name()))
 		}
 	}
