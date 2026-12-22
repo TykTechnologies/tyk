@@ -9,7 +9,6 @@ import (
 	"fmt"
 	htmltemplate "html/template"
 	"io/ioutil"
-	"log/syslog"
 	"net"
 	"net/http"
 	pprofhttp "net/http/pprof"
@@ -35,7 +34,6 @@ import (
 	"github.com/rs/cors"
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
-	logrussyslog "github.com/sirupsen/logrus/hooks/syslog"
 
 	"github.com/TykTechnologies/again"
 	"github.com/TykTechnologies/drl"
@@ -123,6 +121,9 @@ type Gateway struct {
 	configViewerCache *configViewerCache
 
 	kvResolvers []func() error
+
+	// logFormat is the format initLogger resolved; the syslog hook formats with it.
+	logFormat tyklog.Format
 
 	ctx context.Context
 
@@ -1612,25 +1613,24 @@ func (gw *Gateway) reloadURLStructure(done func()) {
 	gw.reloadQueue <- done
 }
 
-func (gw *Gateway) extractLogLevel(cfg *config.Config) logrus.Level {
-	var level logrus.Level
-	var ok bool
-
-	if logLevel := tyklog.CoalesceEnvOr(cfg.LogLevel, tyklog.EnvTykLoglevel, tyklog.EnvTykGwLoglevel); logLevel != "" {
-		if level, ok = logLevel.LogrusLevel(); !ok {
-			mainLog.Fatalf("Invalid log level %q specified in config, must be error, warn, debug or info. ", logLevel)
-		}
-	} else {
-		level = logrus.InfoLevel
+// extractLogLevel returns the configured level. An invalid value comes back as raw with ok false and level info.
+func extractLogLevel(cfg *config.Config) (level logrus.Level, raw tyklog.Level, ok bool) {
+	raw = tyklog.CoalesceEnvOr(cfg.LogLevel, tyklog.EnvTykLoglevel, tyklog.EnvTykGwLoglevel)
+	if raw == "" {
+		return logrus.InfoLevel, raw, true
 	}
 
-	return level
+	if level, ok = raw.LogrusLevel(); !ok {
+		return logrus.InfoLevel, raw, false
+	}
+
+	return level, raw, true
 }
 
 // resolveLogFormat picks the log format to use.
 // Precedence: TYK_LOGFORMAT > TYK_GW_LOGFORMAT > config.LogFormat.
 // An environment variable may hold a format name or a JSON array of sinks; an unknown name is skipped.
-func (gw *Gateway) resolveLogFormat(cfg *config.Config) (config.LogFormat, error) {
+func resolveLogFormat(cfg *config.Config) (config.LogFormat, error) {
 	for _, envName := range []string{tyklog.EnvTykLogformat, tyklog.EnvTykGwLogformat} {
 		raw := os.Getenv(envName)
 		if raw == "" {
@@ -1658,8 +1658,8 @@ func (gw *Gateway) resolveLogFormat(cfg *config.Config) (config.LogFormat, error
 
 // buildSinks returns the configured sinks, or a single stderr sink in the configured format.
 // The returned format is empty when sinks are configured.
-func (gw *Gateway) buildSinks(cfg *config.Config) ([]*tyklog.Sink, tyklog.Format, error) {
-	logFormat, err := gw.resolveLogFormat(cfg)
+func buildSinks(cfg *config.Config) ([]*tyklog.Sink, tyklog.Format, error) {
+	logFormat, err := resolveLogFormat(cfg)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1676,14 +1676,16 @@ func (gw *Gateway) buildSinks(cfg *config.Config) ([]*tyklog.Sink, tyklog.Format
 	}
 
 	log.Debugf("Building logger format=%q", format)
-	sink := tyklog.NewSink(os.Stderr, tyklog.NewFormatter(format), tyklog.AcceptorAllowAll)
+	return []*tyklog.Sink{newStderrSink(format)}, format, nil
+}
 
-	return []*tyklog.Sink{sink}, format, nil
+func newStderrSink(format tyklog.Format) *tyklog.Sink {
+	return tyklog.NewSink(os.Stderr, tyklog.NewFormatter(format), tyklog.AcceptorAllowAll)
 }
 
 // warnUncoveredLevels reports generated levels that no sink accepts. The warning goes through
 // the logger, and straight to stderr when no sink would show it.
-func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink) {
+func warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink) {
 	acceptors := make([]tyklog.Acceptor, 0, len(sinks))
 	for _, sink := range sinks {
 		acceptors = append(acceptors, sink)
@@ -1703,8 +1705,7 @@ func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink)
 		return
 	}
 
-	stderrSink := tyklog.NewSink(os.Stderr, tyklog.NewFormatter(tyklog.FormatText), tyklog.AcceptorAllowAll)
-	stderrSink.Sink(&logrus.Entry{
+	newStderrSink(tyklog.FormatText).Sink(&logrus.Entry{
 		Level:   logrus.WarnLevel,
 		Message: msg,
 		Time:    time.Now(),
@@ -1712,12 +1713,56 @@ func (gw *Gateway) warnUncoveredLevels(level logrus.Level, sinks []*tyklog.Sink)
 	})
 }
 
-func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
-	gwConfig := gw.GetConfig()
-	builder.RedirectStdlib(logrus.WarnLevel)
+// logSettings is what the logger needs from the configuration, resolved before it is set up.
+type logSettings struct {
+	level   logrus.Level
+	sinks   []*tyklog.Sink
+	hooks   []logrus.Hook
+	format  tyklog.Format
+	discard bool
+}
 
-	level := gw.extractLogLevel(&gwConfig)
-	discardOutput := gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == ""
+// initLogger sets up l from the loaded configuration, before initSystem, so entries go out
+// in the configured format from then on. A level or sinks it cannot use are fatal through l.
+func (gw *Gateway) initLogger(l *tyklog.Logger) {
+	gw.logFormat = initLoggerFrom(l, gw.GetConfig(), gw.isRunningTests() && os.Getenv(tyklog.EnvTykLoglevel) == "")
+}
+
+// initEnvLogger sets up l from the environment only, for CLI subcommands and for a start-up
+// that fails before any configuration is loaded.
+func initEnvLogger(l *tyklog.Logger) {
+	initLoggerFrom(l, config.Config{}, false)
+}
+
+// initLoggerFrom returns the single format it resolved, empty when log_format lists sinks.
+func initLoggerFrom(l *tyklog.Logger, gwConfig config.Config, discard bool) tyklog.Format {
+	level, rawLevel, levelOK := extractLogLevel(&gwConfig)
+	sinks, format, sinksErr := buildSinks(&gwConfig)
+	if sinksErr != nil {
+		sinks, format = []*tyklog.Sink{newStderrSink(tyklog.FormatText)}, tyklog.FormatText
+	}
+
+	settings := logSettings{level: level, sinks: sinks, hooks: logHooks(&gwConfig), format: format, discard: discard}
+	l.Setup(func(builder *tyklog.Builder) {
+		setupLogger(builder, settings)
+	})
+
+	if !levelOK {
+		l.WithField("prefix", "main").Fatalf("Invalid log level %q specified in config, must be error, warn, debug or info. ", rawLevel)
+	}
+	if sinksErr != nil {
+		l.Fatalf("Failed to build log sinks: %v", sinksErr)
+	}
+
+	return format
+}
+
+func setupLogger(builder *tyklog.Builder, settings logSettings) {
+	builder.RedirectStdlib(logrus.WarnLevel)
+	builder.WithPropagate()
+
+	level := settings.level
+	discardOutput := settings.discard
 
 	if discardOutput {
 		// `go test` without TYK_LOGLEVEL set defaults to no log
@@ -1731,20 +1776,48 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 	}
 
 	builder.WithLevel(level)
-
-	sinks, format, err := gw.buildSinks(&gwConfig)
-	if err != nil {
-		log.Fatalf("Failed to build log sinks: %v", err)
-		return
-	}
-	builder.SetLogformat(format)
-	for _, sink := range sinks {
+	builder.SetLogformat(settings.format)
+	for _, sink := range settings.sinks {
 		builder.AddSinker(sink)
+	}
+	for _, hook := range settings.hooks {
+		builder.AddHook(hook)
 	}
 
 	if !discardOutput {
-		gw.warnUncoveredLevels(level, sinks)
+		warnUncoveredLevels(level, settings.sinks)
 	}
+}
+
+// attachConnectfulLogHooks adds the hooks that connect when built. A dial can wait long (TCP to an
+// unreachable address waits for the OS timeout), so it runs in initSystem after the first start-up
+// lines are written, as in 5.16.3: a kill during the wait then still leaves them in the log.
+func (gw *Gateway) attachConnectfulLogHooks(l *tyklog.Logger) {
+	gw.attachSyslogSink(l)
+	for _, hook := range gw.connectfulLogHooks() {
+		l.AttachHook(hook)
+	}
+}
+
+func (gw *Gateway) attachSyslogSink(l *tyklog.Logger) {
+	gwConfig := gw.GetConfig()
+	if !gwConfig.UseSyslog {
+		return
+	}
+
+	mainLog.Debug("Enabling Syslog support")
+	sink, err := tyklog.NewSyslogSink(gwConfig.SyslogTransport, gwConfig.SyslogNetworkAddr, tyklog.NewFormatter(gw.logFormat))
+	if err != nil {
+		log.Errorf("Error making connection for syslog: %v", err)
+	} else {
+		l.AttachSinker(sink)
+	}
+	mainLog.Debug("Syslog hook active")
+}
+
+// logHooks returns the hooks that open no connection when built, so Setup replays the held entries through them.
+func logHooks(gwConfig *config.Config) []logrus.Hook {
+	var hooks []logrus.Hook
 
 	if gwConfig.UseSentry {
 		mainLog.Debug("Enabling Sentry support")
@@ -1768,29 +1841,24 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 
 		if err == nil {
 			hook.Timeout = 0
-			builder.AddHook(hook)
+			hooks = append(hooks, hook)
 		}
 		mainLog.Debug("Sentry hook active")
 	}
 
-	if gwConfig.UseSyslog {
-		mainLog.Debug("Enabling Syslog support")
-		hook, err := logrussyslog.NewSyslogHook(gwConfig.SyslogTransport,
-			gwConfig.SyslogNetworkAddr,
-			syslog.LOG_INFO, "")
+	return hooks
+}
 
-		if err == nil {
-			builder.AddHook(hook)
-		}
-		mainLog.Debug("Syslog hook active")
-	}
+func (gw *Gateway) connectfulLogHooks() []logrus.Hook {
+	gwConfig := gw.GetConfig()
+	var hooks []logrus.Hook
 
 	if gwConfig.UseGraylog {
 		mainLog.Debug("Enabling Graylog support")
 		hook := grayloghook.NewGraylogHook(gwConfig.GraylogNetworkAddr,
 			map[string]interface{}{"tyk-module": "gateway"})
 
-		builder.AddHook(hook)
+		hooks = append(hooks, hook)
 
 		mainLog.Debug("Graylog hook active")
 	}
@@ -1815,16 +1883,17 @@ func (gw *Gateway) setupLogger(builder *tyklog.Builder) {
 			hook = logstashhook.New(conn, logstashhook.DefaultFormatter(logrus.Fields{
 				"type": appName,
 			}))
-			builder.AddHook(hook)
+			hooks = append(hooks, hook)
 			mainLog.Debug("Logstash hook active")
 		}
 	}
 
 	if gwConfig.UseRedisLog {
-		hook := gw.newRedisHook()
-		builder.AddHook(hook)
+		hooks = append(hooks, gw.newRedisHook())
 		mainLog.Debug("Redis log hook active")
 	}
+
+	return hooks
 }
 
 func (gw *Gateway) initSystem() error {
@@ -1920,7 +1989,7 @@ func (gw *Gateway) initSystem() error {
 		}
 	}
 
-	log.Setup(gw.setupLogger)
+	gw.attachConnectfulLogHooks(log)
 
 	mainLog.Info("PIDFile location set to: ", gwConfig.PIDFileLocation)
 
@@ -2321,36 +2390,15 @@ func Start() {
 	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGINT)
 
 	// Initialize everything else as normal
-	cli.Init(confPaths)
+	cli.Init(confPaths, log, initEnvLogger)
 	cli.Parse()
 	// Stop gateway process if not running in "start" mode:
 	if !cli.DefaultMode {
 		os.Exit(0)
 	}
 
-	// Check for --conf flag BEFORE loading the config
-	if *cli.Conf != "" {
-		mainLog.Debugf("Using %s for configuration", *cli.Conf)
-		confPaths = []string{*cli.Conf}
-	} else {
-		mainLog.Debug("No configuration file defined, will try to use default (tyk.conf)")
-	}
-
-	gwConfig := config.Config{}
-	if err := config.Load(confPaths, &gwConfig); err != nil {
-		mainLog.Errorf("Error loading config, using defaults: %v", err)
-
-		defaultConfig, err := config.NewDefaultWithEnv()
-		if err != nil {
-			mainLog.Fatalf("Error falling back to default config with env: %v", err)
-		}
-		gwConfig = *defaultConfig
-	}
-
-	gw := NewGateway(gwConfig, ctx)
-	gwConfig = gw.GetConfig()
-
-	if err := gw.initSystem(); err != nil {
+	gw, gwConfig, err := initGateway(ctx, log)
+	if err != nil {
 		mainLog.Fatalf("Error initialising system: %v", err)
 	}
 
@@ -2411,7 +2459,7 @@ func Start() {
 			os.Setenv("TYK_SERVICE_NODEID", gw.GetNodeID())
 		}
 	}
-	err := again.ListenFrom(&gw.DefaultProxyMux.again, onFork)
+	err = again.ListenFrom(&gw.DefaultProxyMux.again, onFork)
 	if err != nil {
 		mainLog.Errorf("Initializing again %s", err)
 	}
@@ -2482,6 +2530,37 @@ func Start() {
 	time.Sleep(time.Second)
 	<-shutdownComplete
 	os.Exit(0)
+}
+
+// initGateway loads the configuration, sets up l from it and only then initialises the Gateway,
+// so start-up entries go out in the configured format while initSystem runs. It also returns
+// the configuration as it was before initSystem, which Start keeps using.
+func initGateway(ctx context.Context, l *tyklog.Logger) (*Gateway, config.Config, error) {
+	// Check for --conf flag BEFORE loading the config
+	if *cli.Conf != "" {
+		mainLog.Debugf("Using %s for configuration", *cli.Conf)
+		confPaths = []string{*cli.Conf}
+	} else {
+		mainLog.Debug("No configuration file defined, will try to use default (tyk.conf)")
+	}
+
+	gwConfig := config.Config{}
+	if err := config.Load(confPaths, &gwConfig); err != nil {
+		mainLog.Errorf("Error loading config, using defaults: %v", err)
+
+		defaultConfig, err := config.NewDefaultWithEnv()
+		if err != nil {
+			initEnvLogger(l)
+			mainLog.Fatalf("Error falling back to default config with env: %v", err)
+		}
+		gwConfig = *defaultConfig
+	}
+
+	gw := NewGateway(gwConfig, ctx)
+	gwConfig = gw.GetConfig()
+	gw.initLogger(l)
+
+	return gw, gwConfig, gw.initSystem()
 }
 
 func writeProfiles() {
