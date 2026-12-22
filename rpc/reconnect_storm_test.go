@@ -43,6 +43,7 @@ var stormDispatcher = newStormDispatcher()
 func newStormDispatcher() *gorpc.Dispatcher {
 	d := gorpc.NewDispatcher()
 	d.AddFunc("Ping", func() bool { return true })
+	d.AddFunc("Login", func(string) bool { return true })
 	return d
 }
 
@@ -352,39 +353,22 @@ func TestReconnectStorm(t *testing.T) {
 		replaced := reconnectSingleton
 
 		oldDispatcher, oldFuncClient := dispatcher, funcClientSingleton
-		dispatcher = stormDispatcher
-		holdLogin(t)
+		oldSync, oldLoads, oldCallback := UseSyncLoginRPC, values.GetLoadCounts(), emergencyModeCallback
+		dispatcher, UseSyncLoginRPC, emergencyModeCallback = stormDispatcher, true, nil
+		config := values.Config()
+		config.APIKey = "storm-key"
+		values.config.Store(config)
 		t.Cleanup(func() {
 			reconnectSingleton.stop()
 			clientSingleton.Stop()
 			dispatcher, funcClientSingleton = oldDispatcher, oldFuncClient
+			UseSyncLoginRPC, emergencyModeCallback = oldSync, oldCallback
+			values.SetLoadCounts(oldLoads)
 		})
+		server.dropping.Store(false)
 		defaultSafeReconnectRPCClient(true)
 
 		assert.True(t, replaced.isStopped())
 		assert.NotSame(t, replaced, reconnectSingleton)
-	})
-}
-
-func holdLogin(t *testing.T) {
-	t.Helper()
-
-	release := make(chan struct{})
-	started := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, err, _ := loginFlight.Do("Login", func() (interface{}, error) {
-			close(started)
-			<-release
-			return true, nil
-		})
-		assert.NoError(t, err)
-	}()
-	<-started
-
-	t.Cleanup(func() {
-		close(release)
-		<-done
 	})
 }
