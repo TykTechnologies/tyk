@@ -290,7 +290,7 @@ func TestReconnectBackOff_Stop(t *testing.T) {
 		server := tls.Server(raw, tlsCfg)
 		t.Cleanup(func() { _ = server.Close() })
 		handshake := make(chan error, 1)
-		go func() { handshake <- server.Handshake() }()
+		go func() { handshake <- server.HandshakeContext(context.Background()) }()
 
 		select {
 		case res := <-result:
