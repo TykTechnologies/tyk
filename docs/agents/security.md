@@ -22,7 +22,7 @@ The code is public; these are the rules for changing it. Report a weakness you f
 
 - **Fail closed.** A new authentication, access or limit check rejects the request when it cannot decide: a missing claim, an unreadable session, a store error. Ask before changing how an existing check decides.
 - **Every chain that needs it.** A new access check goes into the main chain and, where it applies, `simpleArray` too ([internals.md](internals.md#how-a-request-is-served)). Keyless APIs skip authentication, so check `EnabledForSpec` does what you expect for them.
-- **Decide from the session, never from the request.** Org, API access and limits come from the key's session and its policies, not from headers, query parameters or a body the client sends.
+- **Decide from the session, never from the request.** Org, API access and limits come from the key's session and its policies, not from headers, query parameters or a body the client sends. A rule stored in the session or policy may test those values, as access conditions do; the request never supplies the rule.
 - **Compare secrets in constant time** (`crypto/subtle` from the standard library), as `checkIsAPIOwner` does.
 - **New control API endpoints** sit under `/tyk/`, so they inherit `checkIsAPIOwner` and mutual TLS. Do not register one on the main router to skip them.
 - **Errors give the client no internals**: no stack traces, store errors, upstream addresses or key values in the response body. Keep existing status codes and bodies ([compatibility.md](compatibility.md)).

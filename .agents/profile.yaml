@@ -26,8 +26,10 @@ linked_repos:
   - TykTechnologies/gorpc
 kyt:
   environment: dashboard
+  # ../../.. is the kyt checkout the lane was made from (<workspace>/.claude/worktrees/<lane>): --from main fails
+  # when no kyt worktree is on main.
   lane_setup:
-    - ./kyt.sh cp-worktree --from main
+    - ./kyt.sh cp-worktree --from ../../..
     - ./kyt.sh go-version gomod
 docs:
   guide: AGENTS.md

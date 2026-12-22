@@ -4,8 +4,8 @@
 #
 #   check.sh [--wait <minutes>] <pr url> [<pr url> ...]
 #
-# For each pull request: state, base, head SHA, when CI first saw the head, labels, how many .github/ and go.mod/go.sum
-# files change, every check with its bucket (waited for with --wait), the failing checks split into the systemic list
+# For each pull request: state, base, head SHA, when CI first saw the head, labels, how many .github/, ci/ and
+# go.mod/go.sum files change, every check with its bucket (waited for with --wait), the failing checks split into the systemic list
 # and the rest, the annotations of failing check runs (Visor writes its findings there), comments and reviews dated
 # against the head, the acceptance criteria table from the body, and the pull request of the same branch name in each
 # paired repository. The gate judges each known failure's condition in the profile from these facts; this script does
@@ -74,7 +74,7 @@ for url in "$@"; do
   echo "- head: $head, committed $committed, first seen by CI $seen"
   echo "- mergeable: $(jq -r '.mergeable_state // "unknown"' <<<"$pr") (dirty means conflicts: GitHub runs no pull_request workflow, so no checks appear)"
   jq -r "$ESC"' "- labels: \([.labels[].name | esc(60)] | if length == 0 then "none" else join(", ") end)"' <<<"$pr"
-  echo "- files changed under .github/: $(grep -c '^\.github/' <<<"$changed_files" || true); go.mod or go.sum: $(grep -cE '(^|/)go\.(mod|sum)$' <<<"$changed_files" || true)"
+  echo "- files changed under .github/: $(grep -c '^\.github/' <<<"$changed_files" || true); under ci/: $(grep -c '^ci/' <<<"$changed_files" || true); go.mod or go.sum: $(grep -cE '(^|/)go\.(mod|sum)$' <<<"$changed_files" || true)"
   if [[ "$base" != master && "$base" != main ]]; then
     behind=$(gh api "repos/$REPO/compare/$base...master" --jq .ahead_by 2>/dev/null || echo unknown)
     echo "- $(jq -rn --arg s "$base" "$ESC"'$s|esc(200)') is $behind commits behind master"

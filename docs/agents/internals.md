@@ -1,6 +1,6 @@
 ---
 description: How the Gateway serves a request, where API definitions, policies and settings come from, and how keys and policies combine. Read before adding or moving middleware, changing how anything loads, adding a cache, or changing keys and policies.
-paths: ["gateway/api_loader.go", "gateway/middleware.go", "gateway/mw_*.go", "gateway/server.go", "gateway/policy.go", "gateway/redis_signals.go", "gateway/rpc_*.go", "internal/policy/**", "config/**", "user/**"]
+paths: ["gateway/api_loader.go", "gateway/middleware.go", "gateway/mw_*.go", "gateway/server.go", "gateway/policy.go", "gateway/redis_signals.go", "gateway/idp_registry.go", "gateway/rpc_*.go", "internal/policy/**", "config/**", "user/**"]
 ---
 
 # Internals
@@ -32,6 +32,8 @@ paths: ["gateway/api_loader.go", "gateway/middleware.go", "gateway/mw_*.go", "ga
 
 Policies have their own setting, `policies.policy_source`: `service` (Dashboard), `rpc` (MDCB), otherwise files.
 
+The client IdP registry (`gateway/idp_registry.go`) maps an identity provider's tokens to policies for each API. It comes from the Dashboard or MDCB, with the same Redis backup when MDCB is unreachable, and has no file mode. A `ClientIdPChanged` notification reloads it without reloading APIs.
+
 On a data plane, `getGlobalMDCBStorageHandler` combines local Redis with MDCB, while `getGlobalStorageHandler` calls MDCB only. Choose deliberately.
 
 A data-plane change must also be checked with MDCB unreachable.
@@ -43,5 +45,7 @@ Code reads settings through `gw.GetConfig()`, never package globals: all state b
 ## Keys and policies
 
 A key's limits and access come from its session combined with its policies. `internal/policy/apply.go` merges them each time a key is checked, so a new policy or access field needs merge rules there. Test it with no policy, one policy, several, and partitioned policies.
+
+**JWT sessions are shared.** `processCentralisedJWT` in `gateway/mw_jwt.go` stores a session under the organisation and the token's identity, not the API or the identity provider, except on claims-only APIs. A change to how a JWT gets its policies must also be tested with an existing session, a second API and a second provider.
 
 A new field in `user.AccessDefinition` also needs to be in `DBAccessDefinition` and its `ToRegularAD` in `gateway/policy.go`, which load policies from the Dashboard. If plugins need the field, add it to `coprocess/proto` and map it both ways in `gateway/coprocess_helpers.go`.
