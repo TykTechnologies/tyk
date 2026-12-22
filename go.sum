@@ -195,8 +195,8 @@ github.com/TykTechnologies/storage v1.8.0 h1:QkMNwCyiIT2DqRLwhgsUOzplX/Fr/amXUI2
 github.com/TykTechnologies/storage v1.8.0/go.mod h1:CCeeZDN1wXkd/ofM4YmCE991HGzfax7lzF+qbyqxwtg=
 github.com/TykTechnologies/structviewer v1.2.0 h1:wV3AyTmWCZ3n7/llp+6xuDjnS/EJ/Ct/HG2pPE9+VX8=
 github.com/TykTechnologies/structviewer v1.2.0/go.mod h1:XKJbqX8Q7n9FUrqTK58yVZUi5zWAkeRcULcPLDoWvvY=
-github.com/TykTechnologies/tyk-pump v1.18.0-rc2.0.20261202071212-98cc27664710 h1:w9vopT1qW7DZMYTyhdYMgNRgHZjRk97wktHAKiwypMg=
-github.com/TykTechnologies/tyk-pump v1.18.0-rc2.0.20261202071212-98cc27664710/go.mod h1:kxxqRgwQCiip5J2kKE2tYSsA9qfp1gBzkGGdQho8KdY=
+github.com/TykTechnologies/tyk-pump v1.19.0 h1:3gPsdADnkx2rch0fh+8sHuaGRbOxNpLlHZgbR8bY05A=
+github.com/TykTechnologies/tyk-pump v1.19.0/go.mod h1:Igj2cTMShOm8X0ZfcFh4LwjgSaZ6OTbs8RsNZDqtoK4=
 github.com/agnivade/levenshtein v1.1.1 h1:QY8M92nrzkmr798gCo3kmMyqXFzdQVpxLlGPRBij0P8=
 github.com/agnivade/levenshtein v1.1.1/go.mod h1:veldBMzWxcCG2ZvUTKD2kJNRdCk5hVbJomOvKkmgYbo=
 github.com/ajstarks/svgo v0.0.0-20180226025133-644b8db467af/go.mod h1:K08gAheRH3/J6wwsYMMT4xOr94bZjxIelGM0+d/wbFw=
