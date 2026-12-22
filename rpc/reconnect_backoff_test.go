@@ -50,6 +50,7 @@ func newTestReconnect(newStrategy func() backoff.BackOff) *testReconnect {
 		return newStrategy()
 	}
 	tr.now = tr.clock.Now
+	tr.newPolicy = newDefaultHealthPolicy
 	tr.after = func(d time.Duration) <-chan time.Time {
 		tr.waited = append(tr.waited, d)
 		ch := make(chan time.Time, 1)
@@ -296,9 +297,10 @@ func TestTrackedConn(t *testing.T) {
 		assert.Len(t, tr.free, 1)
 	})
 
-	t.Run("close after read resets the backoff", func(t *testing.T) {
+	t.Run("close after read resets the backoff under the any-byte policy", func(t *testing.T) {
 		strategy := &fakeBackOff{next: []time.Duration{time.Second}}
 		tr := newTestReconnect(fixedStrategy(strategy))
+		tr.newPolicy = func() healthPolicy { return newAnyBytePolicy(earlyDropThreshold) }
 		slot, conn, _ := tr.acquireConn(t)
 		_ = conn.Close()
 
@@ -311,6 +313,19 @@ func TestTrackedConn(t *testing.T) {
 		assert.Equal(t, 1, strategy.nextHits)
 		assert.Equal(t, 1, strategy.resets)
 		assert.Zero(t, slot.delay)
+	})
+
+	t.Run("close after read is still an early drop under the default policy", func(t *testing.T) {
+		strategy := &fakeBackOff{next: []time.Duration{time.Second}}
+		tr := newTestReconnect(fixedStrategy(strategy))
+		slot, conn, server := tr.acquireConn(t)
+		readOneByte(t, conn, server)
+
+		_ = conn.Close()
+
+		assert.Equal(t, 1, strategy.nextHits)
+		assert.Zero(t, strategy.resets)
+		assert.Equal(t, time.Second, slot.delay)
 	})
 
 	t.Run("long-lived close resets the backoff", func(t *testing.T) {

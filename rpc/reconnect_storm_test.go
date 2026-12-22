@@ -55,6 +55,7 @@ type stormListener struct {
 	ln       net.Listener
 	accepted atomic.Int64
 	dropping atomic.Bool
+	oneByte  atomic.Bool
 
 	mu   sync.Mutex
 	kept []net.Conn
@@ -99,6 +100,12 @@ func (l *stormListener) Accept() (net.Conn, error) {
 			l.kept = append(l.kept, conn)
 			l.mu.Unlock()
 			return conn, nil
+		}
+		if l.oneByte.Load() {
+			if _, err := conn.Write([]byte{1}); err != nil {
+				_ = conn.Close()
+				continue
+			}
 		}
 		_ = conn.Close()
 	}
@@ -155,9 +162,37 @@ func useStormBackOff(t *testing.T) *atomic.Int64 {
 			backoff.WithMaxElapsedTime(0),
 		)
 	})
+	useStormHealthPolicy(t, func() healthPolicy { return newAnyBytePolicy(earlyDropThreshold) })
 	t.Cleanup(func() { SetReconnectBackOff(newDefaultReconnectBackOff) })
 
 	return &created
+}
+
+func useStormHealthPolicy(t *testing.T, newPolicy func() healthPolicy) {
+	t.Helper()
+
+	reconnectBackOffMu.Lock()
+	reconnectHealthFactory = newPolicy
+	reconnectBackOffMu.Unlock()
+
+	t.Cleanup(func() {
+		reconnectBackOffMu.Lock()
+		reconnectHealthFactory = newDefaultHealthPolicy
+		reconnectBackOffMu.Unlock()
+	})
+}
+
+func stormOneByteAccepted(t *testing.T) (accepted, bound int64) {
+	t.Helper()
+
+	server := startStormServer(t, true)
+	server.oneByte.Store(true)
+
+	start := time.Now()
+	startStormClient(t, server.ln.Addr().String())
+	time.Sleep(stormWindow)
+
+	return server.accepted.Load(), stormMaxAccepted(time.Since(start))
 }
 
 func startStormClient(t *testing.T, addr string) (hook *tyklog.Hook, stop func()) {
@@ -283,6 +318,17 @@ func TestReconnectStorm(t *testing.T) {
 
 		time.Sleep(stormQuietWindow)
 		assert.Equal(t, afterStop, server.accepted.Load())
+	})
+
+	t.Run("a peer that writes one byte and closes sees a bounded number of connection attempts", func(t *testing.T) {
+		useStormBackOff(t)
+		useStormHealthPolicy(t, newDefaultHealthPolicy)
+
+		accepted, bound := stormOneByteAccepted(t)
+
+		t.Logf("accepted %d connections, bound %d", accepted, bound)
+		assert.Positive(t, accepted)
+		assert.LessOrEqual(t, accepted, bound)
 	})
 
 	t.Run("Reset during a storm leaves no dial behind", func(t *testing.T) {

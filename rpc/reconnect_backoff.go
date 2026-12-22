@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -23,6 +22,7 @@ const (
 var (
 	reconnectBackOffMu      sync.RWMutex
 	reconnectBackOffFactory = newDefaultReconnectBackOff
+	reconnectHealthFactory  = newDefaultHealthPolicy
 )
 
 // SetReconnectBackOff sets the strategy used to delay redials after connections dropped right after opening.
@@ -49,6 +49,7 @@ var errReconnectStopped = errors.New("rpc client stopped, not dialling")
 type reconnectBackOff struct {
 	mu          sync.Mutex
 	newStrategy func() backoff.BackOff
+	newPolicy   func() healthPolicy
 	free        []*reconnectSlot
 	stopped     chan struct{}
 	stopOnce    sync.Once
@@ -64,11 +65,12 @@ type reconnectSlot struct {
 
 func newReconnectBackOff() *reconnectBackOff {
 	reconnectBackOffMu.RLock()
-	newStrategy := reconnectBackOffFactory
+	newStrategy, newPolicy := reconnectBackOffFactory, reconnectHealthFactory
 	reconnectBackOffMu.RUnlock()
 
 	return &reconnectBackOff{
 		newStrategy: newStrategy,
+		newPolicy:   newPolicy,
 		stopped:     make(chan struct{}),
 		now:         time.Now,
 		after:       time.After,
@@ -163,6 +165,7 @@ func (r *reconnectBackOff) track(conn net.Conn, slot *reconnectSlot) net.Conn {
 		backOff:  r,
 		slot:     slot,
 		openedAt: r.now(),
+		policy:   r.newPolicy(),
 	}
 }
 
@@ -172,15 +175,13 @@ type trackedConn struct {
 	backOff   *reconnectBackOff
 	slot      *reconnectSlot
 	openedAt  time.Time
-	healthy   atomic.Bool
+	policy    healthPolicy
 	closeOnce sync.Once
 }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if n > 0 {
-		c.healthy.Store(true)
-	}
+	c.policy.observe(n)
 	return n, err
 }
 
@@ -190,7 +191,7 @@ func (c *trackedConn) Close() error {
 			c.backOff.release(c.slot)
 			return
 		}
-		if !c.healthy.Load() && c.backOff.now().Sub(c.openedAt) < earlyDropThreshold {
+		if !c.policy.healthy(c.backOff.now().Sub(c.openedAt)) {
 			c.backOff.onEarlyDrop(c.slot, c.RemoteAddr())
 			return
 		}
