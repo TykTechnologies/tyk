@@ -24,7 +24,7 @@ func setupLogReducerTest(t *testing.T, level logrus.Level) *tyklog.Hook {
 	Log.SetTestLogLevel(t, level)
 
 	oldReducer := logReducer
-	logReducer = tyklog.NewReducer(Log)
+	logReducer = newLogReducer()
 	t.Cleanup(func() { logReducer = oldReducer })
 
 	return hook
@@ -66,6 +66,28 @@ func TestRPCLogReducer(t *testing.T) {
 		assert.Equal(t, testAddr.String(), e.Data["remoteAddr"])
 		assert.Equal(t, "500ms", e.Data["nextRetryIn"])
 		assert.Equal(t, false, e.Data["useSSL"])
+	})
+
+	t.Run("reduced lines follow a reassigned rpc.Log", func(t *testing.T) {
+		setupLogReducerTest(t, logrus.DebugLevel)
+		oldLog := Log
+		t.Cleanup(func() { Log = oldLog })
+		replacement, hook := tyklog.NewNullLogger()
+		Log = replacement
+
+		reportEarlyDrop(testAddr, time.Second)
+		logGorpcError("gorpc: %s", "dropped")
+		client, server := net.Pipe()
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = server.Close()
+		})
+		_, _, err := onConnectFunc(client)
+		require.NoError(t, err)
+
+		assert.Len(t, entriesWithMessage(hook, earlyDropMessage), 1)
+		assert.Len(t, entriesWithMessage(hook, "gorpc: dropped"), 1)
+		assert.Len(t, entriesWithMessage(hook, "connected to RPC server"), 1)
 	})
 
 	t.Run("early drop of a tracked conn is logged", func(t *testing.T) {

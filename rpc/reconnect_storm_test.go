@@ -177,6 +177,9 @@ func startStormClient(t *testing.T, addr string) (hook *tyklog.Hook, stop func()
 	var once sync.Once
 	stop = func() {
 		once.Do(func() {
+			if reconnect.isStopped() {
+				return
+			}
 			reconnect.stop()
 			client.Stop()
 		})
@@ -280,5 +283,62 @@ func TestReconnectStorm(t *testing.T) {
 
 		time.Sleep(stormQuietWindow)
 		assert.Equal(t, afterStop, server.accepted.Load())
+	})
+
+	t.Run("Reset during a storm leaves no dial behind", func(t *testing.T) {
+		useStormBackOff(t)
+		server := startStormServer(t, true)
+		startStormClient(t, server.ln.Addr().String())
+
+		time.Sleep(3 * stormMaxInterval)
+		Reset()
+		time.Sleep(50 * time.Millisecond)
+		afterReset := server.accepted.Load()
+
+		time.Sleep(stormQuietWindow)
+		assert.Equal(t, afterReset, server.accepted.Load())
+	})
+
+	t.Run("reconnecting after a DNS change stops the replaced client's backoff", func(t *testing.T) {
+		useStormBackOff(t)
+		server := startStormServer(t, true)
+		startStormClient(t, server.ln.Addr().String())
+		replaced := reconnectSingleton
+
+		oldDispatcher, oldFuncClient := dispatcher, funcClientSingleton
+		dispatcher = stormDispatcher
+		holdLogin(t)
+		t.Cleanup(func() {
+			reconnectSingleton.stop()
+			clientSingleton.Stop()
+			dispatcher, funcClientSingleton = oldDispatcher, oldFuncClient
+		})
+		defaultSafeReconnectRPCClient(true)
+
+		assert.True(t, replaced.isStopped())
+		assert.NotSame(t, replaced, reconnectSingleton)
+	})
+}
+
+func holdLogin(t *testing.T) {
+	t.Helper()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err, _ := loginFlight.Do("Login", func() (interface{}, error) {
+			close(started)
+			<-release
+			return true, nil
+		})
+		assert.NoError(t, err)
+	}()
+	<-started
+
+	t.Cleanup(func() {
+		close(release)
+		<-done
 	})
 }

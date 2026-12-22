@@ -14,6 +14,7 @@ const (
 	reducerFieldOccurrences = "occurrences"
 	reducerFieldSince       = "since"
 	reducerStepCap          = 10000
+	reducerMaxEntries       = 1000
 )
 
 var (
@@ -29,6 +30,7 @@ type (
 	// internal mutex, so that would deadlock. Caller info, if reported, points at the Reducer.
 	Reducer struct {
 		logger     logrus.FieldLogger
+		loggerFunc func() logrus.FieldLogger
 		internal   *logrus.Logger
 		resetAfter time.Duration
 		now        func() time.Time
@@ -58,8 +60,18 @@ type (
 
 // NewReducer returns a Reducer that forwards to l.
 func NewReducer(l logrus.FieldLogger, opts ...ReducerOption) *Reducer {
+	return newReducer(l, nil, opts)
+}
+
+// NewReducerFunc returns a Reducer that forwards to the logger get returns when an entry is forwarded.
+func NewReducerFunc(get func() logrus.FieldLogger, opts ...ReducerOption) *Reducer {
+	return newReducer(nil, get, opts)
+}
+
+func newReducer(l logrus.FieldLogger, get func() logrus.FieldLogger, opts []ReducerOption) *Reducer {
 	r := &Reducer{
 		logger:     l,
+		loggerFunc: get,
 		resetAfter: DefaultReducerResetAfter,
 		now:        time.Now,
 		entries:    make(map[reducerKey]*reducerEntry),
@@ -160,7 +172,12 @@ func (f *reducingFormatter) Format(entry *logrus.Entry) ([]byte, error) {
 }
 
 func (r *Reducer) forward(entry *logrus.Entry, data logrus.Fields) *logrus.Entry {
-	return r.logger.WithFields(data).WithTime(entry.Time).WithContext(entry.Context)
+	l := r.logger
+	if r.loggerFunc != nil {
+		l = r.loggerFunc()
+	}
+
+	return l.WithFields(data).WithTime(entry.Time).WithContext(entry.Context)
 }
 
 // record must be called only from Format, which logrus runs under the internal logger's mutex.
@@ -169,6 +186,9 @@ func (r *Reducer) record(key reducerKey) (reducerEntry, bool) {
 	r.sweep(now)
 
 	e, found := r.entries[key]
+	if !found && len(r.entries) >= reducerMaxEntries {
+		clear(r.entries)
+	}
 	if !found || now.Sub(e.lastSeen) > r.resetAfter {
 		e = &reducerEntry{firstSeen: now.Round(0)}
 		r.entries[key] = e

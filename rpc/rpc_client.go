@@ -30,7 +30,7 @@ var (
 	GlobalRPCCallTimeout = 30 * time.Second
 	GlobalRPCPingTimeout = 60 * time.Second
 	Log                  = tyklog.Get()
-	logReducer           = tyklog.NewReducer(Log)
+	logReducer           = newLogReducer()
 	Instrument           *health.Stream
 
 	clientSingleton     *gorpc.Client
@@ -592,6 +592,10 @@ func gorpcErrorLogger() gorpc.LoggerFunc {
 		return gorpc.NilErrorLogger
 	}
 	return logGorpcError
+}
+
+func newLogReducer() *tyklog.Reducer {
+	return tyklog.NewReducerFunc(func() logrus.FieldLogger { return Log })
 }
 
 // logGorpcError logs like gorpc's default log.Printf redirected to the stdlib entry, reduced per formatted message.

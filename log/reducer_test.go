@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -76,6 +77,23 @@ func TestReducer(t *testing.T) {
 			assert.Equal(t, DefaultReducerResetAfter, NewReducer(l, WithResetAfter(0)).resetAfter)
 			assert.Equal(t, DefaultReducerResetAfter, NewReducer(l, WithResetAfter(-time.Second)).resetAfter)
 			assert.Equal(t, time.Second, NewReducer(l, WithResetAfter(time.Second)).resetAfter)
+		})
+	})
+
+	t.Run("NewReducerFunc", func(t *testing.T) {
+		t.Run("forwards to the logger returned when the entry is forwarded", func(t *testing.T) {
+			first, firstHook := NewNullLogger()
+			second, secondHook := NewNullLogger()
+			current := first
+			r := NewReducerFunc(func() logrus.FieldLogger { return current })
+
+			r.Error("first")
+			current = second
+			r.Error("second")
+
+			assert.Len(t, firstHook.AllEntries(), 1)
+			require.Len(t, secondHook.AllEntries(), 1)
+			assert.Equal(t, "second", secondHook.AllEntries()[0].Message)
 		})
 	})
 
@@ -244,6 +262,20 @@ func TestReducer(t *testing.T) {
 			kept := hook.FilterBy(func(e *logrus.Entry) bool { return e.Message == "kept" })
 			require.Len(t, kept, 2)
 			assert.Equal(t, uint64(10), kept[1].Data[reducerFieldOccurrences])
+		})
+
+		t.Run("the number of keys is capped", func(t *testing.T) {
+			r, hook, _ := newTestReducer(t, time.Hour)
+
+			for i := 0; i < reducerMaxEntries; i++ {
+				r.Error(fmt.Sprintf("distinct-%d", i))
+			}
+			require.Len(t, r.entries, reducerMaxEntries)
+
+			r.Error("one-more")
+
+			assert.Len(t, r.entries, 1)
+			assert.Len(t, hook.AllEntries(), reducerMaxEntries+1, "no message is dropped")
 		})
 
 		t.Run("an evicted key is emitted again from 1", func(t *testing.T) {

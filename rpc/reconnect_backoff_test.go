@@ -198,14 +198,24 @@ func TestReconnectBackOff_Acquire(t *testing.T) {
 	})
 
 	t.Run("dial error returns slot unchanged", func(t *testing.T) {
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		closedAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		oldClient := clientSingleton
+		t.Cleanup(func() { clientSingleton = oldClient })
+		clientSingleton = &gorpc.Client{}
+
 		strategy := &fakeBackOff{next: []time.Duration{time.Second}}
 		tr := newTestReconnect(fixedStrategy(strategy))
-		slot, err := tr.acquire()
-		require.NoError(t, err)
+		setupDialFunction("conn-id", tr.reconnectBackOff)
 
-		tr.release(slot)
+		conn, err := clientSingleton.Dial(closedAddr)
 
-		assert.Equal(t, []*reconnectSlot{slot}, tr.free)
+		require.Error(t, err)
+		assert.Nil(t, conn)
+		assert.Len(t, tr.free, 1)
 		assert.Zero(t, strategy.nextHits)
 		assert.Zero(t, strategy.resets)
 	})
