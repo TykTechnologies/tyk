@@ -17,6 +17,7 @@ import (
 	"github.com/TykTechnologies/tyk/cli/plugin"
 	"github.com/TykTechnologies/tyk/cli/version"
 	"github.com/TykTechnologies/tyk/internal/build"
+	tyklog "github.com/TykTechnologies/tyk/log"
 )
 
 const (
@@ -52,12 +53,11 @@ var (
 
 var initOnce sync.Once
 
-// Init sets all flags and subcommands.
-// It's only run once to avoid races over the globals.
-// The arguments are ignored for subsequent runs.
-func Init(confPaths []string) {
+// Init sets all flags and subcommands; setupLog sets up log before any command other than start runs.
+// It's only run once to avoid races over the globals. The arguments are ignored for subsequent runs.
+func Init(confPaths []string, log *tyklog.Logger, setupLog func(*tyklog.Logger)) {
 	initOnce.Do(func() {
-		setup(confPaths)
+		setup(confPaths, log, setupLog)
 	})
 }
 
@@ -94,7 +94,7 @@ func InitTest(t *testing.T, confPaths []string) {
 		app:                app,
 	}
 
-	setup(confPaths)
+	setup(confPaths, tyklog.New(), func(*tyklog.Logger) {})
 
 	t.Cleanup(func() {
 		Conf = snapshot.Conf
@@ -111,7 +111,7 @@ func InitTest(t *testing.T, confPaths []string) {
 	})
 }
 
-func setup(confPaths []string) {
+func setup(confPaths []string, log *tyklog.Logger, setupLog func(*tyklog.Logger)) {
 	app = kingpin.New(appName, appDesc)
 	app.HelpFlag.Short('h')
 	app.Version(build.Version)
@@ -133,6 +133,13 @@ func setup(confPaths []string) {
 		return nil
 	})
 	startCmd.Default()
+
+	app.PreAction(func(ctx *kingpin.ParseContext) error {
+		if ctx.SelectedCommand != startCmd {
+			setupLog(log)
+		}
+		return nil
+	})
 
 	// Linter:
 	lintCmd := app.Command("lint", "Runs a linter on Tyk configuration file")
@@ -162,10 +169,10 @@ func setup(confPaths []string) {
 	version.AddTo(app)
 
 	// Add import command:
-	importer.AddTo(app)
+	importer.AddTo(app, log)
 
 	// Add bundler commands:
-	bundler.AddTo(app)
+	bundler.AddTo(app, log)
 
 	// Add plugin commands:
 	plugin.AddTo(app)
