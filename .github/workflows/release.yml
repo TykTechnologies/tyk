@@ -297,8 +297,6 @@ jobs:
           provenance: mode=max
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           tags: ${{ steps.ci_metadata_ee.outputs.tags }}
           labels: ${{ steps.ci_metadata_ee.outputs.labels }}
           build-args: |
@@ -385,7 +383,6 @@ jobs:
           file: ci/Dockerfile.distroless
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           tags: ${{ steps.tag_metadata_ee.outputs.tags }}
           labels: ${{ steps.tag_metadata_ee.outputs.labels }}
@@ -463,8 +460,6 @@ jobs:
           provenance: mode=max
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           tags: ${{ steps.ci_metadata_fips.outputs.tags }}
           labels: ${{ steps.ci_metadata_fips.outputs.labels }}
           build-args: |
@@ -550,7 +545,6 @@ jobs:
           file: ci/Dockerfile.distroless
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           tags: ${{ steps.tag_metadata_fips.outputs.tags }}
           labels: ${{ steps.tag_metadata_fips.outputs.labels }}
@@ -628,8 +622,6 @@ jobs:
           provenance: mode=max
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           tags: ${{ steps.ci_metadata_std.outputs.tags }}
           labels: ${{ steps.ci_metadata_std.outputs.labels }}
           build-args: |
@@ -714,7 +706,6 @@ jobs:
           file: ci/Dockerfile.distroless
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           tags: ${{ steps.tag_metadata_std.outputs.tags }}
           labels: ${{ steps.tag_metadata_std.outputs.labels }}
@@ -1179,8 +1170,6 @@ jobs:
           file: ci/Dockerfile.distroless
           platforms: ${{ steps.platform.outputs.platform }}
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           tags: ${{ steps.ecr.outputs.registry }}/tyk-analytics:tyk-${{ github.event.pull_request.number }}
           labels: |
             org.opencontainers.image.title=Tyk Dashboard (Custom Build for PR)
