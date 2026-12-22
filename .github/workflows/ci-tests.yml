@@ -57,10 +57,17 @@ jobs:
           git rev-parse origin/${{ env.BRANCH_NAME }}
 
       - name: Setup Golang
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0 # zizmor: ignore[cache-poisoning] test/lint job; the cache was already on before this PR
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          cache: false
+
+      - name: Restore Go caches
+        id: go-cache
+        uses: TykTechnologies/github-actions/.github/actions/go-cache-restore@production
+        with:
+          name: lint
 
       - name: Setup CI Tooling
         uses: shrink/actions-docker-extract@f1ef61065b78731fe3310b4e84e511f6a927a77e  # v4
@@ -79,6 +86,7 @@ jobs:
           task --exit-code lint:check-git-state MESSAGE="task tidy made git state dirty, please run task lint locally and update PR"
 
       - name: golangci-lint
+        id: golangci
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         timeout-minutes: 20
         with:
@@ -88,7 +96,13 @@ jobs:
           # Generates: text to stdout + checkstyle JSON for SonarQube
           args: --issues-exit-code=0 -v ./...
           skip-cache: false
-          skip-save-cache: false
+          skip-save-cache: ${{ steps.go-cache.outputs.save != 'true' }}
+
+      - name: Save Go caches
+        if: ${{ !cancelled() && steps.golangci.conclusion != 'skipped' }}
+        uses: TykTechnologies/github-actions/.github/actions/go-cache-save@production
+        with:
+          build-succeeded: ${{ steps.golangci.outcome == 'success' }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: ${{ always() }}
@@ -101,7 +115,7 @@ jobs:
   test:
     name: Go ${{ matrix.go-version }} Redis ${{ matrix.redis-version }}
     if: ${{ !github.event.pull_request.draft }}
-    needs: [dep-guard, lint]
+    needs: [dep-guard]
     # Runs on is pinned to a version that provides python 3.10.
     # See: https://github.com/actions/runner-images?tab=readme-ov-file#available-images
     # Avoid using ubuntu-latest as it would upgrade python unattended.
@@ -149,10 +163,17 @@ jobs:
           destination: /usr/local/bin
 
       - name: Setup Golang
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0 # zizmor: ignore[cache-poisoning] test/lint job; the cache was already on before this PR
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          cache: false
+
+      - name: Restore Go caches
+        id: go-cache
+        uses: TykTechnologies/github-actions/.github/actions/go-cache-restore@production
+        with:
+          name: test
 
       - name: Install Dependencies
         id: dependencies
@@ -176,6 +197,13 @@ jobs:
         run: |
           task test:e2e-combined args="-race -timeout=15m"
           task test:coverage
+
+      - name: Save Go caches
+        if: ${{ !cancelled() && steps.ci-tests.conclusion != 'skipped' }}
+        uses: TykTechnologies/github-actions/.github/actions/go-cache-save@production
+        with:
+          build-succeeded: ${{ steps.ci-tests.outcome == 'success' }}
+          modules: true
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: ${{ always() }}
@@ -267,7 +295,7 @@ jobs:
     name: Unit Tests & Linting
     runs-on: ubuntu-latest
     if: ${{ always() && github.event_name == 'pull_request' }}
-    needs: [ test ]
+    needs: [ dep-guard, lint, test ]
     steps:
       - name: Aggregate results
         run: |
