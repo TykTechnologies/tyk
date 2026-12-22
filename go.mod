@@ -25,7 +25,7 @@ require (
 	github.com/TykTechnologies/opentelemetry v0.0.26
 	github.com/TykTechnologies/storage v1.8.0
 	github.com/TykTechnologies/structviewer v1.2.0
-	github.com/TykTechnologies/tyk-pump v1.18.0-rc2.0.20261202071212-98cc27664710
+	github.com/TykTechnologies/tyk-pump v1.19.0
 	github.com/akutz/memconn v0.1.0
 	github.com/alecthomas/kingpin/v2 v2.4.0
 	github.com/bshuster-repo/logrus-logstash-hook v1.1.0
