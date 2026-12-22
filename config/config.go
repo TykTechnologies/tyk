@@ -413,7 +413,7 @@ type LivenessCheckConfig struct {
 	// * In the environment variable `TYK_GW_LIVENESSCHECK_CHECKDURATION`: a Go duration string.
 	//   For example, `10s` or `500ms`. A bare integer is not accepted.
 	//
-	// Default: 10 seconds, also used when the value is 0 or negative.
+	// Default: `10000000000` (nanoseconds, 10 seconds)
 	CheckDuration time.Duration `json:"check_duration"`
 }
 
@@ -705,10 +705,17 @@ type HttpServerOptionsConfig struct {
 	// A value of 1 means using the last IP, 2 means second to last, and so on.
 	XFFDepth int `json:"xff_depth"`
 
-	// TrustedProxyCIDRs lists the proxy networks whose Forwarded and
-	// X-Forwarded-* headers may be used to determine the request's public
-	// origin. Requests received directly, or from any other peer, ignore those
-	// headers.
+	// Lists the networks, in CIDR notation, of the proxies or load balancers in front of Tyk Gateway.
+	//
+	// Tyk Gateway checks the `Origin` header of each WebSocket handshake. To allow its own origin, Tyk Gateway must know its public scheme and host. Behind a proxy, it gets these from the `Forwarded` or `X-Forwarded-Proto` and `X-Forwarded-Host` headers.
+	//
+	// Tyk Gateway reads these headers only when the request comes directly from an address in this list. It ignores them from all other clients, so an attacker cannot send fake values.
+	//
+	// Set this option if Tyk Gateway runs behind a proxy that terminates TLS or changes the host. If you don't, Tyk Gateway can refuse valid WebSocket connections.
+	//
+	// In `tyk.conf`: `["10.0.0.0/8", "192.168.0.0/16"]`
+	//
+	// Default: empty. Tyk Gateway trusts no proxy.
 	TrustedProxyCIDRs []string `json:"trusted_proxy_cidrs"`
 
 	// MaxResponseBodySize sets an upper limit on the response body (payload) size in bytes. It defaults to 0, which means there is no restriction on the response body size.
@@ -996,9 +1003,17 @@ type Config struct {
 	// If you are using the Tyk Dashboard, you must configure this setting with the same value in both Gateway and Dashboard
 	DisableKeyActionsByUsername bool `json:"disable_key_actions_by_username"`
 
-	// Specify the Key hashing algorithm. Possible values: murmur32, murmur64, murmur128, sha256.
-	// Values are case-sensitive. An unknown value is logged and falls back to murmur64.
-	// If not set, keys are generated in the legacy format and hashed with murmur32.
+	// Sets the algorithm that Tyk Gateway uses to hash keys.
+	//
+	// Values (case-sensitive):
+	// - `murmur32`
+	// - `murmur64`
+	// - `murmur128`
+	// - `sha256`
+	//
+	// If the value is not in this list, Tyk Gateway logs an error and uses `murmur64`.
+	//
+	// Default: none. Tyk Gateway creates keys in the legacy format and hashes them with `murmur32`.
 	HashKeyFunction string `json:"hash_key_function"`
 
 	// Specify the Key hashing algorithm for "basic auth". Possible values: murmur64, murmur128, sha256, bcrypt.
@@ -1023,7 +1038,7 @@ type Config struct {
 	Policies PoliciesConfig `json:"policies"`
 
 	// Defines the ports that will be available for the API services to bind to in the format
-	// documented in [Allowing specific ports](https://tyk.io/docs/key-concepts/tcp-proxy#allowing-specific-ports).
+	// documented in [allowing specific ports](https://tyk.io/docs/key-concepts/tcp-proxy#allowing-specific-ports).
 	// Ports can be configured per protocol, e.g. https, tls etc.
 	// If configuring via environment variable `TYK_GW_PORTWHITELIST` then remember to escape
 	// JSON strings.
@@ -1146,13 +1161,11 @@ type Config struct {
 	// Allow list of ciphers for connection between Tyk and your upstream service.
 	ProxySSLCipherSuites []string `json:"proxy_ssl_ciphers"`
 
-	// Keeps the TLS cipher suites that Tyk offered before it was built with Go 1.27, for TLS connections whose configuration leaves the cipher suites unset.
-	// When enabled, the Gateway listeners and its outgoing connections (upstreams, Redis, KV stores such as Vault, Consul, AWS Secrets Manager and Azure Key Vault, MDCB, webhooks, JWKS and others) accept and offer the 3DES and RSA key exchange cipher suites.
-	// It does not change TLS versions: the Gateway requires TLS 1.2 unless `http_server_options.min_version` or `proxy_ssl_min_version` say otherwise.
-	// Explicit settings such as `http_server_options.min_version`, `http_server_options.ssl_ciphers`, `proxy_ssl_min_version` and `proxy_ssl_ciphers` always take precedence.
+	// Keeps the TLS cipher suites that Tyk Gateway offered before it was built with Go 1.27. It applies to TLS connections that do not set cipher suites.
+	// When `true`, the Tyk Gateway listeners and outgoing connections (upstream services, Redis, the Vault, Consul, AWS Secrets Manager, and Azure Key Vault KV stores, Tyk MDCB, webhooks, JWKS, and others) accept and offer the 3DES and RSA key exchange cipher suites.
+	// It does not change TLS versions. Tyk Gateway requires TLS 1.2 unless `http_server_options.min_version` or `proxy_ssl_min_version` sets a different version.
 	//
-	// When not set, the default of the release applies: disabled in this release.
-	// This setting is temporary and will be removed in a future release.
+	// Default: `false`
 	LegacyTLSDefaults *bool `json:"legacy_tls_defaults,omitempty"`
 
 	// This can specify a default timeout in seconds for upstream API requests.
@@ -1549,16 +1562,24 @@ type Config struct {
 	// It exists for compatibility with legacy records that predate issuer becoming mandatory. Not recommended for production use: without the issuer check, an identity provider that shares signing keys across tenants cannot be distinguished by tenant.
 	AllowUnsafeIDPMissingIssuer bool `json:"allow_unsafe_idp_missing_issuer"`
 
-	// AllowUnsafeWebSocketOrigin turns off the Origin check on WebSocket handshakes for GraphQL and Streams APIs, so a handshake from any origin is accepted (default: false).
-	// It exists for compatibility with browser clients on other origins that connected before the check was added.
-	// Not recommended: any website can then open a WebSocket to these APIs through a visitor's browser and read the responses.
-	// To allow a browser client, add its origin to the API's CORS allowed origins instead.
+	// Turns off the Origin check on WebSocket handshakes for GraphQL and Streams APIs. Tyk Gateway then accepts a handshake from any origin.
+	// To allow a browser client, add its origin to the API's allowed CORS origins.
+	//
+	// Note:
+	//   When `true`, any website can open a WebSocket to these APIs through the browser of a visitor and read the responses.
+	//
+	// Default: `false`
 	AllowUnsafeWebSocketOrigin bool `json:"allow_unsafe_websocket_origin"`
 
-	// AllowUnsafeNoEnvPrefix makes env:// references in API definitions read the environment variable named in the reference, with no prefix (default: false).
-	// By default, env://NAME in an API definition reads TYK_SECRET_NAME through the env KV store, the same as env:// in this file and $kv{env:NAME}.
-	// It exists for compatibility with API definitions that refer to variables without the TYK_SECRET_ prefix. It changes only env:// in API definitions; env:// in this file and $kv{env:...} keep using the env KV store.
-	// Not recommended: anyone who can write an API definition can then read any environment variable of the Gateway process. Rename the variables to TYK_SECRET_<NAME> instead.
+	// Makes `env://` references in API definitions read the named environment variable with no prefix.
+	// When `false`, `env://NAME` in an API definition reads `TYK_SECRET_NAME` through the env KV store, the same as `env://` in `tyk.conf` and `$kv{env:NAME}`.
+	// It exists for API definitions that refer to variables without the `TYK_SECRET_` prefix. It does not change `env://` in `tyk.conf` or `$kv{env:...}`.
+	// Rename the variables to `TYK_SECRET_<NAME>` instead.
+	//
+	// Note:
+	//   When `true`, any user who can write an API definition can read any environment variable of the Tyk Gateway process.
+	//
+	// Default: `false`
 	AllowUnsafeNoEnvPrefix bool `json:"allow_unsafe_no_env_prefix"`
 }
 
