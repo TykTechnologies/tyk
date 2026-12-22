@@ -356,7 +356,7 @@ func TestTrackedConn(t *testing.T) {
 		assert.Len(t, tr.free, 1)
 	})
 
-	t.Run("close after read is still an early drop", func(t *testing.T) {
+	t.Run("a response does not make a short-lived connection healthy", func(t *testing.T) {
 		strategy := &fakeBackOff{next: []time.Duration{time.Second}}
 		tr := newTestReconnect(fixedStrategy(strategy))
 		slot, conn, server := tr.acquireConn(t)
