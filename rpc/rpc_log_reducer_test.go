@@ -123,6 +123,22 @@ func TestRPCLogReducer(t *testing.T) {
 		assert.Equal(t, funcPointer(gorpc.NilErrorLogger), funcPointer(gorpcErrorLogger()))
 	})
 
+	t.Run("an initialized client logs gorpc errors only at debug", func(t *testing.T) {
+		for level, want := range map[logrus.Level]gorpc.LoggerFunc{
+			logrus.InfoLevel:  gorpc.NilErrorLogger,
+			logrus.DebugLevel: logGorpcError,
+		} {
+			t.Run(level.String(), func(t *testing.T) {
+				server := startStormServer(t, false)
+				startStormClient(t, server.ln.Addr().String(), level)
+
+				assert.Equal(t, funcPointer(want), funcPointer(clientSingleton.LogError))
+				// gorpc's last dial goroutine outlives Stop and would log while the reducer is restored.
+				clientSingleton.LogError = gorpc.NilErrorLogger
+			})
+		}
+	})
+
 	t.Run("gorpc errors at debug keep their text and are reduced per formatted message", func(t *testing.T) {
 		hook := setupLogReducerTest(t, logrus.DebugLevel)
 		logError := gorpcErrorLogger()

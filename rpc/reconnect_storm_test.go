@@ -188,16 +188,16 @@ func stormOneByteAccepted(t *testing.T) (accepted, bound int64) {
 	server.oneByte.Store(true)
 
 	start := time.Now()
-	startStormClient(t, server.ln.Addr().String())
+	startStormClient(t, server.ln.Addr().String(), logrus.InfoLevel)
 	time.Sleep(stormWindow)
 
 	return server.accepted.Load(), stormMaxAccepted(time.Since(start))
 }
 
-func startStormClient(t *testing.T, addr string) (hook *tyklog.Hook, stop func()) {
+func startStormClient(t *testing.T, addr string, level logrus.Level) (hook *tyklog.Hook, stop func()) {
 	t.Helper()
 
-	hook = setupLogReducerTest(t, logrus.InfoLevel)
+	hook = setupLogReducerTest(t, level)
 
 	oldConfig := values.Config()
 	oldEmergency := values.GetEmergencyMode()
@@ -247,7 +247,7 @@ func TestReconnectStorm(t *testing.T) {
 		server := startStormServer(t, true)
 
 		start := time.Now()
-		hook, _ := startStormClient(t, server.ln.Addr().String())
+		hook, _ := startStormClient(t, server.ln.Addr().String(), logrus.InfoLevel)
 		time.Sleep(stormWindow)
 		accepted := server.accepted.Load()
 		bound := stormMaxAccepted(time.Since(start))
@@ -267,7 +267,7 @@ func TestReconnectStorm(t *testing.T) {
 		server := startStormServer(t, false)
 
 		start := time.Now()
-		hook, _ := startStormClient(t, server.ln.Addr().String())
+		hook, _ := startStormClient(t, server.ln.Addr().String(), logrus.InfoLevel)
 		require.NoError(t, stormPing(time.Second))
 
 		assert.Less(t, time.Since(start), stormFirstDialBound)
@@ -277,7 +277,7 @@ func TestReconnectStorm(t *testing.T) {
 	t.Run("a connection open past the threshold resets the backoff", func(t *testing.T) {
 		useStormBackOff(t)
 		server := startStormServer(t, true)
-		startStormClient(t, server.ln.Addr().String())
+		startStormClient(t, server.ln.Addr().String(), logrus.InfoLevel)
 
 		time.Sleep(stormGrowWindow)
 		server.dropping.Store(false)
@@ -297,7 +297,7 @@ func TestReconnectStorm(t *testing.T) {
 	t.Run("after a storm, a recovered server is reached within the strategy's max interval", func(t *testing.T) {
 		useStormBackOff(t)
 		server := startStormServer(t, true)
-		startStormClient(t, server.ln.Addr().String())
+		startStormClient(t, server.ln.Addr().String(), logrus.InfoLevel)
 
 		time.Sleep(3 * stormMaxInterval)
 		require.Positive(t, server.accepted.Load())
@@ -309,7 +309,7 @@ func TestReconnectStorm(t *testing.T) {
 	t.Run("stopping the client during a storm leaves no dial behind", func(t *testing.T) {
 		useStormBackOff(t)
 		server := startStormServer(t, true)
-		_, stop := startStormClient(t, server.ln.Addr().String())
+		_, stop := startStormClient(t, server.ln.Addr().String(), logrus.InfoLevel)
 
 		time.Sleep(3 * stormMaxInterval)
 		stop()
@@ -333,7 +333,7 @@ func TestReconnectStorm(t *testing.T) {
 	t.Run("Reset during a storm leaves no dial behind", func(t *testing.T) {
 		useStormBackOff(t)
 		server := startStormServer(t, true)
-		startStormClient(t, server.ln.Addr().String())
+		startStormClient(t, server.ln.Addr().String(), logrus.InfoLevel)
 
 		time.Sleep(3 * stormMaxInterval)
 		Reset()
@@ -347,7 +347,7 @@ func TestReconnectStorm(t *testing.T) {
 	t.Run("reconnecting after a DNS change stops the replaced client's backoff", func(t *testing.T) {
 		useStormBackOff(t)
 		server := startStormServer(t, true)
-		startStormClient(t, server.ln.Addr().String())
+		startStormClient(t, server.ln.Addr().String(), logrus.InfoLevel)
 		replaced := reconnectSingleton
 
 		oldDispatcher, oldFuncClient := dispatcher, funcClientSingleton
