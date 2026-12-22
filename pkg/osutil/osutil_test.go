@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/TykTechnologies/tyk/pkg/osutil"
 )
@@ -223,4 +224,22 @@ func TestStat(t *testing.T) {
 		assert.True(t, os.IsNotExist(err))
 		assert.Nil(t, info)
 	})
+}
+
+func TestRoot_Ensure_DefaultIgnoresWorkingDir(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	dir := filepath.Join(base, "root")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "asset.js"), nil, 0o644))
+	t.Chdir(base)
+
+	root, err := osutil.NewRoot(dir)
+	require.NoError(t, err)
+
+	got, err := root.Ensure("root/asset.js")
+
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(dir, "root", "asset.js"), got)
 }

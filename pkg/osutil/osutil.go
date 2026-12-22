@@ -9,12 +9,34 @@ import (
 )
 
 type Root struct {
-	rootPath string
+	rootPath   string
+	workingDir workingDirMode
+}
+
+type workingDirMode int
+
+const (
+	workingDirIgnored workingDirMode = iota
+	workingDirFallback
+	workingDirFirst
+)
+
+// RootOption changes how Ensure reads relative paths. Confinement is not affected.
+type RootOption func(*Root)
+
+// WithWorkingDirFallback also accepts relative paths written from the working directory, tried after the root.
+func WithWorkingDirFallback() RootOption {
+	return func(r *Root) { r.workingDir = workingDirFallback }
+}
+
+// WithWorkingDirFirst also accepts relative paths written from the working directory, tried before the root.
+func WithWorkingDirFirst() RootOption {
+	return func(r *Root) { r.workingDir = workingDirFirst }
 }
 
 // NewRoot creates a Root scoped to the given directory path.
 // This is the flexible and recommended way to create a scoped file system.
-func NewRoot(path string) (*Root, error) {
+func NewRoot(path string, opts ...RootOption) (*Root, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get absolute path: %w", err)
@@ -34,12 +56,46 @@ func NewRoot(path string) (*Root, error) {
 		return nil, fmt.Errorf("path '%s' is not a directory", realRoot)
 	}
 
-	return &Root{rootPath: realRoot}, nil
+	root := &Root{rootPath: realRoot}
+	for _, opt := range opts {
+		opt(root)
+	}
+
+	return root, nil
 }
 
 // Ensure that relative path is inside root directory.
 // Methods detects escapes out of root directory.
 func (r *Root) Ensure(target string) (string, error) {
+	if r.workingDir == workingDirIgnored || filepath.IsAbs(target) {
+		return r.ensure(target)
+	}
+
+	fromWorkingDir, err := filepath.Abs(target)
+	if err != nil {
+		return "", fmt.Errorf("failed to get absolute path: %w", err)
+	}
+
+	candidates := []string{target, fromWorkingDir}
+	if r.workingDir == workingDirFirst {
+		candidates = []string{fromWorkingDir, target}
+	}
+
+	for _, candidate := range candidates {
+		resolved, err := r.ensure(candidate)
+		if err != nil {
+			continue
+		}
+		if _, err := os.Stat(resolved); err == nil {
+			return resolved, nil
+		}
+	}
+
+	// Neither file exists: report it relative to the root.
+	return r.ensure(target)
+}
+
+func (r *Root) ensure(target string) (string, error) {
 	var fullPath string
 	if filepath.IsAbs(target) {
 		fullPath = filepath.Clean(target)

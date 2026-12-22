@@ -69,6 +69,7 @@ import (
 	"github.com/TykTechnologies/tyk/internal/service/newrelic"
 	"github.com/TykTechnologies/tyk/internal/uuid"
 	tyklog "github.com/TykTechnologies/tyk/log"
+	"github.com/TykTechnologies/tyk/pkg/osutil"
 	"github.com/TykTechnologies/tyk/pkg/validator"
 	"github.com/TykTechnologies/tyk/regexp"
 	"github.com/TykTechnologies/tyk/request"
@@ -375,6 +376,7 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 	if gw.TemplateLoader, err = assetloader.New(
 		config.TemplatePath,
 		assetloader.WithAllowUnsafe(config.AllowUnsafeBodyTransformTemplatePaths),
+		assetloader.WithRootOptions(osutil.WithWorkingDirFallback()),
 	); err != nil {
 		log.WithError(err).Error("Failed to initialize Gateway OSRoot")
 	}
@@ -382,6 +384,7 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 	if gw.JSAssetLoader, err = assetloader.New(
 		config.MiddlewarePath,
 		assetloader.WithAllowUnsafe(config.AllowUnsafeVirtualEndpointPaths),
+		assetloader.WithRootOptions(osutil.WithWorkingDirFirst()),
 	); err != nil {
 		log.WithError(err).Warn("Failed to initialize virtual endpoint script root; file-based virtual endpoints will be rejected")
 	}

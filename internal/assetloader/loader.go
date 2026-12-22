@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/TykTechnologies/tyk/pkg/osutil"
 )
@@ -19,15 +17,10 @@ var ErrPathRejected = errors.New("asset path rejected")
 
 // Loader resolves and reads files under a root directory.
 type Loader struct {
-	root                  *osutil.Root
-	initErr               error
-	allowUnsafe           bool
-	legacyWorkingDirPaths bool
-
-	// rootInWorkingDir is the root's path relative to the working directory,
-	// with a trailing separator, when the root is a subdirectory of it
-	// (templates/ for the default layout). Empty otherwise.
-	rootInWorkingDir string
+	root        *osutil.Root
+	initErr     error
+	allowUnsafe bool
+	rootOptions []osutil.RootOption
 }
 
 type Option func(*Loader)
@@ -38,27 +31,21 @@ func WithAllowUnsafe(allow bool) Option {
 	return func(l *Loader) { l.allowUnsafe = allow }
 }
 
-// WithLegacyWorkingDirPaths controls whether relative paths written relative
-// to the working directory are accepted, as they were read before confinement
-// and as the docs still write them (./templates/x.tmpl, middleware/sample.js).
-// Enabled by default. In the default layout the root is a subdirectory of the
-// working directory, so such a path is the root-relative path with the root's
-// own name in front; that prefix is stripped before resolution. In any other
-// layout the form cannot land inside the root and nothing is stripped.
-func WithLegacyWorkingDirPaths(enabled bool) Option {
-	return func(l *Loader) { l.legacyWorkingDirPaths = enabled }
+// WithRootOptions configures how the underlying osutil.Root reads relative paths.
+func WithRootOptions(opts ...osutil.RootOption) Option {
+	return func(l *Loader) { l.rootOptions = append(l.rootOptions, opts...) }
 }
 
 // New builds a Loader rooted at rootPath. When the root cannot be opened the
 // error is returned alongside a Loader that fails closed, so the caller can
 // log the cause once and keep running.
 func New(rootPath string, opts ...Option) (*Loader, error) {
-	l := &Loader{legacyWorkingDirPaths: true}
+	l := &Loader{}
 	for _, opt := range opts {
 		opt(l)
 	}
 
-	root, err := osutil.NewRoot(rootPath)
+	root, err := osutil.NewRoot(rootPath, l.rootOptions...)
 	if err != nil {
 		l.initErr = fmt.Errorf("asset root %q is not available: %w", rootPath, err)
 		if l.allowUnsafe {
@@ -68,38 +55,12 @@ func New(rootPath string, opts ...Option) (*Loader, error) {
 	}
 
 	l.root = root
-	if l.legacyWorkingDirPaths {
-		l.rootInWorkingDir = rootInWorkingDir(root.RootPath())
-	}
 
 	return l, nil
 }
 
-// rootInWorkingDir returns root relative to the working directory with a
-// trailing separator when root lies strictly inside it, and "" otherwise.
-// The working directory does not change while the gateway runs, so this is
-// computed once.
-func rootInWorkingDir(root string) string {
-	wd, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-
-	if realWd, err := filepath.EvalSymlinks(wd); err == nil {
-		wd = realWd
-	}
-
-	rel, err := filepath.Rel(wd, root)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ""
-	}
-
-	return rel + string(filepath.Separator)
-}
-
 // ResolvePath returns the path the gateway will read, confined to the root via
-// osutil.Root, which also resolves symlinks and relative segments. Relative
-// paths are taken relative to the root, see WithLegacyWorkingDirPaths.
+// osutil.Root, which also resolves symlinks and relative segments.
 func (l *Loader) ResolvePath(path string) (string, error) {
 	if l.allowUnsafe {
 		return path, nil
@@ -109,7 +70,7 @@ func (l *Loader) ResolvePath(path string) (string, error) {
 		return "", l.initErr
 	}
 
-	resolved, err := l.root.Ensure(strings.TrimPrefix(filepath.Clean(path), l.rootInWorkingDir))
+	resolved, err := l.root.Ensure(path)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrPathRejected, err)
 	}

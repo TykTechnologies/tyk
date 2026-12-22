@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/TykTechnologies/tyk/pkg/osutil"
 )
 
 // newLayout creates <base>/root as the confined directory and <base>/outside with
@@ -84,79 +86,68 @@ func TestLoader_Resolve(t *testing.T) {
 		}
 	})
 
-	t.Run("root inside the working directory: strips the root prefix", func(t *testing.T) {
-		// Default layout and the documented form: cwd/root/asset.js written as root/asset.js.
+	fallback := WithRootOptions(osutil.WithWorkingDirFallback())
+	first := WithRootOptions(osutil.WithWorkingDirFirst())
+
+	t.Run("accepts both spellings", func(t *testing.T) {
 		t.Chdir(base)
-		l := mustNew(t, root)
 
-		for _, path := range []string{"./root/asset.js", "root/asset.js", "root/nested/../asset.js"} {
-			got, err := l.ResolvePath(path)
+		for _, opt := range []Option{fallback, first} {
+			l := mustNew(t, root, opt)
 
-			assert.NoError(t, err, "path %q", path)
+			for _, path := range []string{"asset.js", "root/asset.js", "./root/asset.js", "root/nested/../asset.js"} {
+				got, err := l.ResolvePath(path)
+
+				assert.NoError(t, err, "path %q", path)
+				assert.Equal(t, filepath.Join(root, "asset.js"), got, "path %q", path)
+			}
+		}
+	})
+
+	t.Run("accepts the working directory spelling when the root is a symlink", func(t *testing.T) {
+		wd := t.TempDir()
+		require.NoError(t, os.Symlink(root, filepath.Join(wd, "link")))
+		t.Chdir(wd)
+
+		for _, opt := range []Option{fallback, first} {
+			got, err := mustNew(t, "link", opt).ResolvePath("link/asset.js")
+
+			assert.NoError(t, err)
 			assert.Equal(t, filepath.Join(root, "asset.js"), got)
 		}
 	})
 
-	t.Run("root inside the working directory: plain names stay root-relative", func(t *testing.T) {
-		// A same-named file in the working directory, outside the root, is ignored.
-		require.NoError(t, os.WriteFile(filepath.Join(base, "asset.js"), []byte("outside"), 0o644))
-		t.Chdir(base)
-		l := mustNew(t, root)
-
-		got, err := l.ResolvePath("asset.js")
-
-		assert.NoError(t, err)
-		assert.Equal(t, filepath.Join(root, "asset.js"), got)
-	})
-
-	t.Run("root inside the working directory: sibling paths resolve under the root", func(t *testing.T) {
-		// cwd/outside/secret.js exists but is never reached: the path is root-relative.
-		t.Chdir(base)
-		l := mustNew(t, root)
-
-		got, err := l.ResolvePath("outside/secret.js")
-
-		assert.NoError(t, err)
-		assert.Equal(t, filepath.Join(root, "outside", "secret.js"), got)
-	})
-
-	t.Run("root inside the working directory: prefix kept when legacy paths are off", func(t *testing.T) {
-		t.Chdir(base)
-		l := mustNew(t, root, WithLegacyWorkingDirPaths(false))
-
-		got, err := l.ResolvePath("root/asset.js")
-
-		assert.NoError(t, err)
-		assert.Equal(t, filepath.Join(root, "root", "asset.js"), got)
-	})
-
-	t.Run("working directory equals the root", func(t *testing.T) {
-		t.Chdir(root)
-		l := mustNew(t, root)
-
-		got, err := l.ResolvePath("asset.js")
-
-		assert.NoError(t, err)
-		assert.Equal(t, filepath.Join(root, "asset.js"), got)
-	})
-
-	t.Run("working directory inside the root", func(t *testing.T) {
-		nested := filepath.Join(root, "nested")
+	t.Run("order decides when both files exist", func(t *testing.T) {
+		nested := filepath.Join(root, "root")
 		require.NoError(t, os.MkdirAll(nested, 0o755))
-		t.Chdir(nested)
-		l := mustNew(t, root)
+		require.NoError(t, os.WriteFile(filepath.Join(nested, "asset.js"), []byte("nested"), 0o644))
+		t.Cleanup(func() { assert.NoError(t, os.RemoveAll(nested)) })
+		t.Chdir(base)
 
-		got, err := l.ResolvePath("asset.js")
+		got, err := mustNew(t, root, fallback).ResolvePath("root/asset.js")
+		assert.NoError(t, err)
+		assert.Equal(t, filepath.Join(nested, "asset.js"), got)
 
+		got, err = mustNew(t, root, first).ResolvePath("root/asset.js")
 		assert.NoError(t, err)
 		assert.Equal(t, filepath.Join(root, "asset.js"), got)
 	})
 
-	t.Run("working directory unrelated to the root", func(t *testing.T) {
-		t.Chdir(outside)
-		l := mustNew(t, root)
+	t.Run("never reads a working directory file outside the root", func(t *testing.T) {
+		t.Chdir(base)
 
-		got, err := l.ResolvePath("root/asset.js")
+		for _, opt := range []Option{fallback, first} {
+			got, err := mustNew(t, root, opt).ResolvePath("outside/secret.js")
+
+			assert.NoError(t, err)
+			assert.Equal(t, filepath.Join(root, "outside", "secret.js"), got)
+		}
+	})
+
+	t.Run("without options paths are root-relative only", func(t *testing.T) {
+		t.Chdir(base)
+
+		got, err := mustNew(t, root).ResolvePath("root/asset.js")
 
 		assert.NoError(t, err)
 		assert.Equal(t, filepath.Join(root, "root", "asset.js"), got)
