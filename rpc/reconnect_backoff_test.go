@@ -2,6 +2,13 @@ package rpc
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"io"
+	"math/big"
 	"net"
 	"testing"
 	"time"
@@ -245,6 +252,59 @@ func TestReconnectBackOff_Stop(t *testing.T) {
 		assert.Len(t, tr.free, 1)
 	})
 
+	t.Run("stop during the dial closes the new connection", func(t *testing.T) {
+		tlsCfg := selfSignedTLSConfig(t)
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		oldClient, oldConfig := clientSingleton, values.Config()
+		t.Cleanup(func() {
+			clientSingleton = oldClient
+			values.config.Store(oldConfig)
+		})
+		clientSingleton = &gorpc.Client{}
+		values.config.Store(Config{UseSSL: true, SSLInsecureSkipVerify: true})
+
+		tr := newTestReconnect(newDefaultReconnectBackOff)
+		setupDialFunction("conn-id", tr.reconnectBackOff)
+
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			if raw, err := ln.Accept(); err == nil {
+				accepted <- raw
+			}
+		}()
+		type dialResult struct {
+			conn net.Conn
+			err  error
+		}
+		result := make(chan dialResult, 1)
+		go func() {
+			conn, err := clientSingleton.Dial(ln.Addr().String())
+			result <- dialResult{conn, err}
+		}()
+
+		raw := <-accepted
+		tr.stop()
+		server := tls.Server(raw, tlsCfg)
+		t.Cleanup(func() { _ = server.Close() })
+		handshake := make(chan error, 1)
+		go func() { handshake <- server.Handshake() }()
+
+		select {
+		case res := <-result:
+			assert.ErrorIs(t, res.err, errReconnectStopped)
+			assert.Nil(t, res.conn)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Dial did not return")
+		}
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(time.Second)))
+		_, err = io.Copy(io.Discard, server)
+		assert.NoError(t, err, "the client must close the connection")
+		assert.Len(t, tr.free, 1)
+	})
+
 	t.Run("stopped client does not dial", func(t *testing.T) {
 		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 		require.NoError(t, err)
@@ -340,4 +400,21 @@ func TestTrackedConn(t *testing.T) {
 		assert.Equal(t, 1, strategy.resets)
 		assert.Zero(t, slot.delay)
 	})
+}
+
+func selfSignedTLSConfig(t *testing.T) *tls.Config {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 }
