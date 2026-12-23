@@ -1443,16 +1443,25 @@ func (k *JWTMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 
 	logger.Info("Attempted JWT access with non-existent key.")
 	k.reportLoginFailure(tykId, r)
+	errType := tykerrors.ErrTypeTokenInvalid
+	msg := "Key not authorized"
 	if err != nil {
 		logger.WithError(err).Error("JWT validation error")
 		errorDetails := strings.Split(err.Error(), ":")
 		if errorDetails[0] == UnexpectedSigningMethod {
-			ctx.SetErrorClassification(r, tykerrors.ClassifyJWTError(tykerrors.ErrTypeUnexpectedSigningMethod, k.Name()))
-			return k.prmError(w, r, errors.New(MsgKeyNotAuthorizedUnexpectedSigningMethod), http.StatusForbidden)
+			errType = tykerrors.ErrTypeUnexpectedSigningMethod
+			msg = MsgKeyNotAuthorizedUnexpectedSigningMethod
 		}
 	}
-	ctx.SetErrorClassification(r, tykerrors.ClassifyJWTError(tykerrors.ErrTypeTokenInvalid, k.Name()))
-	return k.prmError(w, r, errors.New("Key not authorized"), http.StatusForbidden)
+	ctx.SetErrorClassification(r, tykerrors.ClassifyJWTError(errType, k.Name()))
+	// PRM-enabled APIs answer invalid tokens with 401 + an RFC 6750
+	// error="invalid_token" challenge (same gating as the missing-auth 401,
+	// #8532): MCP clients re-authenticate only on a 401 challenge. Non-PRM
+	// APIs keep the historic 403.
+	if k.Spec.IsPRMEnabled() {
+		return k.prmInvalidTokenError(w, r, errors.New(msg))
+	}
+	return k.prmError(w, r, errors.New(msg), http.StatusForbidden)
 }
 
 func ParseRSAPublicKey(data []byte) (interface{}, error) {

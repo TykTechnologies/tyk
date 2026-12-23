@@ -913,6 +913,89 @@ func TestJWTMiddleware_MissingAuth_NoPRM_KeepsLegacy400(t *testing.T) {
 	})
 }
 
+// TestJWTMiddleware_InvalidToken_PRM_Returns401 extends the PRM 401 gating
+// (#8532) from missing credentials to invalid tokens: when the spec has PRM
+// enabled, a malformed JWT or one with an unexpected signing method must
+// also return 401 with an RFC 6750 error="invalid_token" challenge, so a
+// spec-compliant MCP client can re-authenticate. Without PRM the historic
+// 403 is kept.
+func TestJWTMiddleware_InvalidToken_PRM_Returns401(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	staticPRM := &oas.ProtectedResourceMetadata{
+		Enabled:              true,
+		Resource:             "https://api.example.com",
+		AuthorizationServers: []string{"https://auth.example.com"},
+	}
+
+	loadAPI := func(listenPath, method string) {
+		oasDoc := jwtPRMOAS(listenPath, staticPRM)
+		ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+			spec.UseKeylessAccess = false
+			spec.EnableJWT = true
+			spec.JWTSigningMethod = method
+			spec.Proxy.ListenPath = listenPath
+			spec.IsOAS = true
+			spec.OAS = oasDoc
+		})
+	}
+
+	assertChallenge := func(t *testing.T, resp *http.Response) {
+		t.Helper()
+		wwwAuth := resp.Header.Get(header.WWWAuthenticate)
+		assert.Contains(t, wwwAuth, `Bearer realm="tyk"`)
+		assert.Contains(t, wwwAuth, `error="invalid_token"`)
+		assert.Contains(t, wwwAuth, `resource_metadata=`)
+	}
+
+	invalidSignToken := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+
+	t.Run("malformed JWT returns 401 with error=invalid_token", func(t *testing.T) {
+		loadAPI("/jwt-prm-invalid-malformed/", HMACSign)
+
+		resp, _ := ts.Run(t, test.TestCase{
+			Method:  http.MethodGet,
+			Path:    "/jwt-prm-invalid-malformed/test",
+			Headers: map[string]string{"authorization": "not-a-token"},
+			Code:    http.StatusUnauthorized,
+			BodyMatch: `Key not authorized`,
+		})
+		assertChallenge(t, resp)
+	})
+
+	t.Run("unexpected signing method returns 401 with error=invalid_token", func(t *testing.T) {
+		loadAPI("/jwt-prm-invalid-method/", RSASign)
+
+		resp, _ := ts.Run(t, test.TestCase{
+			Method:  http.MethodGet,
+			Path:    "/jwt-prm-invalid-method/test",
+			Headers: map[string]string{"authorization": invalidSignToken},
+			Code:    http.StatusUnauthorized,
+			BodyMatch: `Unexpected signing method`,
+		})
+		assertChallenge(t, resp)
+	})
+
+	t.Run("no PRM keeps 403", func(t *testing.T) {
+		ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+			spec.UseKeylessAccess = false
+			spec.EnableJWT = true
+			spec.JWTSigningMethod = HMACSign
+			spec.Proxy.ListenPath = "/jwt-no-prm-invalid/"
+		})
+
+		resp, _ := ts.Run(t, test.TestCase{
+			Method:  http.MethodGet,
+			Path:    "/jwt-no-prm-invalid/test",
+			Headers: map[string]string{"authorization": "not-a-token"},
+			Code:    http.StatusForbidden,
+			BodyMatch: `Key not authorized`,
+		})
+		assert.Empty(t, resp.Header.Get(header.WWWAuthenticate))
+	})
+}
+
 func TestAuthKeyMiddleware_PRMWWWAuthenticate(t *testing.T) {
 	ts := StartTest(nil)
 	defer ts.Close()
