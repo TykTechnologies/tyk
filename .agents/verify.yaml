@@ -1,0 +1,16 @@
+# How /verify builds and tests the Gateway after merge. Follows .agents/verify-slot-v1.schema.json.
+schema: verify-slot-v1
+product: Tyk Gateway
+# This environment has no MDCB, worker Gateway or Pump. Check an RPC, MDCB-unreachable or analytics change in kyt's
+# data-plane environment as well, or report it as not covered. The API tests CI runs are not part of this slot either.
+environment: dashboard
+paired: [TykTechnologies/tyk-analytics, TykTechnologies/tyk-sink]
+# Run these one after another: test-databases must finish successfully before go starts, which needs its Redis.
+# test-databases does not start the httpbin on 127.0.0.1:3123 that tests/regression and some other tests call. When go
+# selects them, start it first (docs/agents/pitfalls.md, "Local setup") or report them as not run.
+tests:
+  - name: test-databases
+    run: ./kyt.sh test-env up
+  - name: go
+    run: ./kyt.sh tool test-go run gateway --base={parent}
+transition: Ready for Testing

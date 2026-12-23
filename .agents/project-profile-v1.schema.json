@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tyk.io/schemas/project-profile-v1.schema.json",
+  "title": "Project profile",
+  "description": "Facts about one product that the shared commands read from .agents/profile.yaml in the product's main repository. Facts only: rules and guidance stay in Markdown and are linked from docs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "contract_version", "product", "jira", "repositories", "base_branches", "docs"],
+  "properties": {
+    "schema": {"const": "project-profile-v1"},
+    "contract_version": {"description": "The stage contracts version this profile and its workflows follow (capabilities/shared/rules/contract-version.md).", "type": "integer", "minimum": 1},
+    "product": {"description": "The product's name as the release overview and refine-profile.md give it.", "type": "string", "minLength": 1},
+    "jira": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project"],
+      "properties": {
+        "project": {"type": "string", "pattern": "^[A-Z][A-Z0-9]+$"},
+        "component": {"type": "string", "minLength": 1}
+      }
+    },
+    "repositories": {
+      "description": "The product's own repositories, owner/name. The first is the one that holds this profile.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/repository"}
+    },
+    "base_branches": {
+      "description": "Branches a change can target. Glob patterns allowed.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"description": "A branch name or glob: no leading dash, no whitespace or shell syntax.", "type": "string", "pattern": "^[A-Za-z0-9_*][A-Za-z0-9_.*/-]*$"}
+    },
+    "linked_repos": {
+      "description": "Repositories a change can also land in (libraries, forks, test suites), owner/name.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/repository"}
+    },
+    "kyt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["environment"],
+      "properties": {
+        "environment": {"description": "Arguments to kyt run-env that start the product: words of letters, digits and - _ . = only, so no shell syntax.", "type": "string", "pattern": "^[A-Za-z0-9_.=-]+( [A-Za-z0-9_.=-]+)*$"},
+        "lane_setup": {
+          "description": "Commands /implement runs, in order, inside a new kyt worktree for one story, before its lane starts. Words of letters, digits and - _ . = / only, plus the placeholders {key}, {lane} and {worktree}: no shell syntax.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[A-Za-z0-9_.=/{}-]+( [A-Za-z0-9_.=/{}-]+)*$"}
+        }
+      }
+    },
+    "lanes": {
+      "description": "How /review, /implement and /verify run their background lanes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "report_every": {"description": "Minutes between progress reports, each with a bar per lane.", "type": "integer", "minimum": 1, "maximum": 120}
+      }
+    },
+    "implement": {
+      "description": "Facts /implement reads.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_lanes": {"description": "Stories built at once on one machine.", "type": "integer", "minimum": 1, "maximum": 10}
+      }
+    },
+    "proof": {
+      "description": "The product's project in Proof, read for MC/DC coverage of the requirements a change touches.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project"],
+      "properties": {
+        "project": {"description": "The Proof project slug, as list_projects names it.", "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+        "witness_lines": {"description": "Whether tests written for an MC/DC row carry Proof's witness line. Default false.", "type": "boolean"}
+      }
+    },
+    "docs": {
+      "description": "Paths in the product's repository. Rules live in these files, never in the profile.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["guide"],
+      "properties": {
+        "guide": {"description": "The always-loaded agent guide, normally AGENTS.md.", "$ref": "#/$defs/relative_path"},
+        "topics": {"description": "Folder of cross-cutting topic files, normally docs/agents/.", "$ref": "#/$defs/relative_path"},
+        "api": {"description": "The API description file.", "$ref": "#/$defs/relative_path"},
+        "public": {"description": "Where the product's public documentation lives, owner/name:path, with path as relative_path gives it.", "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*/\\.?[A-Za-z0-9][A-Za-z0-9_.-]*:\\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*)*/?$"}
+      }
+    },
+    "slots": {
+      "description": "The project's workflow per stage. A stage left out runs the shared default.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "refine": {"$ref": "#/$defs/skill"},
+        "plan": {"$ref": "#/$defs/skill"},
+        "implement": {"$ref": "#/$defs/skill"},
+        "review": {"$ref": "#/$defs/skill"},
+        "verify": {"$ref": "#/$defs/skill"}
+      }
+    },
+    "design_sources": {
+      "description": "Where the product's requirement documents (PRDs) live, so a command can compare a ticket with the PRD commit it links.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["repo", "path"],
+        "properties": {"repo": {"$ref": "#/$defs/repository"}, "path": {"$ref": "#/$defs/relative_path"}}
+      }
+    },
+    "extensions": {
+      "description": "Project skills a shared command runs at one of its named points, after the shared work of that point. A project adds here and never removes a shared step; an unknown stage or point fails validation.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "implement": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {"$ref": "#/$defs/skills"}, "ask": {"$ref": "#/$defs/skills"}, "plan": {"$ref": "#/$defs/skills"},
+            "environment": {"$ref": "#/$defs/skills"}, "per_task": {"$ref": "#/$defs/skills"}, "docs": {"$ref": "#/$defs/skills"},
+            "evidence": {"$ref": "#/$defs/skills"}, "ci": {"$ref": "#/$defs/skills"}, "review": {"$ref": "#/$defs/skills"},
+            "handover": {"$ref": "#/$defs/skills"}
+          }
+        },
+        "review": {
+          "description": "lenses: project skills /review runs as extra lenses beside the shared ones the profile's review.lenses names.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "gather": {"$ref": "#/$defs/skills"}, "gate": {"$ref": "#/$defs/skills"}, "lenses": {"$ref": "#/$defs/skills"},
+            "confirm": {"$ref": "#/$defs/skills"}, "post": {"$ref": "#/$defs/skills"}
+          }
+        },
+        "answer": {
+          "description": "Points of /implement --address-review.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "triage": {"$ref": "#/$defs/skills"}, "fix": {"$ref": "#/$defs/skills"}, "reply": {"$ref": "#/$defs/skills"},
+            "final_pass": {"$ref": "#/$defs/skills"}
+          }
+        },
+        "verify": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "gate": {"$ref": "#/$defs/skills"}, "build": {"$ref": "#/$defs/skills"}, "test": {"$ref": "#/$defs/skills"},
+            "pack": {"$ref": "#/$defs/skills"}, "judge": {"$ref": "#/$defs/skills"}, "publish": {"$ref": "#/$defs/skills"}
+          }
+        }
+      }
+    },
+    "review": {
+      "description": "What /review runs for this project, and the facts its pre-review gate reads. Rules stay in the files docs names.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lenses": {
+          "description": "The shared lenses /review runs on this project's pull requests. Absent: all four. The gate is not a lens and always runs.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["correctness", "tests", "security", "compatibility"]}
+        },
+        "known_failing_checks": {
+          "description": "CI checks that fail for reasons outside a change, each with why. The gate counts them as explained and names them in its report.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "why"],
+            "properties": {
+              "name": {"description": "The check's name, or the start of it.", "type": "string", "pattern": "^[A-Za-z0-9 _./()-]+$"},
+              "why": {"type": "string", "minLength": 1}
+            }
+          }
+        },
+        "paired_repos": {
+          "description": "Repositories whose same-named branch and pull request travel with a change (test suites, libraries), owner/name.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/repository"}
+        },
+        "gate_script": {"description": "A read-only script in this repository that prints the gate's facts for pull request links. The gate runs it when present and quotes its lines.", "$ref": "#/$defs/relative_path"}
+      }
+    },
+    "owners": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "team": {"type": "string", "minLength": 1},
+        "backup": {"type": "string", "minLength": 1}
+      }
+    }
+  },
+  "$defs": {
+    "repository": {"description": "owner/name. Neither part is . or .., starts with two dots or starts with a dash.", "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*/\\.?[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+    "relative_path": {"description": "A path inside the repository: no leading /, no backslash, no . or .. segment.", "type": "string", "pattern": "^\\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*)*/?$"},
+    "skill": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*(:[a-z0-9]+(-[a-z0-9]+)*)?$"},
+    "skills": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/skill"}}
+  }
+}
