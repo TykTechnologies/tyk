@@ -5,7 +5,9 @@ package assetloader
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"syscall"
 
 	"github.com/TykTechnologies/tyk/pkg/osutil"
 )
@@ -73,6 +75,10 @@ func (l *Loader) ResolvePath(path string) (string, error) {
 		return "", err
 	}
 
+	return ensure(root, path)
+}
+
+func ensure(root *osutil.Root, path string) (string, error) {
 	resolved, err := root.Ensure(path)
 	if errors.Is(err, osutil.ErrPathEscapesRoot) {
 		return "", fmt.Errorf("%w: %w", ErrPathRejected, err)
@@ -81,12 +87,40 @@ func (l *Loader) ResolvePath(path string) (string, error) {
 	return resolved, err
 }
 
-// Load resolves path and reads the file behind it.
+// Load resolves path and reads the file behind it. File errors name path as given.
 func (l *Loader) Load(path string) ([]byte, error) {
-	resolved, err := l.ResolvePath(path)
-	if err != nil {
-		return nil, err
+	resolved := path
+	if !l.allowUnsafe {
+		root, err := l.openRoot()
+		if err != nil {
+			return nil, err
+		}
+
+		if resolved, err = ensure(root, path); err != nil {
+			return nil, asGiven(err, path)
+		}
 	}
 
-	return os.ReadFile(resolved)
+	data, err := os.ReadFile(resolved)
+	if err != nil {
+		return nil, asGiven(err, path)
+	}
+
+	return data, nil
+}
+
+// asGiven replaces the resolved host path in a file error with the path the caller asked for.
+func asGiven(err error, path string) error {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return err
+	}
+
+	op := "open"
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Op == "read" {
+		op = pathErr.Op
+	}
+
+	return &fs.PathError{Op: op, Path: path, Err: errno}
 }

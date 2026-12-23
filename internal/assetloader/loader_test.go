@@ -96,7 +96,7 @@ func TestLoader_Resolve(t *testing.T) {
 		}
 	})
 
-	t.Run("reports an unreadable working directory folder for scripts", func(t *testing.T) {
+	t.Run("rejects an unreadable working directory folder for scripts", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root ignores directory permissions")
 		}
@@ -110,8 +110,7 @@ func TestLoader_Resolve(t *testing.T) {
 
 		_, err := mustNew(t, root, WithRootOptions(osutil.WithWorkingDirFirst())).ResolvePath("locked/x.js")
 
-		assert.ErrorContains(t, err, "permission denied")
-		assert.NotErrorIs(t, err, ErrPathRejected)
+		assert.ErrorIs(t, err, ErrPathRejected)
 	})
 
 	t.Run("resolves paths inside the root", func(t *testing.T) {

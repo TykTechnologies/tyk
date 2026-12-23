@@ -254,6 +254,8 @@ func TestRoot_Ensure_WorkingDir(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(base, "outside"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(base, "outside", "secret.js"), []byte("secret"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(private, "x.js"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "asset.js"), []byte("outside"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "asset.js"), []byte("inside"), 0o644))
 	require.NoError(t, os.Symlink(filepath.Join(base, "outside", "secret.js"), filepath.Join(rootDir, "escape.js")))
 	t.Chdir(base)
 
@@ -274,7 +276,11 @@ func TestRoot_Ensure_WorkingDir(t *testing.T) {
 				assert.Empty(t, got, "path %q", path)
 			}
 
-			got, err := root.Ensure("outside/missing.js")
+			got, err := root.Ensure("asset.js")
+			assert.NoError(t, err)
+			assert.Equal(t, filepath.Join(rootDir, "asset.js"), got)
+
+			got, err = root.Ensure("outside/missing.js")
 			assert.NoError(t, err)
 			assert.Equal(t, filepath.Join(rootDir, "outside", "missing.js"), got)
 
@@ -355,14 +361,13 @@ func TestRoot_Ensure_UnusableCandidateDoesNotStopTheLookup(t *testing.T) {
 
 				got, err := root.Ensure("locked/missing.js")
 
-				// Templates keep answering 500 for this, as before: only scripts report it.
+				// Templates keep answering 500 for this, as before: only scripts reject it.
 				if name == "fallback" {
 					assert.NoError(t, err)
 					assert.Equal(t, filepath.Join(rootDir, "locked", "missing.js"), got)
 					return
 				}
-				assert.ErrorContains(t, err, "permission denied")
-				assert.NotErrorIs(t, err, osutil.ErrPathEscapesRoot)
+				assert.ErrorIs(t, err, osutil.ErrPathEscapesRoot)
 				assert.Empty(t, got)
 			})
 
@@ -374,4 +379,89 @@ func TestRoot_Ensure_UnusableCandidateDoesNotStopTheLookup(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRoot_Ensure_DirectoryIsNotAFile(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	rootDir := filepath.Join(base, "middleware")
+	require.NoError(t, os.MkdirAll(filepath.Join(rootDir, "middleware", "a.tmpl"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "a.tmpl"), []byte("x"), 0o644))
+	require.NoError(t, os.Mkdir(filepath.Join(base, "outside"), 0o755))
+	t.Chdir(base)
+
+	root, err := osutil.NewRoot(rootDir, osutil.WithWorkingDirFallback())
+	require.NoError(t, err)
+
+	got, err := root.Ensure("middleware/a.tmpl")
+	assert.NoError(t, err)
+	assert.Equal(t, filepath.Join(rootDir, "a.tmpl"), got)
+
+	got, err = root.Ensure("outside")
+	assert.NoError(t, err)
+	assert.Equal(t, filepath.Join(rootDir, "outside"), got)
+}
+
+func TestRoot_Ensure_UnresolvablePathOutsideRoot(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	rootDir := filepath.Join(base, "root")
+	require.NoError(t, os.Mkdir(rootDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "file"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "file"), []byte("x"), 0o644))
+	require.NoError(t, os.Mkdir(filepath.Join(base, "locked"), 0o000))
+	t.Cleanup(func() { assert.NoError(t, os.Chmod(filepath.Join(base, "locked"), 0o755)) })
+
+	outside := []string{filepath.Join(base, "file", "x.js"), "../file/x.js"}
+	if os.Geteuid() != 0 {
+		outside = append(outside, filepath.Join(base, "locked", "x.js"), "../locked/x.js")
+	}
+
+	scripts, err := osutil.NewRoot(rootDir, osutil.WithWorkingDirFirst())
+	require.NoError(t, err)
+
+	for _, path := range outside {
+		_, err := scripts.Ensure(path)
+		assert.ErrorIs(t, err, osutil.ErrPathEscapesRoot, "path %q", path)
+	}
+
+	_, err = scripts.Ensure("file/x.js")
+	assert.ErrorContains(t, err, "not a directory")
+	assert.NotErrorIs(t, err, osutil.ErrPathEscapesRoot)
+
+	for _, opts := range [][]osutil.RootOption{nil, {osutil.WithWorkingDirFallback()}} {
+		root, err := osutil.NewRoot(rootDir, opts...)
+		require.NoError(t, err)
+
+		for _, path := range outside {
+			_, err := root.Ensure(path)
+			assert.ErrorContains(t, err, "path evaluation failed", "path %q", path)
+			assert.NotErrorIs(t, err, osutil.ErrPathEscapesRoot, "path %q", path)
+		}
+	}
+}
+
+func TestRoot_Ensure_WorkingDirFolder(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	rootDir := filepath.Join(base, "middleware")
+	require.NoError(t, os.MkdirAll(filepath.Join(rootDir, "dir"), 0o755))
+	t.Chdir(base)
+
+	scripts, err := osutil.NewRoot(rootDir, osutil.WithWorkingDirFirst())
+	require.NoError(t, err)
+
+	got, err := scripts.Ensure("middleware/dir")
+	assert.NoError(t, err)
+	assert.Equal(t, filepath.Join(rootDir, "dir"), got)
+
+	templates, err := osutil.NewRoot(rootDir, osutil.WithWorkingDirFallback())
+	require.NoError(t, err)
+
+	got, err = templates.Ensure("middleware/dir")
+	assert.NoError(t, err)
+	assert.Equal(t, filepath.Join(rootDir, "middleware", "dir"), got)
 }

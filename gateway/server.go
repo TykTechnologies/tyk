@@ -394,8 +394,9 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 		jsAssetRoot(config),
 		assetloader.WithAllowUnsafe(config.AllowUnsafeVirtualEndpointPaths),
 		assetloader.WithRootOptions(osutil.WithWorkingDirFirst()),
-	); err != nil {
-		log.WithError(err).Warn("Failed to initialize virtual endpoint script root; file-based virtual endpoints will be rejected")
+	); err != nil && config.EnableJSVM {
+		log.WithError(err).Warn("Failed to initialize virtual endpoint script root; " +
+			"file-based virtual endpoints will be rejected until the directory is available")
 	}
 
 	return gw

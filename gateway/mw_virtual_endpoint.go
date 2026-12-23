@@ -63,6 +63,8 @@ func (gw *Gateway) loadVirtualEndpointScript(meta *apidef.VirtualMeta, logger *l
 		return nil, false
 	}
 
+	logger.Debug("Loading JS Endpoint File: ", meta.FunctionSourceURI)
+
 	if err != nil {
 		logger.WithError(err).Error("Failed to open Endpoint JS")
 		return nil, false

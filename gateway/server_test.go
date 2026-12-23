@@ -2277,6 +2277,27 @@ func TestNewGateway_AssetLoaders(t *testing.T) {
 		assert.ErrorIs(t, err, assetloader.ErrPathRejected)
 	})
 
+	t.Run("missing script root is warned about only with the JSVM enabled", func(t *testing.T) {
+		const warning = "Failed to initialize virtual endpoint script root; " +
+			"file-based virtual endpoints will be rejected until the directory is available"
+
+		for _, enabled := range []bool{true, false} {
+			hook := log.GetTestHook(t)
+
+			NewGateway(config.Config{
+				EnableJSVM:     enabled,
+				MiddlewarePath: "/path/that/does/not/exist/67890",
+			}, context.Background())
+
+			var warned bool
+			for _, e := range hook.AllEntries() {
+				warned = warned || e.Message == warning
+			}
+			assert.Equal(t, enabled, warned, "enable_jsvm=%v", enabled)
+			hook.Reset()
+		}
+	})
+
 	t.Run("missing directories fail closed", func(t *testing.T) {
 		gw := NewGateway(config.Config{
 			TemplatePath:   "/path/that/does/not/exist/12345",

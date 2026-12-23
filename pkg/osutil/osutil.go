@@ -12,7 +12,11 @@ import (
 // ErrPathEscapesRoot matches errors for paths that resolve outside the root.
 var ErrPathEscapesRoot = errors.New("path escapes root directory")
 
-type escapeError struct{ target string }
+type escapeError struct {
+	target string
+	// unresolved marks a path that could not be evaluated, so its file cannot be checked.
+	unresolved bool
+}
 
 func (e escapeError) Error() string {
 	return fmt.Sprintf("invalid path: '%s' attempts to escape root directory", e.target)
@@ -94,13 +98,17 @@ func (r *Root) Ensure(target string) (string, error) {
 	}
 
 	var fromWorkingDirErr error
+	var fromWorkingDirFolder string
 	for _, candidate := range candidates {
 		resolved, err := r.ensure(candidate)
-		if err == nil && exists(resolved) {
+		if err == nil && exists(resolved, false) {
 			return resolved, nil
 		}
 		if candidate == fromWorkingDir && r.reportsFromWorkingDir(err, fromWorkingDir) {
 			fromWorkingDirErr = err
+		}
+		if candidate == fromWorkingDir && r.workingDir == workingDirFirst && err == nil && exists(resolved, true) {
+			fromWorkingDirFolder = resolved
 		}
 	}
 
@@ -113,21 +121,28 @@ func (r *Root) Ensure(target string) (string, error) {
 		return "", fromWorkingDirErr
 	}
 
+	// A folder named from the working directory is still reported as a folder to scripts.
+	if fromWorkingDirFolder != "" && !exists(resolved, true) {
+		return fromWorkingDirFolder, nil
+	}
+
 	return resolved, nil
 }
 
 // reportsFromWorkingDir keeps evaluation errors quiet in fallback mode, where a missing file is reported instead.
 func (r *Root) reportsFromWorkingDir(err error, path string) bool {
-	if errors.Is(err, ErrPathEscapesRoot) {
-		return exists(path)
+	var escape escapeError
+	if errors.As(err, &escape) {
+		return escape.unresolved || exists(path, false)
 	}
 
 	return err != nil && r.workingDir == workingDirFirst
 }
 
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
+// exists reports whether path is a folder when folder is set, or anything but a folder otherwise.
+func exists(path string, folder bool) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir() == folder
 }
 
 func (r *Root) ensure(target string) (string, error) {
@@ -155,6 +170,9 @@ func (r *Root) ensure(target string) (string, error) {
 		}
 
 		if !os.IsNotExist(err) {
+			if r.workingDir == workingDirFirst && r.ancestorOutsideRoot(existingPath) {
+				return "", escapeError{target: target, unresolved: true}
+			}
 			return "", fmt.Errorf("path evaluation failed: %w", err)
 		}
 
@@ -173,16 +191,32 @@ func (r *Root) ensure(target string) (string, error) {
 		existingPath = parent
 	}
 
+	if !r.contains(fullPath) {
+		return "", escapeError{target: target}
+	}
+
+	return fullPath, nil
+}
+
+func (r *Root) contains(path string) bool {
 	rootWithSep := r.rootPath
 	if !strings.HasSuffix(rootWithSep, string(os.PathSeparator)) {
 		rootWithSep += string(os.PathSeparator)
 	}
 
-	if fullPath != r.rootPath && !strings.HasPrefix(fullPath, rootWithSep) {
-		return "", escapeError{target: target}
-	}
+	return path == r.rootPath || strings.HasPrefix(path, rootWithSep)
+}
 
-	return fullPath, nil
+// ancestorOutsideRoot reports whether the closest ancestor of path that resolves lies outside the root.
+func (r *Root) ancestorOutsideRoot(path string) bool {
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if realPath, err := filepath.EvalSymlinks(dir); err == nil {
+			return !r.contains(realPath)
+		}
+		if dir == filepath.Dir(dir) {
+			return false
+		}
+	}
 }
 
 // WriteFile writes data into file which locates inside of root directory.

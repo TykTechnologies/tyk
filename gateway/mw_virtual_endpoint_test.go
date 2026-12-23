@@ -20,6 +20,7 @@ import (
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/internal/assetloader"
 	"github.com/TykTechnologies/tyk/internal/uuid"
+	"github.com/TykTechnologies/tyk/pkg/osutil"
 	"github.com/TykTechnologies/tyk/test"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -441,11 +442,22 @@ func TestPreLoadVirtualMetaCode_RejectsUnsafePath(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, os.Remove(filepath.Join(middlewarePath, link))) })
 	t.Chdir(workingDir)
 
+	locked := "locked-" + uuid.New()
+	require.NoError(t, os.Mkdir(filepath.Join(workingDir, locked), 0o000))
+	t.Cleanup(func() {
+		assert.NoError(t, os.Chmod(filepath.Join(workingDir, locked), 0o755))
+		assert.NoError(t, os.Remove(filepath.Join(workingDir, locked)))
+	})
+
 	paths := []string{
+		secret + "/x.js",
 		secret,
 		middlewareDir + "/" + link,
 		sibling + "/secret.js",
 		middlewareDir + "/../" + sibling + "/secret.js",
+	}
+	if os.Geteuid() != 0 {
+		paths = append(paths, "../"+locked+"/x.js")
 	}
 
 	// The rejection log must name the API but never the host path.
@@ -460,6 +472,7 @@ func TestPreLoadVirtualMetaCode_RejectsUnsafePath(t *testing.T) {
 			assert.NotContains(t, msg, "secret.js", "log entry leaks the host path")
 			assert.NotContains(t, msg, sibling, "log entry leaks the host path")
 			assert.NotContains(t, msg, link, "log entry leaks the host path")
+			assert.NotContains(t, msg, locked, "log entry leaks the host path")
 			if e.Level == logrus.WarnLevel && strings.Contains(e.Message, "Virtual endpoint script path rejected") {
 				rejected = true
 				assert.Equal(t, "test-api", e.Data["api_id"])
@@ -479,6 +492,7 @@ func TestPreLoadVirtualMetaCode_RejectsUnsafePath(t *testing.T) {
 	for _, path := range paths {
 		t.Run("goja "+path, func(t *testing.T) {
 			logger, hook := logrustest.NewNullLogger()
+			logger.SetLevel(logrus.DebugLevel)
 			vm := &GojaJSVM{}
 			vm.Init(nil, logger.WithField("api_id", "test-api"), ts.Gw)
 			before := len(vm.programs)
@@ -491,6 +505,7 @@ func TestPreLoadVirtualMetaCode_RejectsUnsafePath(t *testing.T) {
 
 		t.Run("otto "+path, func(t *testing.T) {
 			logger, hook := logrustest.NewNullLogger()
+			logger.SetLevel(logrus.DebugLevel)
 			vm := &JSVM{}
 			vm.Init(nil, logger.WithField("api_id", "test-api"), ts.Gw)
 
@@ -658,5 +673,94 @@ function confinedVirt(request, session, config) {
 
 			_, _ = ts.Run(t, test.TestCase{Path: "/virt", Code: http.StatusOK, BodyMatch: "outside-script"})
 		})
+	}
+}
+
+// Accepted paths keep the log output they had before scripts were confined.
+func TestPreLoadVirtualMetaCode_ScriptLogs(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	workingDir := t.TempDir()
+	middleware := filepath.Join(workingDir, "middleware")
+	require.NoError(t, os.MkdirAll(filepath.Join(middleware, "dir"), 0o755))
+	require.NoError(t, os.Mkdir(filepath.Join(middleware, "private"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(middleware, "virt.js"), []byte(simpleVirtJS), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(middleware, "file"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(middleware, "private", "x.js"), []byte(simpleVirtJS), 0o644))
+	require.NoError(t, os.Chmod(filepath.Join(middleware, "private"), 0o000))
+	t.Cleanup(func() { assert.NoError(t, os.Chmod(filepath.Join(middleware, "private"), 0o755)) })
+	t.Chdir(workingDir)
+
+	origLoader := ts.Gw.JSAssetLoader
+	defer func() { ts.Gw.JSAssetLoader = origLoader }()
+
+	load := map[string]func(*apidef.VirtualMeta, *logrus.Entry){
+		"otto": func(meta *apidef.VirtualMeta, logger *logrus.Entry) {
+			vm := &JSVM{}
+			vm.Init(nil, logger, ts.Gw)
+			ts.Gw.preLoadVirtualMetaCode(meta, vm)
+		},
+		"goja": func(meta *apidef.VirtualMeta, logger *logrus.Entry) {
+			vm := &GojaJSVM{}
+			vm.Init(nil, logger, ts.Gw)
+			ts.Gw.preLoadVirtualMetaCodeGoja(meta, vm)
+		},
+	}
+
+	failures := map[string]string{
+		"middleware/missing.js": "open middleware/missing.js: no such file or directory",
+		"middleware/dir":        "read middleware/dir: is a directory",
+		"middleware/file/x.js":  "open middleware/file/x.js: not a directory",
+	}
+	if os.Geteuid() != 0 {
+		failures["middleware/private/x.js"] = "open middleware/private/x.js: permission denied"
+	}
+
+	for _, allowUnsafe := range []bool{false, true} {
+		loader, err := assetloader.New("middleware",
+			assetloader.WithAllowUnsafe(allowUnsafe),
+			assetloader.WithRootOptions(osutil.WithWorkingDirFirst()))
+		require.NoError(t, err)
+		ts.Gw.JSAssetLoader = loader
+
+		for driver, run := range load {
+			entries := func(path string) []*logrus.Entry {
+				logger, hook := logrustest.NewNullLogger()
+				logger.SetLevel(logrus.DebugLevel)
+				run(&apidef.VirtualMeta{FunctionSourceType: apidef.UseFile, FunctionSourceURI: path}, logrus.NewEntry(logger))
+				return hook.AllEntries()
+			}
+
+			assertLoading := func(t *testing.T, all []*logrus.Entry, path string) {
+				t.Helper()
+				var found bool
+				for _, e := range all {
+					found = found || (e.Level == logrus.DebugLevel && e.Message == "Loading JS Endpoint File: "+path)
+				}
+				assert.True(t, found, "expected the loading debug entry")
+			}
+
+			t.Run(fmt.Sprintf("%s unsafe=%v accepted", driver, allowUnsafe), func(t *testing.T) {
+				assertLoading(t, entries("middleware/virt.js"), "middleware/virt.js")
+			})
+
+			for path, want := range failures {
+				t.Run(fmt.Sprintf("%s unsafe=%v %s", driver, allowUnsafe, path), func(t *testing.T) {
+					all := entries(path)
+					assertLoading(t, all, path)
+
+					var got string
+					for _, e := range all {
+						if e.Message == "Failed to open Endpoint JS" {
+							failure, ok := e.Data[logrus.ErrorKey].(error)
+							require.True(t, ok)
+							got = failure.Error()
+						}
+					}
+					assert.Equal(t, want, got)
+				})
+			}
+		}
 	}
 }
