@@ -208,11 +208,9 @@ func (r *Root) contains(path string) bool {
 // ancestorOutsideRoot reports whether the closest ancestor of path that resolves lies outside the root.
 func (r *Root) ancestorOutsideRoot(path string) bool {
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		if realPath, err := filepath.EvalSymlinks(dir); err == nil {
-			return !r.contains(realPath)
-		}
-		if dir == filepath.Dir(dir) {
-			return false
+		realPath, err := filepath.EvalSymlinks(dir)
+		if err == nil || dir == filepath.Dir(dir) {
+			return err == nil && !r.contains(realPath)
 		}
 	}
 }

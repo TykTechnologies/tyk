@@ -465,3 +465,20 @@ func TestRoot_Ensure_WorkingDirFolder(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, filepath.Join(rootDir, "middleware", "dir"), got)
 }
+
+func TestRoot_Ensure_RemovedWorkingDir(t *testing.T) {
+	root, err := osutil.NewRoot(t.TempDir(), osutil.WithWorkingDirFirst())
+	require.NoError(t, err)
+
+	removed := t.TempDir()
+	t.Chdir(removed)
+	require.NoError(t, os.Remove(removed))
+	if _, err := os.Getwd(); err == nil {
+		t.Skip("the platform still reports a removed working directory")
+	}
+
+	got, err := root.Ensure("asset.js")
+
+	assert.ErrorContains(t, err, "failed to get absolute path")
+	assert.Empty(t, got)
+}

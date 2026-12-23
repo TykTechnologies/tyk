@@ -304,3 +304,13 @@ func TestLoader_Load(t *testing.T) {
 		assert.Equal(t, "secret", string(data))
 	})
 }
+
+func TestLoader_Load_UnavailableRoot(t *testing.T) {
+	l, err := New(filepath.Join(t.TempDir(), "missing"))
+	require.Error(t, err)
+
+	data, err := l.Load("asset.js")
+
+	assert.ErrorContains(t, err, "is not available")
+	assert.Empty(t, data)
+}
