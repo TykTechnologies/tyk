@@ -1,12 +1,24 @@
 package osutil
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+// ErrPathEscapesRoot matches errors for paths that resolve outside the root.
+var ErrPathEscapesRoot = errors.New("path escapes root directory")
+
+type escapeError struct{ target string }
+
+func (e escapeError) Error() string {
+	return fmt.Sprintf("invalid path: '%s' attempts to escape root directory", e.target)
+}
+
+func (e escapeError) Is(target error) bool { return target == ErrPathEscapesRoot }
 
 type Root struct {
 	rootPath   string
@@ -81,18 +93,32 @@ func (r *Root) Ensure(target string) (string, error) {
 		candidates = []string{fromWorkingDir, target}
 	}
 
+	var fromWorkingDirEscape error
 	for _, candidate := range candidates {
 		resolved, err := r.ensure(candidate)
-		if err != nil {
-			continue
-		}
-		if _, err := os.Stat(resolved); err == nil {
+		switch {
+		case errors.Is(err, ErrPathEscapesRoot):
+			if candidate == fromWorkingDir && exists(fromWorkingDir) {
+				fromWorkingDirEscape = err
+			}
+		case err != nil:
+			return "", err
+		case exists(resolved):
 			return resolved, nil
 		}
 	}
 
+	if fromWorkingDirEscape != nil {
+		return "", fromWorkingDirEscape
+	}
+
 	// Neither file exists: report it relative to the root.
 	return r.ensure(target)
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func (r *Root) ensure(target string) (string, error) {
@@ -144,7 +170,7 @@ func (r *Root) ensure(target string) (string, error) {
 	}
 
 	if fullPath != r.rootPath && !strings.HasPrefix(fullPath, rootWithSep) {
-		return "", fmt.Errorf("invalid path: '%s' attempts to escape root directory", target)
+		return "", escapeError{target: target}
 	}
 
 	return fullPath, nil

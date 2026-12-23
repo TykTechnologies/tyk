@@ -133,14 +133,14 @@ func TestLoader_Resolve(t *testing.T) {
 		assert.Equal(t, filepath.Join(root, "asset.js"), got)
 	})
 
-	t.Run("never reads a working directory file outside the root", func(t *testing.T) {
+	t.Run("rejects a working directory file outside the root", func(t *testing.T) {
 		t.Chdir(base)
 
 		for _, opt := range []Option{fallback, first} {
 			got, err := mustNew(t, root, opt).ResolvePath("outside/secret.js")
 
-			assert.NoError(t, err)
-			assert.Equal(t, filepath.Join(root, "outside", "secret.js"), got)
+			assert.ErrorIs(t, err, ErrPathRejected)
+			assert.Empty(t, got)
 		}
 	})
 

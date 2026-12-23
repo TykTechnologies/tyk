@@ -75,7 +75,7 @@ func TestEnsure(t *testing.T) {
 		fullPath, err := root.Ensure(relPath)
 		assert.Error(t, err)
 		assert.Empty(t, fullPath)
-		assert.Contains(t, err.Error(), "attempts to escape root directory")
+		assert.EqualError(t, err, "invalid path: '../../../etc/passwd' attempts to escape root directory")
 	})
 
 	t.Run("PathTraversalAttack by similar name", func(t *testing.T) {
@@ -242,4 +242,56 @@ func TestRoot_Ensure_DefaultIgnoresWorkingDir(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(dir, "root", "asset.js"), got)
+}
+
+func TestRoot_Ensure_WorkingDir(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	rootDir := filepath.Join(base, "root")
+	private := filepath.Join(rootDir, "private")
+	require.NoError(t, os.MkdirAll(private, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "outside"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "outside", "secret.js"), []byte("secret"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(private, "x.js"), []byte("x"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join(base, "outside", "secret.js"), filepath.Join(rootDir, "escape.js")))
+	t.Chdir(base)
+
+	options := map[string]osutil.RootOption{
+		"fallback": osutil.WithWorkingDirFallback(),
+		"first":    osutil.WithWorkingDirFirst(),
+	}
+
+	for name, option := range options {
+		t.Run(name, func(t *testing.T) {
+			root, err := osutil.NewRoot(rootDir, option)
+			require.NoError(t, err)
+
+			for _, path := range []string{"outside/secret.js", "root/escape.js", "root/../outside/secret.js", "../outside/secret.js"} {
+				got, err := root.Ensure(path)
+
+				assert.ErrorIs(t, err, osutil.ErrPathEscapesRoot, "path %q", path)
+				assert.Empty(t, got, "path %q", path)
+			}
+
+			got, err := root.Ensure("outside/missing.js")
+			assert.NoError(t, err)
+			assert.Equal(t, filepath.Join(rootDir, "outside", "missing.js"), got)
+
+			t.Run("evaluation error is not an escape", func(t *testing.T) {
+				if os.Geteuid() == 0 {
+					t.Skip("root ignores directory permissions")
+				}
+				require.NoError(t, os.Chmod(private, 0o000))
+				t.Cleanup(func() { assert.NoError(t, os.Chmod(private, 0o755)) })
+
+				for _, path := range []string{"private/x.js", filepath.Join(private, "x.js")} {
+					_, err := root.Ensure(path)
+
+					assert.ErrorContains(t, err, "permission denied", "path %q", path)
+					assert.NotErrorIs(t, err, osutil.ErrPathEscapesRoot, "path %q", path)
+				}
+			})
+		})
+	}
 }
