@@ -122,6 +122,9 @@ func TestDefaultSafeReconnectRPCClient_ReplacesClient(t *testing.T) {
 		"Login": func(_, _ string) bool { return false },
 	}
 
+	// Earlier tests in the same process may leave client goroutines behind.
+	handlers := countGoroutines("gorpc.clientHandler(")
+
 	values.Reset()
 	t.Cleanup(values.Reset)
 	require.True(t, Connect(cfg, true, funcs, nil, nil, nil))
@@ -141,7 +144,7 @@ func TestDefaultSafeReconnectRPCClient_ReplacesClient(t *testing.T) {
 
 	Reset()
 
-	assert.Zero(t, countGoroutines("gorpc.clientHandler("))
+	assert.LessOrEqual(t, countGoroutines("gorpc.clientHandler("), handlers)
 }
 
 // A synchronous relogin must run outside rpcConnectMu: the emergency mode callback can wait on Connect.
