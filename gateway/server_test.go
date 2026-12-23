@@ -646,6 +646,23 @@ func TestAfterConfSetup_SlaveAPIKeyOriginalIsCaptured(t *testing.T) {
 		"the live APIKey must be the resolved value")
 }
 
+func TestAfterConfSetup_SetsRPCTimeouts(t *testing.T) {
+	pingTimeout, callTimeout := rpc.GlobalRPCPingTimeout, rpc.GlobalRPCCallTimeout
+	t.Cleanup(func() {
+		rpc.GlobalRPCPingTimeout, rpc.GlobalRPCCallTimeout = pingTimeout, callTimeout
+	})
+
+	live := config.Config{}
+	live.SlaveOptions.PingTimeout = 7
+	live.SlaveOptions.CallTimeout = 9
+
+	gw := NewGateway(live, t.Context())
+	require.NoError(t, gw.afterConfSetup())
+
+	require.Equal(t, 7*time.Second, rpc.GlobalRPCPingTimeout)
+	require.Equal(t, 9*time.Second, rpc.GlobalRPCCallTimeout)
+}
+
 func TestAfterConfSetup_MTLS_MissingStoreDoesNotFailStartup(t *testing.T) {
 	live := config.Config{}
 	live.ExternalServices.OAuth.MTLS.Enabled = true
