@@ -279,6 +279,20 @@ func (b *BaseMiddleware) prmError(w http.ResponseWriter, r *http.Request, err er
 	return err, code
 }
 
+// prmInvalidTokenError is the 401 analogue of prmError for tokens that are
+// invalid (malformed, bad signature, unknown key, unexpected signing method):
+// it sets an RFC 6750 Bearer challenge with error="invalid_token" and the
+// resource_metadata URL alongside a 401 status. Not for missing credentials.
+//
+//nolint:staticcheck // ST1008: middleware interface requires (error, int) return order
+func (b *BaseMiddleware) prmInvalidTokenError(w http.ResponseWriter, r *http.Request, err error) (error, int) {
+	metadataURL := prmMetadataURL(r, b.Spec)
+	if metadataURL != "" {
+		w.Header().Set(header.WWWAuthenticate, fmt.Sprintf(`Bearer realm="tyk", error="invalid_token", resource_metadata="%s"`, metadataURL))
+	}
+	return err, http.StatusUnauthorized
+}
+
 // prmErrorAndStatusCode sets the WWW-Authenticate header with PRM metadata and
 // returns the error and status code for the given error type from TykErrors.
 //
