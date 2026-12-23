@@ -34,6 +34,7 @@ import (
 	"github.com/TykTechnologies/tyk/internal/assetloader"
 	"github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/internal/policy"
+	"github.com/TykTechnologies/tyk/pkg/osutil"
 	"github.com/TykTechnologies/tyk/regexp"
 	"github.com/TykTechnologies/tyk/rpc"
 	"github.com/TykTechnologies/tyk/test"
@@ -3511,6 +3512,19 @@ func TestAPIDefinitionLoader_loadFileTemplate(t *testing.T) {
 			assert.ErrorIs(t, err, errUnsafeTemplatePath, "path %q", path)
 			assert.Nil(t, tmpl)
 		}
+	})
+
+	t.Run("confined loader rejects a working-directory path outside the root", func(t *testing.T) {
+		t.Chdir(base)
+		templates, err := assetloader.New(templateRoot, assetloader.WithRootOptions(osutil.WithWorkingDirFallback()))
+		require.NoError(t, err)
+		loader := APIDefinitionLoader{Gw: &Gateway{TemplateLoader: templates}}
+
+		tmpl, err := loader.loadFileTemplate("outside/secret.tmpl")
+
+		assert.ErrorIs(t, err, errUnsafeTemplatePath)
+		assert.ErrorContains(t, err, "attempts to escape root directory")
+		assert.Nil(t, tmpl)
 	})
 
 	t.Run("confined loader parses a template inside the root", func(t *testing.T) {

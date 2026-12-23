@@ -635,6 +635,37 @@ func TestTransformRequestBody_LegacyWorkingDirectoryPath(t *testing.T) {
 	}
 }
 
+func TestTransformRequestBody_WorkingDirectoryPathOutsideRoot(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	workingDir := filepath.Dir(ts.Gw.GetConfig().TemplatePath)
+	outside, err := os.MkdirTemp(workingDir, "outside-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, os.RemoveAll(outside)) })
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.tmpl"), []byte("TOPSECRET"), 0o644))
+	t.Chdir(workingDir)
+
+	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.Proxy.ListenPath = "/"
+		UpdateAPIVersion(spec, "v1", func(v *apidef.VersionInfo) {
+			v.ExtendedPaths.Transform = []apidef.TemplateMeta{{
+				Path:   "/post",
+				Method: http.MethodPost,
+				TemplateData: apidef.TemplateData{
+					Input:          apidef.RequestJSON,
+					Mode:           apidef.UseFile,
+					TemplateSource: filepath.Base(outside) + "/secret.tmpl",
+				},
+			}}
+		})
+	})
+
+	_, _ = ts.Run(t, test.TestCase{Method: http.MethodPost, Path: "/post", Data: `{}`,
+		BodyMatch: `"error": "Template execution failed"`, BodyNotMatch: "TOPSECRET",
+		Code: http.StatusBadRequest})
+}
+
 func TestTransformRequestBody_OASFileTemplatePath(t *testing.T) {
 	// A file outside the configured template root that the transform must never read.
 	secretPath := filepath.Join(t.TempDir(), "secret.tmpl")
