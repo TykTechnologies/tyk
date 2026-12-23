@@ -17,8 +17,7 @@ var ErrPathRejected = errors.New("asset path rejected")
 
 // Loader resolves and reads files under a root directory.
 type Loader struct {
-	root        *osutil.Root
-	initErr     error
+	rootPath    string
 	allowUnsafe bool
 	rootOptions []osutil.RootOption
 }
@@ -36,27 +35,30 @@ func WithRootOptions(opts ...osutil.RootOption) Option {
 	return func(l *Loader) { l.rootOptions = append(l.rootOptions, opts...) }
 }
 
-// New builds a Loader rooted at rootPath. When the root cannot be opened the
-// error is returned alongside a Loader that fails closed, so the caller can
-// log the cause once and keep running.
+// New builds a Loader rooted at rootPath. The error reports a root that cannot
+// be opened now; the Loader fails closed until it can.
 func New(rootPath string, opts ...Option) (*Loader, error) {
-	l := &Loader{}
+	l := &Loader{rootPath: rootPath}
 	for _, opt := range opts {
 		opt(l)
 	}
 
-	root, err := osutil.NewRoot(rootPath, l.rootOptions...)
-	if err != nil {
-		l.initErr = fmt.Errorf("asset root %q is not available: %w", rootPath, err)
-		if l.allowUnsafe {
-			return l, nil
-		}
-		return l, l.initErr
+	if l.allowUnsafe {
+		return l, nil
 	}
 
-	l.root = root
+	_, err := l.openRoot()
 
-	return l, nil
+	return l, err
+}
+
+func (l *Loader) openRoot() (*osutil.Root, error) {
+	root, err := osutil.NewRoot(l.rootPath, l.rootOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("asset root %q is not available: %w", l.rootPath, err)
+	}
+
+	return root, nil
 }
 
 // ResolvePath returns the path the gateway will read, confined to the root via
@@ -66,16 +68,17 @@ func (l *Loader) ResolvePath(path string) (string, error) {
 		return path, nil
 	}
 
-	if l.initErr != nil {
-		return "", l.initErr
+	root, err := l.openRoot()
+	if err != nil {
+		return "", err
 	}
 
-	resolved, err := l.root.Ensure(path)
-	if err != nil {
+	resolved, err := root.Ensure(path)
+	if errors.Is(err, osutil.ErrPathEscapesRoot) {
 		return "", fmt.Errorf("%w: %w", ErrPathRejected, err)
 	}
 
-	return resolved, nil
+	return resolved, err
 }
 
 // Load resolves path and reads the file behind it.

@@ -306,6 +306,15 @@ type Gateway struct {
 	JSAssetLoader *assetloader.Loader
 }
 
+// jsAssetRoot keeps an unset middleware_path from confining scripts to the working directory.
+func jsAssetRoot(conf config.Config) string {
+	if conf.MiddlewarePath == "" {
+		return config.Default.MiddlewarePath
+	}
+
+	return conf.MiddlewarePath
+}
+
 func NewGateway(config config.Config, ctx context.Context) *Gateway {
 	gw := &Gateway{
 		DefaultProxyMux: &proxyMux{
@@ -382,7 +391,7 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 	}
 
 	if gw.JSAssetLoader, err = assetloader.New(
-		config.MiddlewarePath,
+		jsAssetRoot(config),
 		assetloader.WithAllowUnsafe(config.AllowUnsafeVirtualEndpointPaths),
 		assetloader.WithRootOptions(osutil.WithWorkingDirFirst()),
 	); err != nil {

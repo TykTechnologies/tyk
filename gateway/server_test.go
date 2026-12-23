@@ -28,6 +28,7 @@ import (
 
 	"github.com/TykTechnologies/tyk/cli"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/assetloader"
 	"github.com/TykTechnologies/tyk/internal/compression"
 	internalmodel "github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/internal/netutil"
@@ -2256,6 +2257,24 @@ func TestNewGateway_AssetLoaders(t *testing.T) {
 		got, err = gw.JSAssetLoader.ResolvePath("virt.js")
 		require.NoError(t, err)
 		assert.Equal(t, filepath.Join(realMiddleware, "virt.js"), got)
+	})
+
+	t.Run("empty middleware_path falls back to the default", func(t *testing.T) {
+		tmp, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		require.NoError(t, os.Mkdir(filepath.Join(tmp, "middleware"), 0o755))
+		require.NoError(t, os.Mkdir(filepath.Join(tmp, "apps"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(tmp, "apps", "outside.js"), []byte("x"), 0o644))
+		t.Chdir(tmp)
+
+		gw := NewGateway(config.Config{TemplatePath: tmp}, context.Background())
+
+		got, err := gw.JSAssetLoader.ResolvePath("virt.js")
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(tmp, "middleware", "virt.js"), got)
+
+		_, err = gw.JSAssetLoader.ResolvePath("apps/outside.js")
+		assert.ErrorIs(t, err, assetloader.ErrPathRejected)
 	})
 
 	t.Run("missing directories fail closed", func(t *testing.T) {

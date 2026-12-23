@@ -75,6 +75,27 @@ func TestLoader_Resolve(t *testing.T) {
 		}
 	})
 
+	t.Run("a permission error is not a rejection", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		private := filepath.Join(root, "private")
+		require.NoError(t, os.Mkdir(private, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(private, "x.js"), []byte("x"), 0o644))
+		require.NoError(t, os.Chmod(private, 0o000))
+		t.Cleanup(func() {
+			assert.NoError(t, os.Chmod(private, 0o755))
+			assert.NoError(t, os.RemoveAll(private))
+		})
+
+		for _, path := range []string{"private/x.js", filepath.Join(private, "x.js")} {
+			_, err := mustNew(t, root).ResolvePath(path)
+
+			assert.ErrorContains(t, err, "permission denied", "path %q", path)
+			assert.NotErrorIs(t, err, ErrPathRejected, "path %q", path)
+		}
+	})
+
 	t.Run("resolves paths inside the root", func(t *testing.T) {
 		l := mustNew(t, root)
 
@@ -166,8 +187,38 @@ func TestNew_MissingRoot(t *testing.T) {
 
 		got, resolveErr := l.ResolvePath("asset.js")
 
-		assert.Equal(t, err, resolveErr)
+		assert.EqualError(t, resolveErr, err.Error())
 		assert.Empty(t, got)
+	})
+
+	t.Run("a root created later is picked up", func(t *testing.T) {
+		late := filepath.Join(base, "late")
+		l, err := New(late)
+		require.Error(t, err)
+
+		require.NoError(t, os.Mkdir(late, 0o755))
+
+		got, err := l.ResolvePath("asset.js")
+
+		assert.NoError(t, err)
+		assert.Equal(t, filepath.Join(late, "asset.js"), got)
+	})
+
+	t.Run("a repointed root symlink is followed", func(t *testing.T) {
+		first, second := filepath.Join(base, "release-1"), filepath.Join(base, "release-2")
+		require.NoError(t, os.Mkdir(first, 0o755))
+		require.NoError(t, os.Mkdir(second, 0o755))
+		current := filepath.Join(base, "current")
+		require.NoError(t, os.Symlink(first, current))
+		l := mustNew(t, current)
+
+		require.NoError(t, os.Remove(current))
+		require.NoError(t, os.Symlink(second, current))
+
+		got, err := l.ResolvePath("asset.js")
+
+		assert.NoError(t, err)
+		assert.Equal(t, filepath.Join(second, "asset.js"), got)
 	})
 
 	t.Run("unsafe flag does not need the root", func(t *testing.T) {
