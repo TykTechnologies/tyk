@@ -776,7 +776,7 @@ func checkBundleArchive(data []byte, dir string) error {
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(io.Discard, rc)
+		_, err = io.Copy(io.Discard, rc) //nolint:gosec // the same archive saveBundle extracts to disk
 		if err := errors.Join(err, rc.Close()); err != nil {
 			return err
 		}
