@@ -93,14 +93,14 @@ func (r *Root) Ensure(target string) (string, error) {
 		candidates = []string{fromWorkingDir, target}
 	}
 
-	var fromWorkingDirEscape error
+	var fromWorkingDirErr error
 	for _, candidate := range candidates {
 		resolved, err := r.ensure(candidate)
 		if err == nil && exists(resolved) {
 			return resolved, nil
 		}
-		if candidate == fromWorkingDir && errors.Is(err, ErrPathEscapesRoot) && exists(fromWorkingDir) {
-			fromWorkingDirEscape = err
+		if candidate == fromWorkingDir && r.reportsFromWorkingDir(err, fromWorkingDir) {
+			fromWorkingDirErr = err
 		}
 	}
 
@@ -109,11 +109,20 @@ func (r *Root) Ensure(target string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if fromWorkingDirEscape != nil {
-		return "", fromWorkingDirEscape
+	if fromWorkingDirErr != nil {
+		return "", fromWorkingDirErr
 	}
 
 	return resolved, nil
+}
+
+// reportsFromWorkingDir keeps evaluation errors quiet in fallback mode, where a missing file is reported instead.
+func (r *Root) reportsFromWorkingDir(err error, path string) bool {
+	if errors.Is(err, ErrPathEscapesRoot) {
+		return exists(path)
+	}
+
+	return err != nil && r.workingDir == workingDirFirst
 }
 
 func exists(path string) bool {

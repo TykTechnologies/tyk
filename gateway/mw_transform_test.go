@@ -666,6 +666,43 @@ func TestTransformRequestBody_WorkingDirectoryPathOutsideRoot(t *testing.T) {
 		Code: http.StatusBadRequest})
 }
 
+func TestTransformRequestBody_UnreadableWorkingDirectoryFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	workingDir := filepath.Dir(ts.Gw.GetConfig().TemplatePath)
+	locked, err := os.MkdirTemp(workingDir, "locked-*")
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(locked, 0o000))
+	t.Cleanup(func() {
+		assert.NoError(t, os.Chmod(locked, 0o755))
+		assert.NoError(t, os.RemoveAll(locked))
+	})
+	t.Chdir(workingDir)
+
+	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.Proxy.ListenPath = "/"
+		UpdateAPIVersion(spec, "v1", func(v *apidef.VersionInfo) {
+			v.ExtendedPaths.Transform = []apidef.TemplateMeta{{
+				Path:   "/post",
+				Method: http.MethodPost,
+				TemplateData: apidef.TemplateData{
+					Input:          apidef.RequestJSON,
+					Mode:           apidef.UseFile,
+					TemplateSource: filepath.Base(locked) + "/missing.tmpl",
+				},
+			}}
+		})
+	})
+
+	_, _ = ts.Run(t, test.TestCase{Method: http.MethodPost, Path: "/post", Data: `{}`,
+		BodyMatch: `"error": "Template compilation failed"`, Code: http.StatusInternalServerError})
+}
+
 func TestTransformRequestBody_OASFileTemplatePath(t *testing.T) {
 	// A file outside the configured template root that the transform must never read.
 	secretPath := filepath.Join(t.TempDir(), "secret.tmpl")

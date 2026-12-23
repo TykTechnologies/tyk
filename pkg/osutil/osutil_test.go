@@ -348,6 +348,24 @@ func TestRoot_Ensure_UnusableCandidateDoesNotStopTheLookup(t *testing.T) {
 				assert.Equal(t, filepath.Join(rootDir, "asset.js"), got)
 			})
 
+			t.Run("unreadable working directory folder and nothing under the root", func(t *testing.T) {
+				if os.Geteuid() == 0 {
+					t.Skip("root ignores directory permissions")
+				}
+
+				got, err := root.Ensure("locked/missing.js")
+
+				// Templates keep answering 500 for this, as before: only scripts report it.
+				if name == "fallback" {
+					assert.NoError(t, err)
+					assert.Equal(t, filepath.Join(rootDir, "locked", "missing.js"), got)
+					return
+				}
+				assert.ErrorContains(t, err, "permission denied")
+				assert.NotErrorIs(t, err, osutil.ErrPathEscapesRoot)
+				assert.Empty(t, got)
+			})
+
 			t.Run("neither spelling is usable", func(t *testing.T) {
 				_, err := root.Ensure("root/missing.js")
 
