@@ -34,6 +34,7 @@ import (
 	"github.com/TykTechnologies/tyk/internal/netutil"
 	"github.com/TykTechnologies/tyk/internal/otel"
 	"github.com/TykTechnologies/tyk/internal/policy"
+	"github.com/TykTechnologies/tyk/pkg/osutil"
 	"github.com/TykTechnologies/tyk/rpc"
 	"github.com/TykTechnologies/tyk/tcp"
 	"github.com/TykTechnologies/tyk/test"
@@ -2298,6 +2299,46 @@ func TestNewGateway_AssetLoaders(t *testing.T) {
 		}
 	})
 
+	t.Run("missing template_path keeps the startup log", func(t *testing.T) {
+		missing := "/path/that/does/not/exist/12345"
+		_, want := osutil.NewRoot(missing)
+		require.Error(t, want)
+
+		for _, allowUnsafe := range []bool{false, true} {
+			hook := log.GetTestHook(t)
+
+			NewGateway(config.Config{
+				TemplatePath:                          missing,
+				AllowUnsafeBodyTransformTemplatePaths: allowUnsafe,
+			}, context.Background())
+
+			var got string
+			for _, e := range hook.AllEntries() {
+				if e.Message == "Failed to initialize Gateway OSRoot" {
+					failure, ok := e.Data[logrus.ErrorKey].(error)
+					require.True(t, ok)
+					got = failure.Error()
+				}
+			}
+			assert.Equal(t, want.Error(), got, "allow_unsafe=%v", allowUnsafe)
+			hook.Reset()
+		}
+	})
+
+	t.Run("no script root warning with unsafe script paths", func(t *testing.T) {
+		hook := log.GetTestHook(t)
+
+		NewGateway(config.Config{
+			EnableJSVM:                      true,
+			MiddlewarePath:                  "/path/that/does/not/exist/67890",
+			AllowUnsafeVirtualEndpointPaths: true,
+		}, context.Background())
+
+		for _, e := range hook.AllEntries() {
+			assert.NotContains(t, e.Message, "virtual endpoint script root")
+		}
+	})
+
 	t.Run("missing directories fail closed", func(t *testing.T) {
 		gw := NewGateway(config.Config{
 			TemplatePath:   "/path/that/does/not/exist/12345",
@@ -2305,7 +2346,7 @@ func TestNewGateway_AssetLoaders(t *testing.T) {
 		}, context.Background())
 
 		_, err := gw.TemplateLoader.ResolvePath("test.tmpl")
-		assert.ErrorContains(t, err, "is not available")
+		assert.EqualError(t, err, "OSRoot is not initialized")
 		_, err = gw.JSAssetLoader.ResolvePath("virt.js")
 		assert.ErrorContains(t, err, "is not available")
 	})

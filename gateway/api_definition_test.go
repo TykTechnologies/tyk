@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
 	"net"
 	"net/http"
@@ -1328,12 +1330,11 @@ func TestAPIDefinitionLoader(t *testing.T) {
 		assert.ErrorIs(t, err, errUnsafeTemplatePath)
 		assert.Contains(t, err.Error(), "attempts to escape root directory")
 
-		var initErr error
-		ts.Gw.TemplateLoader, initErr = assetloader.New(filepath.Join(absRoot, "missing"))
-		require.Error(t, initErr)
+		ts.Gw.TemplateLoader = NewGateway(config.Config{TemplatePath: filepath.Join(absRoot, "missing")}, context.Background()).TemplateLoader
 		_, err = l.loadFileTemplate("transform_test.tmpl")
 		assert.ErrorIs(t, err, errUnsafeTemplatePath)
-		assert.ErrorIs(t, err, initErr)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+		assert.EqualError(t, err, "unsafe template path: OSRoot is not initialized")
 	})
 
 	t.Run("loadBlobTemplate", func(t *testing.T) {

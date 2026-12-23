@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -56,7 +57,7 @@ func (d *VirtualEndpoint) Name() string {
 // loadVirtualEndpointScript reads the script file behind meta through the
 // confined JSAssetLoader, logging failures itself. A rejected path is logged
 // without the error, which would otherwise reveal the host filesystem layout.
-func (gw *Gateway) loadVirtualEndpointScript(meta *apidef.VirtualMeta, logger *logrus.Entry) ([]byte, bool) {
+func (gw *Gateway) loadVirtualEndpointScript(meta *apidef.VirtualMeta, logger *logrus.Entry, readFailure string) ([]byte, bool) {
 	data, err := gw.JSAssetLoader.Load(meta.FunctionSourceURI)
 	if errors.Is(err, assetloader.ErrPathRejected) {
 		logger.Warning("Virtual endpoint script path rejected: it must point inside middleware_path")
@@ -66,7 +67,13 @@ func (gw *Gateway) loadVirtualEndpointScript(meta *apidef.VirtualMeta, logger *l
 	logger.Debug("Loading JS Endpoint File: ", meta.FunctionSourceURI)
 
 	if err != nil {
-		logger.WithError(err).Error("Failed to open Endpoint JS")
+		message := "Failed to open Endpoint JS"
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) && pathErr.Op == "read" {
+			message = readFailure
+		}
+
+		logger.WithError(err).Error(message)
 		return nil, false
 	}
 
@@ -79,7 +86,7 @@ func (gw *Gateway) preLoadVirtualMetaCode(meta *apidef.VirtualMeta, j *JSVM) {
 	var src interface{}
 	switch meta.FunctionSourceType {
 	case apidef.UseFile:
-		data, ok := gw.loadVirtualEndpointScript(meta, j.Log)
+		data, ok := gw.loadVirtualEndpointScript(meta, j.Log, "Could not load virtual endpoint JS")
 		if !ok {
 			return
 		}
@@ -110,7 +117,7 @@ func (gw *Gateway) preLoadVirtualMetaCodeGoja(meta *apidef.VirtualMeta, j *GojaJ
 	var src string
 	switch meta.FunctionSourceType {
 	case apidef.UseFile:
-		data, ok := gw.loadVirtualEndpointScript(meta, j.Log)
+		data, ok := gw.loadVirtualEndpointScript(meta, j.Log, "Failed to open Endpoint JS")
 		if !ok {
 			return
 		}

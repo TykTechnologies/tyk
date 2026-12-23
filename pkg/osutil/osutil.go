@@ -112,7 +112,6 @@ func (r *Root) Ensure(target string) (string, error) {
 		}
 	}
 
-	// Neither file is usable: errors are reported for the root first.
 	resolved, err := r.ensure(target)
 	if err != nil {
 		return "", err
@@ -121,7 +120,6 @@ func (r *Root) Ensure(target string) (string, error) {
 		return "", fromWorkingDirErr
 	}
 
-	// A folder named from the working directory is still reported as a folder to scripts.
 	if fromWorkingDirFolder != "" && !exists(resolved, true) {
 		return fromWorkingDirFolder, nil
 	}

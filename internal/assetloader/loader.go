@@ -19,9 +19,10 @@ var ErrPathRejected = errors.New("asset path rejected")
 
 // Loader resolves and reads files under a root directory.
 type Loader struct {
-	rootPath    string
-	allowUnsafe bool
-	rootOptions []osutil.RootOption
+	rootPath           string
+	unavailableMessage string
+	allowUnsafe        bool
+	rootOptions        []osutil.RootOption
 }
 
 type Option func(*Loader)
@@ -37,16 +38,17 @@ func WithRootOptions(opts ...osutil.RootOption) Option {
 	return func(l *Loader) { l.rootOptions = append(l.rootOptions, opts...) }
 }
 
+// WithUnavailableMessage sets the error text used while the root cannot be opened.
+func WithUnavailableMessage(message string) Option {
+	return func(l *Loader) { l.unavailableMessage = message }
+}
+
 // New builds a Loader rooted at rootPath. The error reports a root that cannot
-// be opened now; the Loader fails closed until it can.
+// be opened now; unless unsafe paths are allowed, lookups fail until it can.
 func New(rootPath string, opts ...Option) (*Loader, error) {
 	l := &Loader{rootPath: rootPath}
 	for _, opt := range opts {
 		opt(l)
-	}
-
-	if l.allowUnsafe {
-		return l, nil
 	}
 
 	_, err := l.openRoot()
@@ -56,12 +58,25 @@ func New(rootPath string, opts ...Option) (*Loader, error) {
 
 func (l *Loader) openRoot() (*osutil.Root, error) {
 	root, err := osutil.NewRoot(l.rootPath, l.rootOptions...)
-	if err != nil {
-		return nil, fmt.Errorf("asset root %q is not available: %w", l.rootPath, err)
+	if err == nil {
+		return root, nil
 	}
 
-	return root, nil
+	if l.unavailableMessage != "" {
+		return nil, &unavailableError{message: l.unavailableMessage, cause: err}
+	}
+
+	return nil, fmt.Errorf("asset root %q is not available: %w", l.rootPath, err)
 }
+
+type unavailableError struct {
+	message string
+	cause   error
+}
+
+func (e *unavailableError) Error() string { return e.message }
+
+func (e *unavailableError) Unwrap() error { return e.cause }
 
 // ResolvePath returns the path the gateway will read, confined to the root via
 // osutil.Root, which also resolves symlinks and relative segments.

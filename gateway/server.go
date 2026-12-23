@@ -386,15 +386,16 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 		config.TemplatePath,
 		assetloader.WithAllowUnsafe(config.AllowUnsafeBodyTransformTemplatePaths),
 		assetloader.WithRootOptions(osutil.WithWorkingDirFallback()),
+		assetloader.WithUnavailableMessage("OSRoot is not initialized"),
 	); err != nil {
-		log.WithError(err).Error("Failed to initialize Gateway OSRoot")
+		log.WithError(errors.Unwrap(err)).Error("Failed to initialize Gateway OSRoot")
 	}
 
 	if gw.JSAssetLoader, err = assetloader.New(
 		jsAssetRoot(config),
 		assetloader.WithAllowUnsafe(config.AllowUnsafeVirtualEndpointPaths),
 		assetloader.WithRootOptions(osutil.WithWorkingDirFirst()),
-	); err != nil && config.EnableJSVM {
+	); err != nil && config.EnableJSVM && !config.AllowUnsafeVirtualEndpointPaths {
 		log.WithError(err).Warn("Failed to initialize virtual endpoint script root; " +
 			"file-based virtual endpoints will be rejected until the directory is available")
 	}

@@ -238,10 +238,22 @@ func TestNew_MissingRoot(t *testing.T) {
 		assert.Equal(t, filepath.Join(second, "asset.js"), got)
 	})
 
+	t.Run("a custom message keeps the cause", func(t *testing.T) {
+		l, err := New(missing, WithUnavailableMessage("OSRoot is not initialized"))
+
+		assert.EqualError(t, err, "OSRoot is not initialized")
+		assert.ErrorIs(t, err, os.ErrNotExist)
+
+		_, err = l.ResolvePath("asset.js")
+
+		assert.EqualError(t, err, "OSRoot is not initialized")
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+
 	t.Run("unsafe flag does not need the root", func(t *testing.T) {
 		l, err := New(missing, WithAllowUnsafe(true))
 
-		require.NoError(t, err)
+		assert.ErrorIs(t, err, os.ErrNotExist, "the root is still reported")
 
 		got, err := l.ResolvePath("/etc/passwd")
 

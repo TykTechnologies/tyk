@@ -725,6 +725,12 @@ func TestPreLoadVirtualMetaCode_ScriptLogs(t *testing.T) {
 		ts.Gw.JSAssetLoader = loader
 
 		for driver, run := range load {
+			// otto opens a folder before failing to read it, goja fails in the read.
+			folderMessage := "Failed to open Endpoint JS"
+			if driver == "otto" {
+				folderMessage = "Could not load virtual endpoint JS"
+			}
+
 			entries := func(path string) []*logrus.Entry {
 				logger, hook := logrustest.NewNullLogger()
 				logger.SetLevel(logrus.DebugLevel)
@@ -750,9 +756,14 @@ func TestPreLoadVirtualMetaCode_ScriptLogs(t *testing.T) {
 					all := entries(path)
 					assertLoading(t, all, path)
 
+					message := "Failed to open Endpoint JS"
+					if path == "middleware/dir" {
+						message = folderMessage
+					}
+
 					var got string
 					for _, e := range all {
-						if e.Message == "Failed to open Endpoint JS" {
+						if e.Message == message {
 							failure, ok := e.Data[logrus.ErrorKey].(error)
 							require.True(t, ok)
 							got = failure.Error()
