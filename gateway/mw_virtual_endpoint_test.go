@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -801,6 +802,50 @@ func TestVirtualEndpoint_RequestErrorLog(t *testing.T) {
 			require.Len(t, logged, 1)
 			assert.Equal(t, apidef.UseBlob, logged[0].FunctionSourceType)
 			assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("abc")), logged[0].FunctionSourceURI)
+		})
+	}
+}
+
+// The API load log must not name the host path of a script root that cannot be opened.
+func TestPreLoadVirtualMetaCode_UnavailableScriptRootLog(t *testing.T) {
+	ts := StartTest(nil)
+	defer ts.Close()
+
+	missing := filepath.Join(t.TempDir(), "missing-root")
+	origLoader := ts.Gw.JSAssetLoader
+	defer func() { ts.Gw.JSAssetLoader = origLoader }()
+	ts.Gw.JSAssetLoader = NewGateway(config.Config{MiddlewarePath: missing}, context.Background()).JSAssetLoader
+
+	load := map[string]func(*apidef.VirtualMeta, *logrus.Entry){
+		"otto": func(meta *apidef.VirtualMeta, logger *logrus.Entry) {
+			vm := &JSVM{}
+			vm.Init(nil, logger, ts.Gw)
+			ts.Gw.preLoadVirtualMetaCode(meta, vm)
+		},
+		"goja": func(meta *apidef.VirtualMeta, logger *logrus.Entry) {
+			vm := &GojaJSVM{}
+			vm.Init(nil, logger, ts.Gw)
+			ts.Gw.preLoadVirtualMetaCodeGoja(meta, vm)
+		},
+	}
+
+	for driver, run := range load {
+		t.Run(driver, func(t *testing.T) {
+			logger, hook := logrustest.NewNullLogger()
+			logger.SetLevel(logrus.DebugLevel)
+
+			run(&apidef.VirtualMeta{FunctionSourceType: apidef.UseFile, FunctionSourceURI: "virt.js"}, logrus.NewEntry(logger))
+
+			var reported bool
+			for _, e := range hook.AllEntries() {
+				msg := e.Message
+				for _, field := range e.Data {
+					msg += " " + fmt.Sprint(field)
+				}
+				assert.NotContains(t, msg, "missing-root", "log entry leaks the script root")
+				reported = reported || strings.Contains(msg, "script root is not available")
+			}
+			assert.True(t, reported, "expected the unavailable root to be logged")
 		})
 	}
 }

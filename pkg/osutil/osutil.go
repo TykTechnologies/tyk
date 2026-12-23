@@ -89,6 +89,9 @@ func (r *Root) Ensure(target string) (string, error) {
 
 	fromWorkingDir, err := filepath.Abs(target)
 	if err != nil {
+		if r.workingDir == workingDirFallback {
+			return r.ensure(target)
+		}
 		return "", fmt.Errorf("failed to get absolute path: %w", err)
 	}
 
@@ -110,6 +113,10 @@ func (r *Root) Ensure(target string) (string, error) {
 		if candidate == fromWorkingDir && r.workingDir == workingDirFirst && err == nil && exists(resolved, true) {
 			fromWorkingDirFolder = resolved
 		}
+	}
+
+	if r.workingDir == workingDirFallback && fromWorkingDirErr != nil {
+		return "", fromWorkingDirErr
 	}
 
 	resolved, err := r.ensure(target)

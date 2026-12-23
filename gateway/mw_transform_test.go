@@ -800,3 +800,34 @@ func TestTransformRequestBody_OASFileTemplatePath(t *testing.T) {
 			BodyMatch: "TOPSECRET", Code: http.StatusOK})
 	})
 }
+
+// A template_path removed after startup stays a compilation failure, not a rejected path.
+func TestTransformRequestBody_TemplatePathRemovedAfterStart(t *testing.T) {
+	templatePath := filepath.Join(t.TempDir(), "templates")
+	require.NoError(t, os.CopyFS(templatePath, os.DirFS("../templates")))
+
+	ts := StartTest(func(c *config.Config) {
+		c.TemplatePath = templatePath
+	})
+	defer ts.Close()
+
+	require.NoError(t, os.RemoveAll(templatePath))
+
+	ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+		spec.Proxy.ListenPath = "/"
+		UpdateAPIVersion(spec, "v1", func(v *apidef.VersionInfo) {
+			v.ExtendedPaths.Transform = []apidef.TemplateMeta{{
+				Path:   "/post",
+				Method: http.MethodPost,
+				TemplateData: apidef.TemplateData{
+					Input:          apidef.RequestJSON,
+					Mode:           apidef.UseFile,
+					TemplateSource: "body.tmpl",
+				},
+			}}
+		})
+	})
+
+	_, _ = ts.Run(t, test.TestCase{Method: http.MethodPost, Path: "/post", Data: `{}`,
+		BodyMatch: `"error": "Template compilation failed"`, Code: http.StatusInternalServerError})
+}

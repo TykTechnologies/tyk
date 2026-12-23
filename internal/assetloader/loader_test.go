@@ -314,3 +314,22 @@ func TestLoader_Load_UnavailableRoot(t *testing.T) {
 	assert.ErrorContains(t, err, "is not available")
 	assert.Empty(t, data)
 }
+
+func TestLoader_RootRemovedAfterNew(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	root = filepath.Join(root, "root")
+	require.NoError(t, os.Mkdir(root, 0o755))
+	l := mustNew(t, root)
+	require.NoError(t, os.Remove(root))
+
+	got, err := l.ResolvePath("asset.js")
+	assert.NoError(t, err)
+	assert.Equal(t, filepath.Join(root, "asset.js"), got)
+
+	_, err = l.Load("asset.js")
+	assert.ErrorIs(t, err, os.ErrNotExist)
+
+	_, err = l.ResolvePath("../secret.js")
+	assert.ErrorIs(t, err, ErrPathRejected)
+}

@@ -482,3 +482,46 @@ func TestRoot_Ensure_RemovedWorkingDir(t *testing.T) {
 	assert.ErrorContains(t, err, "failed to get absolute path")
 	assert.Empty(t, got)
 }
+
+// Templates loaded from the root before the working directory was consulted, so its removal must not break them.
+func TestRoot_Ensure_RemovedWorkingDirFallback(t *testing.T) {
+	rootDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "asset.tmpl"), []byte("x"), 0o644))
+	root, err := osutil.NewRoot(rootDir, osutil.WithWorkingDirFallback())
+	require.NoError(t, err)
+
+	removed := t.TempDir()
+	t.Chdir(removed)
+	require.NoError(t, os.Remove(removed))
+	if _, err := os.Getwd(); err == nil {
+		t.Skip("the platform still reports a removed working directory")
+	}
+
+	for _, name := range []string{"asset.tmpl", "missing.tmpl"} {
+		got, err := root.Ensure(name)
+
+		assert.NoError(t, err)
+		assert.Equal(t, filepath.Join(rootDir, name), got)
+	}
+}
+
+func TestRoot_Ensure_FallbackEscapeNamesWorkingDirFile(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	for _, dir := range []string{"root", "cwd", "other"} {
+		require.NoError(t, os.Mkdir(filepath.Join(base, dir), 0o755))
+	}
+	secret := filepath.Join(base, "other", "y.tmpl")
+	require.NoError(t, os.WriteFile(secret, []byte("x"), 0o644))
+	t.Chdir(filepath.Join(base, "cwd"))
+
+	root, err := osutil.NewRoot(filepath.Join(base, "root"), osutil.WithWorkingDirFallback())
+	require.NoError(t, err)
+
+	_, err = root.Ensure("../other/y.tmpl")
+
+	assert.ErrorIs(t, err, osutil.ErrPathEscapesRoot)
+	assert.EqualError(t, err, "invalid path: '"+secret+"' attempts to escape root directory")
+}

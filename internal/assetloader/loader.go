@@ -23,6 +23,7 @@ type Loader struct {
 	unavailableMessage string
 	allowUnsafe        bool
 	rootOptions        []osutil.RootOption
+	startupRoot        *osutil.Root
 }
 
 type Option func(*Loader)
@@ -51,15 +52,21 @@ func New(rootPath string, opts ...Option) (*Loader, error) {
 		opt(l)
 	}
 
-	_, err := l.openRoot()
+	root, err := l.openRoot()
+	l.startupRoot = root
 
 	return l, err
 }
 
+// openRoot reopens the root on each call and falls back to the one opened by New.
 func (l *Loader) openRoot() (*osutil.Root, error) {
 	root, err := osutil.NewRoot(l.rootPath, l.rootOptions...)
 	if err == nil {
 		return root, nil
+	}
+
+	if l.startupRoot != nil {
+		return l.startupRoot, nil
 	}
 
 	if l.unavailableMessage != "" {
