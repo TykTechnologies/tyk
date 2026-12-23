@@ -397,7 +397,12 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 		assetloader.WithRootOptions(osutil.WithWorkingDirFirst()),
 		assetloader.WithUnavailableMessage("script root is not available"),
 	); err != nil && config.EnableJSVM && !config.AllowUnsafeVirtualEndpointPaths {
-		log.WithError(err).Warn("Failed to initialize virtual endpoint script root; " +
+		entry := log.WithError(err)
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			entry = entry.WithField("cause", errno)
+		}
+		entry.Warn("Failed to initialize virtual endpoint script root; " +
 			"file-based virtual endpoints will be rejected until the directory is available")
 	}
 

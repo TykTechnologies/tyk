@@ -332,6 +332,21 @@ func (gw *Gateway) forceResponse(
 	return newResponse
 }
 
+// loggableMeta drops the script path from meta when the loader rejects it.
+func (d *VirtualEndpoint) loggableMeta(meta *apidef.VirtualMeta) *apidef.VirtualMeta {
+	if meta.FunctionSourceType != apidef.UseFile {
+		return meta
+	}
+
+	if _, err := d.Gw.JSAssetLoader.ResolvePath(meta.FunctionSourceURI); !errors.Is(err, assetloader.ErrPathRejected) {
+		return meta
+	}
+
+	redacted := *meta
+	redacted.FunctionSourceURI = ""
+	return &redacted
+}
+
 // ProcessRequest will run any checks on the request on the way through the system, return an error to have the chain fail
 func (d *VirtualEndpoint) ProcessRequest(w http.ResponseWriter, r *http.Request, _ interface{}) (error, int) {
 	vmeta := d.getMetaFromRequest(r)
@@ -342,13 +357,7 @@ func (d *VirtualEndpoint) ProcessRequest(w http.ResponseWriter, r *http.Request,
 
 	if _, err := d.ServeHTTPForCache(w, r, vmeta); err != nil {
 		message := "Error during virtual endpoint execution. Contact Administrator for more details."
-		logged := vmeta
-		if vmeta.FunctionSourceType == apidef.UseFile {
-			redacted := *vmeta
-			redacted.FunctionSourceURI = ""
-			logged = &redacted
-		}
-		d.Logger().WithError(err).WithField("vmeta", logged).Error(message)
+		d.Logger().WithError(err).WithField("vmeta", d.loggableMeta(vmeta)).Error(message)
 
 		if vmeta.ProxyOnError {
 			return nil, http.StatusOK

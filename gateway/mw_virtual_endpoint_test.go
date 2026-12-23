@@ -849,3 +849,62 @@ func TestPreLoadVirtualMetaCode_UnavailableScriptRootLog(t *testing.T) {
 		})
 	}
 }
+
+// Only rejected paths are redacted; a script that was allowed to load keeps its path in the request error log.
+func TestVirtualEndpoint_RequestErrorLogKeepsAllowedPath(t *testing.T) {
+	const throwing = `function testVirtData(request, session, config) { throw new Error("boom") }`
+
+	for _, driver := range drivers {
+		for name, allowUnsafe := range map[string]bool{"inside the root": false, "outside with the flag": true} {
+			t.Run(fmt.Sprintf("%s %s", driver, name), func(t *testing.T) {
+				ts := StartTest(func(c *config.Config) {
+					c.AllowUnsafeVirtualEndpointPaths = allowUnsafe
+				})
+				defer ts.Close()
+
+				dir := ts.Gw.GetConfig().MiddlewarePath
+				if allowUnsafe {
+					dir = t.TempDir()
+				}
+				file, err := os.CreateTemp(dir, "throwing-*.js")
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, os.Remove(file.Name())) })
+				_, err = file.WriteString(throwing)
+				require.NoError(t, err)
+				require.NoError(t, file.Close())
+
+				uri := file.Name()
+				if !allowUnsafe {
+					uri = filepath.Base(uri)
+				}
+
+				ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+					spec.Proxy.ListenPath = "/"
+					spec.CustomMiddleware.Driver = driver
+					UpdateAPIVersion(spec, "v1", func(v *apidef.VersionInfo) {
+						v.ExtendedPaths.Virtual = []apidef.VirtualMeta{{
+							ResponseFunctionName: "testVirtData",
+							FunctionSourceType:   apidef.UseFile,
+							FunctionSourceURI:    uri,
+							Path:                 "/virt",
+							Method:               http.MethodGet,
+						}}
+					})
+				})
+
+				hook := log.GetTestHook(t)
+				_, _ = ts.Run(t, test.TestCase{Path: "/virt", Code: http.StatusInternalServerError})
+
+				var logged []string
+				for _, e := range hook.AllEntries() {
+					if strings.Contains(e.Message, "Error during virtual endpoint execution") {
+						meta, ok := e.Data["vmeta"].(*apidef.VirtualMeta)
+						require.True(t, ok)
+						logged = append(logged, meta.FunctionSourceURI)
+					}
+				}
+				assert.Equal(t, []string{uri}, logged)
+			})
+		}
+	}
+}

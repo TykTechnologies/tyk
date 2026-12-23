@@ -2452,14 +2452,18 @@ func TestNewGateway_UnavailableScriptRootWarning(t *testing.T) {
 		MiddlewarePath: filepath.Join(t.TempDir(), "missing-root"),
 	}, context.Background())
 
-	var warned bool
+	var warned, explained bool
 	for _, e := range hook.AllEntries() {
 		msg := e.Message
 		for _, field := range e.Data {
 			msg += " " + fmt.Sprint(field)
 		}
 		assert.NotContains(t, msg, "missing-root", "log entry leaks the script root")
-		warned = warned || strings.HasPrefix(e.Message, "Failed to initialize virtual endpoint script root")
+		if strings.HasPrefix(e.Message, "Failed to initialize virtual endpoint script root") {
+			warned = true
+			explained = strings.Contains(msg, "no such file or directory")
+		}
 	}
 	assert.True(t, warned, "expected the startup warning")
+	assert.True(t, explained, "expected the warning to say why the root is unavailable")
 }

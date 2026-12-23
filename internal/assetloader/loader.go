@@ -112,7 +112,7 @@ func ensure(root *osutil.Root, path string) (string, error) {
 // Load resolves path and reads the file behind it. File errors name path as given.
 func (l *Loader) Load(path string) ([]byte, error) {
 	resolved := path
-	if !l.allowUnsafe {
+	if !l.allowUnsafe && path != "" {
 		root, err := l.openRoot()
 		if err != nil {
 			return nil, err

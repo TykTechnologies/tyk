@@ -333,3 +333,15 @@ func TestLoader_RootRemovedAfterNew(t *testing.T) {
 	_, err = l.ResolvePath("../secret.js")
 	assert.ErrorIs(t, err, ErrPathRejected)
 }
+
+// An empty path fails the way opening it did before paths were resolved.
+func TestLoader_Load_EmptyPath(t *testing.T) {
+	_, want := os.ReadFile("")
+	require.Error(t, want)
+
+	for _, allowUnsafe := range []bool{false, true} {
+		_, err := mustNew(t, t.TempDir(), WithAllowUnsafe(allowUnsafe)).Load("")
+
+		assert.EqualError(t, err, want.Error(), "allow_unsafe=%v", allowUnsafe)
+	}
+}
