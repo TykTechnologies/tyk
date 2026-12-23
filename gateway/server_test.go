@@ -28,11 +28,13 @@ import (
 
 	"github.com/TykTechnologies/tyk/cli"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/assetloader"
 	"github.com/TykTechnologies/tyk/internal/compression"
 	internalmodel "github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/internal/netutil"
 	"github.com/TykTechnologies/tyk/internal/otel"
 	"github.com/TykTechnologies/tyk/internal/policy"
+	"github.com/TykTechnologies/tyk/pkg/osutil"
 	"github.com/TykTechnologies/tyk/rpc"
 	"github.com/TykTechnologies/tyk/tcp"
 	"github.com/TykTechnologies/tyk/test"
@@ -2237,33 +2239,116 @@ func TestRegister_DoesNotReload(t *testing.T) {
 	ts.Gw.ServiceNonceMutex.RUnlock()
 }
 
-func TestNewGateway_OSRootInitialization(t *testing.T) {
-	t.Run("successful initialization with valid TemplatePath", func(t *testing.T) {
-		tempDir := t.TempDir()
+func TestNewGateway_AssetLoaders(t *testing.T) {
+	t.Run("loaders are rooted at the configured paths", func(t *testing.T) {
+		templates, middleware := t.TempDir(), t.TempDir()
 
-		cfg := config.Config{
-			TemplatePath: tempDir,
-		}
+		gw := NewGateway(config.Config{TemplatePath: templates, MiddlewarePath: middleware}, context.Background())
 
-		gw := NewGateway(cfg, context.Background())
-
-		require.NotNil(t, gw.OSRoot, "OSRoot should be initialized when TemplatePath is valid")
-
-		safePath, err := gw.OSRoot.Ensure("test.tmpl")
+		// The loaders resolve symlinks, so compare against the resolved roots
+		// (on macOS /var resolves to /private/var).
+		realTemplates, err := filepath.EvalSymlinks(templates)
 		require.NoError(t, err)
-		// OSRoot resolves symlinks, so compare against the resolved root rather
-		// than the raw TemplatePath (on macOS /var resolves to /private/var).
-		assert.Equal(t, filepath.Join(gw.OSRoot.RootPath(), "test.tmpl"), safePath)
+		got, err := gw.TemplateLoader.ResolvePath("test.tmpl")
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(realTemplates, "test.tmpl"), got)
+
+		realMiddleware, err := filepath.EvalSymlinks(middleware)
+		require.NoError(t, err)
+		got, err = gw.JSAssetLoader.ResolvePath("virt.js")
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(realMiddleware, "virt.js"), got)
 	})
 
-	t.Run("initialization fails with invalid TemplatePath", func(t *testing.T) {
-		cfg := config.Config{
-			TemplatePath: "/path/that/does/not/exist/12345",
+	t.Run("empty middleware_path falls back to the default", func(t *testing.T) {
+		tmp, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		require.NoError(t, os.Mkdir(filepath.Join(tmp, "middleware"), 0o755))
+		require.NoError(t, os.Mkdir(filepath.Join(tmp, "apps"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(tmp, "apps", "outside.js"), []byte("x"), 0o644))
+		t.Chdir(tmp)
+
+		gw := NewGateway(config.Config{TemplatePath: tmp}, context.Background())
+
+		got, err := gw.JSAssetLoader.ResolvePath("virt.js")
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(tmp, "middleware", "virt.js"), got)
+
+		_, err = gw.JSAssetLoader.ResolvePath("apps/outside.js")
+		assert.ErrorIs(t, err, assetloader.ErrPathRejected)
+	})
+
+	t.Run("missing script root is warned about only with the JSVM enabled", func(t *testing.T) {
+		const warning = "Failed to initialize virtual endpoint script root; " +
+			"file-based virtual endpoints will be rejected until the directory is available"
+
+		for _, enabled := range []bool{true, false} {
+			hook := log.GetTestHook(t)
+
+			NewGateway(config.Config{
+				EnableJSVM:     enabled,
+				MiddlewarePath: "/path/that/does/not/exist/67890",
+			}, context.Background())
+
+			var warned bool
+			for _, e := range hook.AllEntries() {
+				warned = warned || e.Message == warning
+			}
+			assert.Equal(t, enabled, warned, "enable_jsvm=%v", enabled)
+			hook.Reset()
 		}
+	})
 
-		gw := NewGateway(cfg, context.Background())
+	t.Run("missing template_path keeps the startup log", func(t *testing.T) {
+		missing := "/path/that/does/not/exist/12345"
+		_, want := osutil.NewRoot(missing)
+		require.Error(t, want)
 
-		assert.Nil(t, gw.OSRoot, "OSRoot should be nil when TemplatePath is invalid")
+		for _, allowUnsafe := range []bool{false, true} {
+			hook := log.GetTestHook(t)
+
+			NewGateway(config.Config{
+				TemplatePath:                          missing,
+				AllowUnsafeBodyTransformTemplatePaths: allowUnsafe,
+			}, context.Background())
+
+			var got string
+			for _, e := range hook.AllEntries() {
+				if e.Message == "Failed to initialize Gateway OSRoot" {
+					failure, ok := e.Data[logrus.ErrorKey].(error)
+					require.True(t, ok)
+					got = failure.Error()
+				}
+			}
+			assert.Equal(t, want.Error(), got, "allow_unsafe=%v", allowUnsafe)
+			hook.Reset()
+		}
+	})
+
+	t.Run("no script root warning with unsafe script paths", func(t *testing.T) {
+		hook := log.GetTestHook(t)
+
+		NewGateway(config.Config{
+			EnableJSVM:                      true,
+			MiddlewarePath:                  "/path/that/does/not/exist/67890",
+			AllowUnsafeVirtualEndpointPaths: true,
+		}, context.Background())
+
+		for _, e := range hook.AllEntries() {
+			assert.NotContains(t, e.Message, "virtual endpoint script root")
+		}
+	})
+
+	t.Run("missing directories fail closed", func(t *testing.T) {
+		gw := NewGateway(config.Config{
+			TemplatePath:   "/path/that/does/not/exist/12345",
+			MiddlewarePath: "/path/that/does/not/exist/67890",
+		}, context.Background())
+
+		_, err := gw.TemplateLoader.ResolvePath("test.tmpl")
+		assert.EqualError(t, err, "OSRoot is not initialized")
+		_, err = gw.JSAssetLoader.ResolvePath("virt.js")
+		assert.ErrorContains(t, err, "is not available")
 	})
 }
 
@@ -2298,6 +2383,34 @@ func TestAfterConfSetup_AllowUnsafeBodyTransformTemplatePathsWarning(t *testing.
 	})
 }
 
+func TestAfterConfSetup_AllowUnsafeVirtualEndpointPathsWarning(t *testing.T) {
+	const warning = "allow_unsafe_virtual_endpoint_paths is enabled"
+
+	hasWarning := func(t *testing.T, allowUnsafe bool) bool {
+		t.Helper()
+
+		hook := log.GetTestHook(t)
+
+		gw := NewGateway(config.Config{AllowUnsafeVirtualEndpointPaths: allowUnsafe}, context.Background())
+		require.NoError(t, gw.afterConfSetup())
+
+		for _, e := range hook.AllEntries() {
+			if e.Level == logrus.WarnLevel && strings.Contains(e.Message, warning) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("warns when enabled", func(t *testing.T) {
+		assert.True(t, hasWarning(t, true), "expected warning log about unsafe virtual endpoint paths")
+	})
+
+	t.Run("does not warn when disabled", func(t *testing.T) {
+		assert.False(t, hasWarning(t, false), "unexpected warning log about unsafe virtual endpoint paths")
+	})
+}
+
 func Test_GW_setupLogger(t *testing.T) {
 	t.Run("hooks are added based on config", func(t *testing.T) {
 		cli.InitTest(t, nil)
@@ -2328,4 +2441,29 @@ func Test_GW_setupLogger(t *testing.T) {
 		gw := NewGateway(cfg, t.Context())
 		assert.Len(t, gw.connectfulLogHooks(), 2, "Expected Graylog and Redis hooks")
 	})
+}
+
+// The startup warning about an unavailable script root must not name its host path.
+func TestNewGateway_UnavailableScriptRootWarning(t *testing.T) {
+	hook := log.GetTestHook(t)
+
+	NewGateway(config.Config{
+		EnableJSVM:     true,
+		MiddlewarePath: filepath.Join(t.TempDir(), "missing-root"),
+	}, context.Background())
+
+	var warned, explained bool
+	for _, e := range hook.AllEntries() {
+		msg := e.Message
+		for _, field := range e.Data {
+			msg += " " + fmt.Sprint(field)
+		}
+		assert.NotContains(t, msg, "missing-root", "log entry leaks the script root")
+		if strings.HasPrefix(e.Message, "Failed to initialize virtual endpoint script root") {
+			warned = true
+			explained = strings.Contains(msg, "no such file or directory")
+		}
+	}
+	assert.True(t, warned, "expected the startup warning")
+	assert.True(t, explained, "expected the warning to say why the root is unavailable")
 }

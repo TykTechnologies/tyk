@@ -52,6 +52,7 @@ import (
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/dnscache"
 	"github.com/TykTechnologies/tyk/header"
+	"github.com/TykTechnologies/tyk/internal/assetloader"
 	"github.com/TykTechnologies/tyk/internal/cache"
 	"github.com/TykTechnologies/tyk/internal/compression"
 	"github.com/TykTechnologies/tyk/internal/crypto"
@@ -299,7 +300,19 @@ type Gateway struct {
 	kvResolver resolver.Resolver
 
 	// manage safe file paths
-	OSRoot *osutil.Root
+	// TemplateLoader resolves body transform templates confined to TemplatePath.
+	TemplateLoader *assetloader.Loader
+	// JSAssetLoader resolves virtual endpoint scripts confined to MiddlewarePath.
+	JSAssetLoader *assetloader.Loader
+}
+
+// jsAssetRoot keeps an unset middleware_path from confining scripts to the working directory.
+func jsAssetRoot(conf config.Config) string {
+	if conf.MiddlewarePath == "" {
+		return config.Default.MiddlewarePath
+	}
+
+	return conf.MiddlewarePath
 }
 
 func NewGateway(config config.Config, ctx context.Context) *Gateway {
@@ -368,11 +381,29 @@ func NewGateway(config config.Config, ctx context.Context) *Gateway {
 		log.WithError(err).Fatal("could not initialize KV registry")
 	}
 
-	// Initialize the OSRoot with your desired base path
-	if root, err := osutil.NewRoot(config.TemplatePath); err == nil {
-		gw.OSRoot = root
-	} else {
-		log.WithError(err).Error("Failed to initialize Gateway OSRoot")
+	var err error
+	if gw.TemplateLoader, err = assetloader.New(
+		config.TemplatePath,
+		assetloader.WithAllowUnsafe(config.AllowUnsafeBodyTransformTemplatePaths),
+		assetloader.WithRootOptions(osutil.WithWorkingDirFallback()),
+		assetloader.WithUnavailableMessage("OSRoot is not initialized"),
+	); err != nil {
+		log.WithError(errors.Unwrap(err)).Error("Failed to initialize Gateway OSRoot")
+	}
+
+	if gw.JSAssetLoader, err = assetloader.New(
+		jsAssetRoot(config),
+		assetloader.WithAllowUnsafe(config.AllowUnsafeVirtualEndpointPaths),
+		assetloader.WithRootOptions(osutil.WithWorkingDirFirst()),
+		assetloader.WithUnavailableMessage("script root is not available"),
+	); err != nil && config.EnableJSVM && !config.AllowUnsafeVirtualEndpointPaths {
+		entry := log.WithError(err)
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			entry = entry.WithField("cause", errno)
+		}
+		entry.Warn("Failed to initialize virtual endpoint script root; " +
+			"file-based virtual endpoints will be rejected until the directory is available")
 	}
 
 	return gw
@@ -2230,6 +2261,11 @@ func (gw *Gateway) afterConfSetup() error {
 	if conf.AllowUnsafeBodyTransformTemplatePaths {
 		mainLog.Warn("allow_unsafe_body_transform_template_paths is enabled: body transform template paths are not confined to template_path. " +
 			"Risk: API definitions can read arbitrary files from the gateway filesystem.")
+	}
+
+	if conf.AllowUnsafeVirtualEndpointPaths {
+		mainLog.Warn("allow_unsafe_virtual_endpoint_paths is enabled: virtual endpoint script paths are not confined to middleware_path. " +
+			"Risk: API definitions can execute arbitrary JavaScript files from the gateway filesystem.")
 	}
 
 	if conf.AllowUnsafeWebSocketOrigin {

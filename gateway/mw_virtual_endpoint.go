@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
-	"os"
 	"reflect"
 	"strings"
 	"time"
@@ -18,6 +18,7 @@ import (
 
 	"github.com/TykTechnologies/tyk-pump/analytics"
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/internal/assetloader"
 	"github.com/TykTechnologies/tyk/internal/middleware"
 	"github.com/TykTechnologies/tyk/user"
 )
@@ -53,19 +54,43 @@ func (d *VirtualEndpoint) Name() string {
 	return "VirtualEndpoint"
 }
 
+// loadVirtualEndpointScript reads the script file behind meta through the
+// confined JSAssetLoader, logging failures itself. A rejected path is logged
+// without the error, which would otherwise reveal the host filesystem layout.
+func (gw *Gateway) loadVirtualEndpointScript(meta *apidef.VirtualMeta, logger *logrus.Entry, readFailure string) ([]byte, bool) {
+	data, err := gw.JSAssetLoader.Load(meta.FunctionSourceURI)
+	if errors.Is(err, assetloader.ErrPathRejected) {
+		logger.Warning("Virtual endpoint script path rejected: it must point inside middleware_path")
+		return nil, false
+	}
+
+	logger.Debug("Loading JS Endpoint File: ", meta.FunctionSourceURI)
+
+	if err != nil {
+		message := "Failed to open Endpoint JS"
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) && pathErr.Op == "read" {
+			message = readFailure
+		}
+
+		logger.WithError(err).Error(message)
+		return nil, false
+	}
+
+	return data, true
+}
+
 func (gw *Gateway) preLoadVirtualMetaCode(meta *apidef.VirtualMeta, j *JSVM) {
 	// the only call site uses (&foo, &bar) so meta and j won't be
 	// nil.
 	var src interface{}
 	switch meta.FunctionSourceType {
 	case apidef.UseFile:
-		j.Log.Debug("Loading JS Endpoint File: ", meta.FunctionSourceURI)
-		f, err := os.Open(meta.FunctionSourceURI)
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to open Endpoint JS")
+		data, ok := gw.loadVirtualEndpointScript(meta, j.Log, "Could not load virtual endpoint JS")
+		if !ok {
 			return
 		}
-		src = f
+		src = data
 	case apidef.UseBlob:
 		if gw.GetConfig().DisableVirtualPathBlobs {
 			j.Log.Error("[JSVM] Blobs not allowed on this node")
@@ -92,10 +117,8 @@ func (gw *Gateway) preLoadVirtualMetaCodeGoja(meta *apidef.VirtualMeta, j *GojaJ
 	var src string
 	switch meta.FunctionSourceType {
 	case apidef.UseFile:
-		j.Log.Debug("Loading JS Endpoint File: ", meta.FunctionSourceURI)
-		data, err := os.ReadFile(meta.FunctionSourceURI)
-		if err != nil {
-			j.Log.WithError(err).Error("Failed to open Endpoint JS")
+		data, ok := gw.loadVirtualEndpointScript(meta, j.Log, "Failed to open Endpoint JS")
+		if !ok {
 			return
 		}
 		src = string(data)
@@ -309,6 +332,21 @@ func (gw *Gateway) forceResponse(
 	return newResponse
 }
 
+// loggableMeta drops the script path from meta when the loader rejects it.
+func (d *VirtualEndpoint) loggableMeta(meta *apidef.VirtualMeta) *apidef.VirtualMeta {
+	if meta.FunctionSourceType != apidef.UseFile {
+		return meta
+	}
+
+	if _, err := d.Gw.JSAssetLoader.ResolvePath(meta.FunctionSourceURI); !errors.Is(err, assetloader.ErrPathRejected) {
+		return meta
+	}
+
+	redacted := *meta
+	redacted.FunctionSourceURI = ""
+	return &redacted
+}
+
 // ProcessRequest will run any checks on the request on the way through the system, return an error to have the chain fail
 func (d *VirtualEndpoint) ProcessRequest(w http.ResponseWriter, r *http.Request, _ interface{}) (error, int) {
 	vmeta := d.getMetaFromRequest(r)
@@ -319,7 +357,7 @@ func (d *VirtualEndpoint) ProcessRequest(w http.ResponseWriter, r *http.Request,
 
 	if _, err := d.ServeHTTPForCache(w, r, vmeta); err != nil {
 		message := "Error during virtual endpoint execution. Contact Administrator for more details."
-		d.Logger().WithError(err).WithField("vmeta", vmeta).Error(message)
+		d.Logger().WithError(err).WithField("vmeta", d.loggableMeta(vmeta)).Error(message)
 
 		if vmeta.ProxyOnError {
 			return nil, http.StatusOK

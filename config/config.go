@@ -1580,6 +1580,9 @@ type Config struct {
 	// It exists for compatibility with API definitions that refer to variables without the TYK_SECRET_ prefix. It changes only env:// in API definitions; env:// in this file and $kv{env:...} keep using the env KV store.
 	// Not recommended: anyone who can write an API definition can then read any environment variable of the Gateway process. Rename the variables to TYK_SECRET_<NAME> instead.
 	AllowUnsafeNoEnvPrefix bool `json:"allow_unsafe_no_env_prefix"`
+
+	// AllowUnsafeVirtualEndpointPaths disables virtual endpoint script path validation, which otherwise confines file-based scripts to `middleware_path`. This is provided for compatibility with legacy API definitions containing potentially unsafe script paths (default: false).
+	AllowUnsafeVirtualEndpointPaths bool `json:"allow_unsafe_virtual_endpoint_paths"`
 }
 
 // LabsConfig include config for streaming
