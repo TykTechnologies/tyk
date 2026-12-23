@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -19,6 +20,20 @@ import (
 	"github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/test"
 )
+
+func TestWaitForReloadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		ready := func() bool { return time.Since(start) >= time.Second }
+
+		if waitForReload(ready, 100*time.Millisecond) {
+			t.Fatal("observed a reload after the deadline")
+		}
+		if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
+			t.Fatalf("waited %v, want 100ms", elapsed)
+		}
+	})
+}
 
 func TestReloadLoop_basic(t *testing.T) {
 	ts := StartTest(nil)
