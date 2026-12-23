@@ -1,0 +1,59 @@
+# Facts about Tyk Gateway for Tyk's shared engineering commands. Rules stay in AGENTS.md.
+# This repository is public: no customer names, secrets or internal links here.
+schema: project-profile-v1
+contract_version: 2
+product: Tyk Gateway
+jira:
+  project: TT
+  component: Tyk Gateway
+repositories:
+  - TykTechnologies/tyk
+base_branches:
+  - master
+  - "release-**"
+  - "feature/**"
+linked_repos:
+  - TykTechnologies/tyk-analytics
+  - TykTechnologies/tyk-sink
+  - TykTechnologies/tyk-pump
+  - TykTechnologies/portal
+  - TykTechnologies/tyk-sync-internal
+  - TykTechnologies/storage
+  - TykTechnologies/graphql-go-tools
+  - TykTechnologies/graphql-translator
+  - TykTechnologies/opentelemetry
+  - TykTechnologies/kin-openapi
+  - TykTechnologies/gorpc
+kyt:
+  environment: dashboard
+  # ../../.. is the kyt checkout the lane was made from (<workspace>/.claude/worktrees/<lane>): --from main fails
+  # when no kyt worktree is on main.
+  lane_setup:
+    - ./kyt.sh cp-worktree --from ../../..
+    - ./kyt.sh go-version gomod
+docs:
+  guide: AGENTS.md
+  topics: docs/agents/
+  api: swagger.yml
+  public: TykTechnologies/tyk-docs:api-management/
+proof:
+  project: tyk
+review:
+  lenses: [correctness, tests, security, compatibility]
+  known_failing_checks:
+    - name: drift / drift-check
+      why: Explained only when the pull request changes no file in .github or ci whose header names gromit. Those files are generated from templates kept elsewhere.
+    - name: dep-guard
+      why: Needs a reviewer's deps-reviewed label when dependency files change; explained only when the description gives the reason for each dependency change. Lint and the Go tests wait for it, so while it is red they have not run.
+    - name: Unit Tests
+      why: The "Unit Tests & Linting" aggregate. Explained only on a draft, or while dep-guard is red, which it waits for; in both cases lint and test have not run.
+    - name: Aggregated CI Status
+      why: Explained only on a draft, or while dep-guard is red, which it waits for.
+    - name: validate
+      why: The Jira linter. Explained only on a release-bot pull request, whose branch starts with merge/release-; the linter rejects the bot's branch and title.
+    - name: Visor
+      why: The AI reviewer's lenses fail when they post findings. Read them; a red lens is review feedback, not a broken build.
+    - name: SonarCloud Code Analysis
+      why: Explained only on a merge commit whose base branch was already red before it. On a pull request it judges the new code, so a red one is real.
+  paired_repos: [TykTechnologies/tyk-analytics, TykTechnologies/tyk-sink]
+  gate_script: .agents/review/check.sh

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tyk.io/schemas/verify-slot-v1.schema.json",
+  "title": "Verify slot",
+  "description": "How /verify builds and tests one product after merge: .agents/verify.yaml in the product's first repository. Facts and commands only; rules stay in the product's docs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "product", "environment", "tests", "transition"],
+  "properties": {
+    "schema": {"const": "verify-slot-v1"},
+    "product": {"type": "string", "minLength": 1},
+    "environment": {"description": "Arguments to kyt run-env that start the product, as the profile's kyt.environment.", "$ref": "#/$defs/words"},
+    "databases": {"description": "Databases the product supports; the first is the default one /verify uses.", "type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["postgres", "mongo", "mysql", "sqlite"]}},
+    "always_varieties": {"description": "Run every database and the upgrade and downgrade for every change, not only for schema, migration or SQL changes.", "type": "boolean"},
+    "paired": {"description": "Repositories whose same-named branch must be merged with the product's (test suites, libraries), owner/name.", "type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/repository"}},
+    "pins": {
+      "description": "Version pins the merge gate checks point at a merged commit.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "module", "repo"],
+        "properties": {
+          "file": {"$ref": "#/$defs/relative_path"},
+          "module": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.~/-]*$"},
+          "repo": {"$ref": "#/$defs/repository"},
+          "branches": {"description": "Branches the pinned commit must be reachable from; the pin repository's default branch when left out.", "type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.*/-]*$"}}
+        }
+      }
+    },
+    "tests": {
+      "description": "Commands run from the root of the verify worktree once the environment answers. {env} is the run's environment name, {key} the run's first key in lower case, {parent} the merge commit's first parent.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "run"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"},
+          "run": {"$ref": "#/$defs/words"},
+          "needs_environment": {"type": "boolean"}
+        }
+      }
+    },
+    "transition": {"description": "The Jira status the issues move to (the QA column); /verify takes the transition that leads to it.", "type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "words": {"type": "string", "pattern": "^[A-Za-z0-9_.=/{}-]+( [A-Za-z0-9_.=/{}-]+)*$"},
+    "repository": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*/\\.?[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+    "relative_path": {"type": "string", "pattern": "^\\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*)*/?$"}
+  }
+}
