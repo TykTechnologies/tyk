@@ -37,9 +37,7 @@ var (
 	dispatcher = gorpc.NewDispatcher()
 	addedFuncs = make(map[string]bool)
 
-	getGroupLoginCallback       func(string, string) interface{}
-	emergencyModeCallback       func()
-	emergencyModeLoadedCallback func()
+	callbacks atomic.Pointer[loginCallbacks]
 
 	killChan = make(chan int)
 	killed   bool
@@ -62,6 +60,20 @@ var ErrRPCIsDown = errors.New("RPCStorageHandler: rpc is either down or was not 
 var loginFlight singleflight.Group
 
 var values rpcOpts
+
+type loginCallbacks struct {
+	groupLogin          func(string, string) interface{}
+	emergencyMode       func()
+	emergencyModeLoaded func()
+}
+
+// loadCallbacks returns the callbacks of the latest Connect, or none before the first one.
+func loadCallbacks() loginCallbacks {
+	if c := callbacks.Load(); c != nil {
+		return *c
+	}
+	return loginCallbacks{}
+}
 
 type rpcOpts struct {
 	// This tracks how many times have successfully logged. If this is 0 then we
@@ -91,7 +103,7 @@ func (r *rpcOpts) GetDNSCheckedAfterError() bool {
 	return false
 }
 
-func (r rpcOpts) ClientIsConnected() bool {
+func (r *rpcOpts) ClientIsConnected() bool {
 	if v := r.clientIsConnected.Load(); v != nil {
 		return v.(bool)
 	}
@@ -99,7 +111,7 @@ func (r rpcOpts) ClientIsConnected() bool {
 	return false
 }
 
-func (r rpcOpts) Config() Config {
+func (r *rpcOpts) Config() Config {
 	if v := r.config.Load(); v != nil {
 		return v.(Config)
 	}
@@ -283,9 +295,11 @@ func setupConnectionConfig(
 	emergencyModeLoadedFunc func(),
 ) {
 	values.config.Store(connConfig)
-	getGroupLoginCallback = loginFunc
-	emergencyModeCallback = emergencyModeFunc
-	emergencyModeLoadedCallback = emergencyModeLoadedFunc
+	callbacks.Store(&loginCallbacks{
+		groupLogin:          loginFunc,
+		emergencyMode:       emergencyModeFunc,
+		emergencyModeLoaded: emergencyModeLoadedFunc,
+	})
 }
 
 func initializeClient() {
@@ -396,8 +410,8 @@ func loginBase() bool {
 			Log.Warning("[RPC Store] --> Detected cold start, attempting to load from cache")
 			Log.Warning("[RPC Store] ----> Found APIs... beginning emergency load")
 			values.SetEmergencyModeLoaded(true)
-			if emergencyModeLoadedCallback != nil {
-				go emergencyModeLoadedCallback()
+			if cb := loadCallbacks().emergencyModeLoaded; cb != nil {
+				go cb()
 			}
 		}
 		rpcLoginMu.Unlock()
@@ -416,7 +430,7 @@ func GroupLogin() bool {
 }
 
 func doGroupLogin(login func() error) bool {
-	if getGroupLoginCallback == nil {
+	if loadCallbacks().groupLogin == nil {
 		Log.Error("GroupLogin call back is not set")
 		return false
 	}
@@ -425,7 +439,7 @@ func doGroupLogin(login func() error) bool {
 }
 
 func groupLogin() error {
-	groupLoginData := getGroupLoginCallback(values.Config().APIKey, values.Config().GroupID)
+	groupLoginData := loadCallbacks().groupLogin(values.Config().APIKey, values.Config().GroupID)
 	ok, err := FuncClientSingleton("LoginWithGroup", groupLoginData)
 	if err != nil {
 		Log.WithError(err).Error("RPC Login failed")
@@ -512,8 +526,8 @@ func recoverOp(fn func() error) func() error {
 		if values.GetEmergencyMode() {
 			values.SetEmergencyMode(false)
 			values.SetEmergencyModeLoaded(false)
-			if emergencyModeCallback != nil {
-				emergencyModeCallback()
+			if cb := loadCallbacks().emergencyMode; cb != nil {
+				cb()
 			}
 		}
 		return nil
