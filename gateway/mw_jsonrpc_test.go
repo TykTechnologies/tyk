@@ -16,6 +16,7 @@ import (
 
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
+	"github.com/TykTechnologies/tyk/internal/event"
 	"github.com/TykTechnologies/tyk/internal/httpctx"
 	"github.com/TykTechnologies/tyk/internal/jsonrpc"
 	"github.com/TykTechnologies/tyk/internal/mcp"
@@ -119,6 +120,26 @@ func TestJSONRPCMiddleware_ReadsAndParsesIngressOnce(t *testing.T) {
 	require.NotNil(t, protocolContext)
 	assert.Equal(t, mcp.ProtocolVersionSourceHeaderBody, protocolContext.ProtocolVersionSource)
 	assert.Equal(t, "2026-07-28", protocolContext.EffectiveProtocolVersion)
+}
+
+// Regression for #9011: a failed earlier scheme in an OR auth chain serialises
+// a clone of the request into an AuthFailed event, which reads the shared body
+// to EOF. The body restored after the JSON-RPC parse must remain readable for
+// the upstream, as it is for REST APIs.
+func TestJSONRPCMiddleware_RestoredBodySurvivesEventEncoding(t *testing.T) {
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set(headerContentType, contentTypeJSON)
+	mw := &JSONRPCMiddleware{BaseMiddleware: &BaseMiddleware{}}
+
+	_, _, err := mw.readAndParseJSONRPC(httptest.NewRecorder(), req)
+	require.NoError(t, err)
+
+	require.NotEmpty(t, event.EncodeRequestToEvent(req.Clone(req.Context())))
+
+	forwarded, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	assert.Equal(t, body, string(forwarded))
 }
 
 func TestBufferedResponseWriter_WriteToSetsSafeContentHeaders(t *testing.T) {
