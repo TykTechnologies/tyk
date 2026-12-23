@@ -1326,6 +1326,7 @@ type Config struct {
 	TykJSPath string `json:"tyk_js_path"`
 
 	// Path to the plugins dirrectory. By default is ``./middleware`.
+	// Plugin bundles are published by renaming a directory, so the file system behind this path must support directory renames.
 	MiddlewarePath string `json:"middleware_path"`
 
 	// Configuration options for Python and gRPC plugins.

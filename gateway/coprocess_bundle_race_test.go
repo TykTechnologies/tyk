@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -704,5 +706,125 @@ func TestBundleFallbackWhenPublishFails(t *testing.T) {
 				assert.FileExists(t, filepath.Join(dests[0], "manifest.json"))
 			})
 		}
+	}
+}
+
+// zipWith repacks b with its current manifest and the extra entries.
+func (b raceBundle) zipWith(t *testing.T, extra ...string) raceBundle {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	files := map[string][]byte{"manifest.json": b.manifest}
+	for name, data := range b.files {
+		files[name] = data
+	}
+	for _, name := range extra {
+		files[name] = nil
+	}
+	for name, data := range files {
+		w, err := zw.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write(data)
+		require.NoError(t, err)
+	}
+	require.NoError(t, zw.Close())
+	b.zip = buf.Bytes()
+	return b
+}
+
+func TestBundleRejectedDownloadIsNotReplacedByDiskCopy(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+	corrupt := b
+	corrupt.zip = []byte("not a zip")
+
+	for _, tc := range []struct {
+		name     string
+		download raceBundle
+		wantErr  string
+	}{
+		{"wrong checksum", b.withHook(t, "raceMW", "bad").zipWith(t), "invalid checksum"},
+		{"path traversal", b.zipWith(t, "../escape.js"), "invalid file path"},
+		{"corrupt archive", corrupt, "not a valid zip"},
+	} {
+		for _, bundle := range []string{"race-bundle.zip", "race-a.zip,race-b.zip"} {
+			t.Run(tc.name+"/"+bundle, func(t *testing.T) {
+				gw := newRaceGateway(t, t.TempDir(), serveRaceBundle(t, tc.download))
+				spec := raceSpec(bundle)
+				fs := afero.NewOsFs()
+				for _, dest := range raceBundleDests(gw, spec) {
+					require.NoError(t, b.writeTo(fs, dest, "padding.js"))
+				}
+
+				assert.ErrorContains(t, gw.loadBundleWithFs(spec, fs), tc.wantErr)
+			})
+		}
+	}
+}
+
+func TestBundleInvalidPublishedCopyIsNotLoaded(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+	badChecksum := b.withHook(t, "winnerMW", "bad")
+	baseURL := serveRaceBundle(t, b)
+
+	for _, bundle := range []string{"race-bundle.zip", "race-a.zip,race-b.zip"} {
+		t.Run(bundle, func(t *testing.T) {
+			gw := newRaceGateway(t, t.TempDir(), baseURL)
+			spec := raceSpec(bundle)
+			osFs := afero.NewOsFs()
+			dest := raceBundleDests(gw, spec)[0]
+			require.NoError(t, b.writeTo(osFs, dest, "padding.js"))
+			fs := renameHookFs{Fs: osFs, beforeRename: func(_, newname string) error {
+				if newname != dest {
+					return nil
+				}
+				return badChecksum.writeTo(osFs, dest)
+			}}
+
+			assert.ErrorContains(t, gw.loadBundleWithFs(spec, fs), "invalid checksum")
+		})
+	}
+}
+
+// Pins that a load which ends up using a bundle logs no error.
+func TestBundleSuccessfulLoadLogsNoError(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+
+	for _, server := range []struct {
+		name string
+		url  string
+	}{
+		{"repair", serveRaceBundle(t, b)},
+		{"fallback", serveFailingBundleServer(t)},
+	} {
+		for _, bundle := range []string{"race-bundle.zip", "race-a.zip,race-b.zip"} {
+			t.Run(server.name+"/"+bundle, func(t *testing.T) {
+				gw := newRaceGateway(t, t.TempDir(), server.url)
+				spec := raceSpec(bundle)
+				fs := afero.NewOsFs()
+				for _, dest := range raceBundleDests(gw, spec) {
+					require.NoError(t, b.writeTo(fs, dest, "padding.js"))
+				}
+				hook := logrustest.NewLocal(log.AsLogrus())
+				t.Cleanup(func() { log.RemoveHook(hook) })
+
+				require.NoError(t, gw.loadBundleWithFs(spec, fs))
+				for _, entry := range hook.AllEntries() {
+					assert.NotEqual(t, logrus.ErrorLevel, entry.Level, entry.Message)
+					assert.NotContains(t, entry.Message, "Couldn't load bundle")
+				}
+			})
+		}
+	}
+}
+
+func TestMultiBundleRejectedDownloadLeavesNothing(t *testing.T) {
+	b := buildRaceBundle(t, 1<<10)
+	gw := newRaceGateway(t, t.TempDir(), serveRaceBundle(t, b.withHook(t, "raceMW", "bad").zipWith(t)))
+	spec := raceSpec("race-a.zip,race-b.zip")
+	fs := afero.NewOsFs()
+
+	assert.ErrorContains(t, gw.loadBundleWithFs(spec, fs), "invalid checksum")
+	for _, dest := range raceBundleDests(gw, spec) {
+		assert.NoDirExists(t, dest)
 	}
 }

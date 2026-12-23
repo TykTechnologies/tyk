@@ -602,9 +602,6 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error
 			return nil
 		}
 
-		log.WithFields(logrus.Fields{
-			"prefix": "main",
-		}).Info("----> Couldn't load bundle: ", spec.CustomMiddlewareBundle, " ", err)
 		warnUnusableBundle(spec.CustomMiddlewareBundle, err)
 		existingErr = err
 	}
@@ -615,17 +612,20 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error
 
 	bundle, err := gw.FetchBundle(bundleFs, spec)
 	if err != nil {
-		return useFallbackBundle(fallback, bundleError(spec, err, "Couldn't fetch bundle"))
+		return useFallbackBundle(spec, fallback, err, "Couldn't fetch bundle")
 	}
 
 	tmpPath, err := stageBundleDir(spec, bundleFs, destPath)
 	if err != nil {
-		return useFallbackBundle(fallback, bundleError(spec, err, "Couldn't create bundle directory"))
+		return useFallbackBundle(spec, fallback, err, "Couldn't create bundle directory")
 	}
 	defer removeBundleDir(spec, bundleFs, tmpPath)
 
 	if err := saveBundle(bundleFs, &bundle, tmpPath, spec); err != nil {
-		return useFallbackBundle(fallback, bundleError(spec, err, "Couldn't save bundle"))
+		if archiveErr := checkBundleArchive(bundle.Data, tmpPath); archiveErr != nil {
+			fallback = nil
+		}
+		return useFallbackBundle(spec, fallback, err, "Couldn't save bundle")
 	}
 
 	log.WithFields(logrus.Fields{
@@ -636,11 +636,11 @@ func (gw *Gateway) loadSingleBundle(spec *APISpec, bundleFs afero.Fs) (err error
 
 	if err := loadBundleManifest(bundleFs, &bundle, spec, false, false); err != nil {
 		bundleError(spec, err, "Couldn't load bundle")
-		return useFallbackBundle(fallback, err)
+		return err
 	}
 
 	if err := publishBundle(spec, bundleFs, &bundle, destPath); err != nil {
-		return useFallbackBundle(fallbackOnDisk(bundleFs, fallback), bundleError(spec, err, "Couldn't publish bundle"))
+		return useFallbackBundle(spec, fallbackOnDisk(bundleFs, fallback, err), err, "Couldn't publish bundle")
 	}
 
 	log.WithFields(logrus.Fields{
@@ -700,26 +700,29 @@ func (gw *Gateway) loadOneBundleForMerge(spec *APISpec, bundleFs afero.Fs, rootP
 
 		fetched, err := gw.FetchBundleByName(bundleFs, spec, bundleName)
 		if err != nil {
-			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't fetch bundle %q", bundleName)))
+			return mergeFallbackBundle(spec, fallback, subdir, err, fmt.Sprintf("Couldn't fetch bundle %q", bundleName))
 		}
 
 		tmpPath, err := stageBundleDir(spec, bundleFs, destPath)
 		if err != nil {
-			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't create bundle directory for %q", bundleName)))
+			return mergeFallbackBundle(spec, fallback, subdir, err, fmt.Sprintf("Couldn't create bundle directory for %q", bundleName))
 		}
 		defer removeBundleDir(spec, bundleFs, tmpPath)
 
 		fetched.Path = tmpPath
 		if err := saveBundle(bundleFs, &fetched, tmpPath, spec); err != nil {
-			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't save bundle %q", bundleName)))
+			if archiveErr := checkBundleArchive(fetched.Data, tmpPath); archiveErr != nil {
+				fallback = nil
+			}
+			return mergeFallbackBundle(spec, fallback, subdir, err, fmt.Sprintf("Couldn't save bundle %q", bundleName))
 		}
 
 		if err := loadBundleManifestNamed(bundleFs, &fetched, bundleName, false, false); err != nil {
-			return mergeFallbackBundle(spec, fallback, subdir, bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName)))
+			return bundleError(spec, err, fmt.Sprintf("Couldn't load bundle %q", bundleName))
 		}
 
 		if err := publishBundle(spec, bundleFs, &fetched, destPath); err != nil {
-			return mergeFallbackBundle(spec, fallbackOnDisk(bundleFs, fallback), subdir, bundleError(spec, err, fmt.Sprintf("Couldn't publish bundle %q", bundleName)))
+			return mergeFallbackBundle(spec, fallbackOnDisk(bundleFs, fallback, err), subdir, err, fmt.Sprintf("Couldn't publish bundle %q", bundleName))
 		}
 		bundle = fetched
 	}
@@ -740,23 +743,45 @@ func mergeLoadedBundle(spec *APISpec, bundle *Bundle, subdir, bundleName string)
 	return nil
 }
 
-// useFallbackBundle adds the kept existing bundle to its spec in place of a failed refetch; without one it returns err.
-func useFallbackBundle(fallback *Bundle, err error) error {
+// useFallbackBundle adds the kept existing bundle to its spec in place of a failed refetch; without one it logs and returns err.
+func useFallbackBundle(spec *APISpec, fallback *Bundle, err error, message string) error {
 	if fallback == nil {
-		return err
+		return bundleError(spec, err, message)
 	}
-	warnIncompleteBundle(fallback.Name, err)
+	warnIncompleteBundle(fallback.Name, fmt.Errorf("%s: %w", message, err))
 	fallback.AddToSpec()
 	return nil
 }
 
-// mergeFallbackBundle merges the kept existing bundle in place of a failed refetch; without one it returns err.
-func mergeFallbackBundle(spec *APISpec, fallback *Bundle, subdir string, err error) error {
+// mergeFallbackBundle is useFallbackBundle for one bundle of a multi-bundle spec.
+func mergeFallbackBundle(spec *APISpec, fallback *Bundle, subdir string, err error, message string) error {
 	if fallback == nil {
+		return bundleError(spec, err, message)
+	}
+	warnIncompleteBundle(fallback.Name, fmt.Errorf("%s: %w", message, err))
+	return mergeLoadedBundle(spec, fallback, subdir, fallback.Name)
+}
+
+// checkBundleArchive tells a bad archive apart from a failure to write it to dir.
+func checkBundleArchive(data []byte, dir string) error {
+	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
 		return err
 	}
-	warnIncompleteBundle(fallback.Name, err)
-	return mergeLoadedBundle(spec, fallback, subdir, fallback.Name)
+	for _, f := range reader.File {
+		if err := sanitize.ZipFilePath(f.Name, dir); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(io.Discard, rc)
+		if err := errors.Join(err, rc.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // loadBundleManifestNamed mirrors loadBundleManifest but uses the supplied
@@ -848,13 +873,15 @@ func warnIncompleteBundle(bundleName string, err error) {
 	}).WithError(err).Warning("Published bundle has missing files and could not be fetched again, using it as is: ", bundleName)
 }
 
-// fallbackOnDisk returns fallback unless its directory was moved aside.
-func fallbackOnDisk(bundleFs afero.Fs, fallback *Bundle) *Bundle {
-	if fallback == nil {
+// errPublishedBundleRejected marks a copy published by another gateway that failed verification.
+var errPublishedBundleRejected = errors.New("published bundle failed verification")
+
+// fallbackOnDisk returns fallback, unless its directory is gone or publishing failed because the copy there is invalid.
+func fallbackOnDisk(bundleFs afero.Fs, fallback *Bundle, publishErr error) *Bundle {
+	if fallback == nil || errors.Is(publishErr, errPublishedBundleRejected) {
 		return nil
 	}
 	if _, err := bundleFs.Stat(filepath.Join(fallback.Path, "manifest.json")); err != nil {
-		logBundleError(fallback.Spec, err, "Couldn't load bundle")
 		return nil
 	}
 	return fallback
@@ -903,8 +930,11 @@ func publishBundle(spec *APISpec, bundleFs afero.Fs, b *Bundle, dest string) err
 		}
 
 		err = adoptPublishedBundle(bundleFs, b, dest)
-		if err == nil || attempt == bundlePublishAttempts {
-			return err
+		if err == nil {
+			return nil
+		}
+		if attempt == bundlePublishAttempts {
+			return fmt.Errorf("%w: %w", errPublishedBundleRejected, err)
 		}
 		warnReplacingBundle(b.Name, err)
 	}
@@ -930,11 +960,13 @@ func publishBundleDir(spec *APISpec, bundleFs afero.Fs, tmp, dest string, replac
 	old := tmp + "-old"
 	movedAside := false
 	if replace {
-		if err := bundleFs.Rename(dest, old); err != nil {
-			logBundleError(spec, err, "Couldn't move aside unusable bundle")
-		} else {
+		err := bundleFs.Rename(dest, old)
+		switch {
+		case err == nil:
 			movedAside = true
 			defer removeBundleDir(spec, bundleFs, old)
+		case !errors.Is(err, os.ErrNotExist):
+			return false, fmt.Errorf("couldn't move aside unusable bundle: %w", err)
 		}
 	}
 
