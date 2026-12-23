@@ -84,6 +84,9 @@ type APISpec struct {
 	GraphEngine graphengine.Engine
 
 	oasRouter routers.Router
+	// oasToolCallRouter routes MCP tool calls, which carry no listen path,
+	// into an API with a templated listen path. Nil for other APIs.
+	oasToolCallRouter routers.Router
 
 	// UpstreamCertExpiryBatcher handles upstream certificate expiry checking
 	UpstreamCertExpiryBatcher      certcheck.BackgroundBatcher
@@ -187,7 +190,7 @@ func (a *APISpec) CheckSpecMatchesStatus(r *http.Request, rxPaths []URLSpec, mod
 		if !rxPaths[i].matchesMethod(method) {
 			continue
 		}
-		if !rxPaths[i].matchesPath(matchPath, a) {
+		if !rxPaths[i].matchesPath(r, matchPath, a) {
 			continue
 		}
 
@@ -306,7 +309,7 @@ func (a *APISpec) FindSpecMatchesStatus(r *http.Request, rxPaths []URLSpec, mode
 		if !rxPaths[i].matchesMethod(method) {
 			continue
 		}
-		if !rxPaths[i].matchesPath(matchPath, a) {
+		if !rxPaths[i].matchesPath(r, matchPath, a) {
 			continue
 		}
 
@@ -357,7 +360,8 @@ func (a *APISpec) injectIntoReqContext(req *http.Request) {
 // findOASRoute matches the request to an OAS route via the API's OAS
 // router (path templates included). Returns nil when none matches.
 func (a *APISpec) findOASRoute(r *http.Request) (*routers.Route, map[string]string) {
-	if a.oasRouter == nil {
+	router := a.oasRouterFor(r)
+	if router == nil {
 		log.Warningf("OAS router not initialized properly. Unable to find route for %s %v", r.Method, r.URL)
 		return nil, nil
 	}
@@ -365,7 +369,7 @@ func (a *APISpec) findOASRoute(r *http.Request) (*routers.Route, map[string]stri
 	rClone := *r
 	rClone.URL = ctxGetInternalRedirectTarget(r)
 
-	route, pathParams, err := a.oasRouter.FindRoute(&rClone)
+	route, pathParams, err := router.FindRoute(&rClone)
 
 	if errors.Is(err, routers.ErrPathNotFound) {
 		log.Tracef("Unable to find route for %s %v at spec %v", r.Method, r.URL, a.Id)
@@ -378,6 +382,16 @@ func (a *APISpec) findOASRoute(r *http.Request) (*routers.Route, map[string]stri
 	}
 
 	return route, pathParams
+}
+
+// oasRouterFor returns the OAS router for r. A tool call that keeps a
+// templated listen path has no listen path for oasRouter to match, so it is
+// routed without one.
+func (a *APISpec) oasRouterFor(r *http.Request) routers.Router {
+	if a.oasToolCallRouter != nil && mcpToolCallKeepsListenPath(r, a.APIID) {
+		return a.oasToolCallRouter
+	}
+	return a.oasRouter
 }
 
 func (a *APISpec) findOperation(r *http.Request) *Operation {
@@ -409,16 +423,20 @@ func (a *APISpec) findOperation(r *http.Request) *Operation {
 // (prefix/suffix) matches a broader pattern than the exact OAS path.
 // The actualPath parameter is the request path stripped of the listen path.
 // The fullRequestPath is the original request path (used for regexp listen paths).
-func (a *APISpec) findRouteForOASPath(oasPath, method, actualPath, fullRequestPath string) (*routers.Route, map[string]string, error) {
-	if a.oasRouter == nil {
+func (a *APISpec) findRouteForOASPath(r *http.Request, oasPath, method, actualPath, fullRequestPath string) (*routers.Route, map[string]string, error) {
+	router := a.oasRouterFor(r)
+	if router == nil {
 		return nil, nil, errors.New("OAS router not initialized")
 	}
 
 	// For listen paths with mux-style variables (regexp), we need to use the actual
 	// request path because the OAS router's server URL contains the variable pattern.
-	// For regular listen paths, we build a synthetic path.
+	// For regular listen paths, we build a synthetic path. A tool call routed
+	// without its templated listen path uses the OAS path alone.
 	var routePath string
-	if httputil.IsMuxTemplate(a.Proxy.ListenPath) {
+	if router != a.oasRouter {
+		routePath = oasPath
+	} else if httputil.IsMuxTemplate(a.Proxy.ListenPath) {
 		// For regexp listen paths like /product-regexp1/{name:.*}
 		// Use the full request path as the OAS router expects actual values
 		routePath = fullRequestPath
@@ -437,7 +455,7 @@ func (a *APISpec) findRouteForOASPath(oasPath, method, actualPath, fullRequestPa
 		URL:    syntheticURL,
 	}
 
-	route, _, err := a.oasRouter.FindRoute(syntheticReq)
+	route, _, err := router.FindRoute(syntheticReq)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -458,7 +476,7 @@ type endpointMatcher interface {
 	// FindSpecMatchesStatus hand to matchesPath.
 	matchPath(r *http.Request, path string, api *APISpec) string
 	// matchesPath reports whether the request path matches the spec regex.
-	matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool
+	matchesPath(r *http.Request, spec *URLSpec, reqPath string, api *APISpec) bool
 	// grants reports whether a matched allow or ignoreAuthentication entry
 	// applies to the request.
 	grants(r *http.Request, spec *URLSpec, api *APISpec) bool
@@ -473,14 +491,19 @@ func (a *APISpec) matcher() endpointMatcher {
 	return a.endpointMatcher
 }
 
-// newEndpointMatcher picks the matcher for the API. Tyk OAS APIs match the
-// path proxied upstream unless allow_unsafe_listen_path_matching is set;
-// Tyk Classic APIs keep legacyEndpointMatcher.
+// newEndpointMatcher picks the matcher for the API. Tyk OAS endpoints, and the
+// allow list and ignoreAuthentication entries of Tyk Classic APIs, match the
+// path proxied upstream; allow_unsafe_listen_path_matching restores
+// legacyEndpointMatcher for both.
 func newEndpointMatcher(spec *APISpec) endpointMatcher {
-	if spec.IsOAS && !spec.GlobalConfig.AllowUnsafeListenPathMatching {
+	switch {
+	case spec.GlobalConfig.AllowUnsafeListenPathMatching:
+		return legacyEndpointMatcher{}
+	case spec.IsOAS:
 		return oasEndpointMatcher{}
+	default:
+		return classicEndpointMatcher{}
 	}
-	return legacyEndpointMatcher{}
 }
 
 // legacyEndpointMatcher is the matching every API used before TT-18034: the
@@ -492,13 +515,13 @@ type legacyEndpointMatcher struct{}
 
 func (legacyEndpointMatcher) matchPath(r *http.Request, path string, api *APISpec) string {
 	if api.Proxy.ListenPath != "/" && !isJSONRPCVEMPath(r, path) {
-		return api.StripListenPath(path)
+		return api.stripListenPathFor(r, path)
 	}
 	return path
 }
 
-func (legacyEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
-	clean := api.StripListenPath(reqPath)
+func (legacyEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPath string, api *APISpec) bool {
+	clean := api.stripListenPathFor(r, reqPath)
 	noVersion := api.StripVersionPath(clean)
 	// match /users
 	if noVersion != clean && spec.spec.MatchString(noVersion) {
@@ -530,8 +553,8 @@ func (oasEndpointMatcher) matchPath(_ *http.Request, path string, _ *APISpec) st
 	return path
 }
 
-func (oasEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
-	clean := api.StripListenPath(reqPath)
+func (oasEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPath string, api *APISpec) bool {
+	clean := api.stripListenPathFor(r, reqPath)
 	noVersion := api.StripVersionPath(clean)
 	// match /users
 	if noVersion != clean && spec.spec.MatchString(noVersion) {
@@ -552,6 +575,55 @@ func (oasEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpe
 
 func (oasEndpointMatcher) grants(r *http.Request, spec *URLSpec, api *APISpec) bool {
 	return api.oasOperationMatches(r, spec)
+}
+
+// classicEndpointMatcher keeps legacyEndpointMatcher for Tyk Classic APIs,
+// except for allow list and ignoreAuthentication entries on APIs that strip the
+// listen path: those are matched only against the path proxied upstream, as
+// matching them against the full URL or a version-stripped form can approve
+// one endpoint and proxy another. Endpoint-level middleware, block list and
+// internal entries, VEM paths and APIs that do not strip the listen path keep
+// the legacy matching unchanged. For the latter, legacy matching also accepts
+// the path with the listen path stripped, which is not the path proxied
+// upstream.
+type classicEndpointMatcher struct{}
+
+func (classicEndpointMatcher) matchPath(r *http.Request, path string, api *APISpec) string {
+	return legacyEndpointMatcher{}.matchPath(r, path, api)
+}
+
+func (classicEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPath string, api *APISpec) bool {
+	if !grantsAccess(spec) || fullPathIsProxied(api) || agentprotocol.IsProtocolVEMPath(reqPath) {
+		return legacyEndpointMatcher{}.matchesPath(r, spec, reqPath, api)
+	}
+
+	// Match only the path proxied upstream. The full URL is not it, and
+	// neither is StripVersionPath(clean): VersionCheck has already removed a
+	// stripped URL version segment from the request path, and with header or
+	// query versioning there is none, so StripVersionPath would drop a
+	// segment that is still proxied (/admin/users would match /users).
+	return spec.spec.MatchString(api.stripListenPathFor(r, reqPath))
+}
+
+// grantsAccess reports whether a matched entry lets a request through the
+// allow list or past authentication.
+func grantsAccess(spec *URLSpec) bool {
+	return spec.Status == WhiteList || spec.Status == Ignored
+}
+
+func (classicEndpointMatcher) grants(*http.Request, *URLSpec, *APISpec) bool {
+	return true
+}
+
+// fullPathIsProxied reports whether the full request path, including the listen
+// path, is the path proxied upstream, i.e. a Tyk Classic API that does not strip
+// the listen path. Such APIs keep the legacy matching, which also accepts the
+// path with the listen path stripped: entries may be written either relative to
+// the listen path or with it, and the gateway cannot tell which. Tyk OAS
+// endpoint paths are relative to the listen path by definition, so this only
+// applies to Tyk Classic APIs.
+func fullPathIsProxied(api *APISpec) bool {
+	return !api.IsOAS && !api.Proxy.StripListenPath
 }
 
 // oasOperationMatches reports whether the request targets exactly the OAS
@@ -585,7 +657,7 @@ func (a *APISpec) oasOperationMatches(r *http.Request, spec *URLSpec) bool {
 
 	// Versioning has already removed a stripped version from the path, so
 	// StripVersionPath, which drops any first segment, is not applied here.
-	clean := a.stripBaseListenPath(r, a.StripListenPath(oasMatchPath(r.URL)))
+	clean := a.stripBaseListenPath(r, a.stripListenPathFor(r, oasMatchPath(r.URL)))
 	for _, candidate := range []string{a.stripURLVersionSegment(r, clean), clean} {
 		params, ok := spec.oasExact.matches(candidate)
 		if !ok {
@@ -604,9 +676,10 @@ func (a *APISpec) oasOperationMatches(r *http.Request, spec *URLSpec) bool {
 }
 
 // stripBaseListenPath makes the path of a child version relative to the
-// listen path of a base API that kept it in the path.
+// listen path of a base API that kept it in the path. A tool call into a
+// base API with a templated listen path has none to strip.
 func (a *APISpec) stripBaseListenPath(r *http.Request, path string) string {
-	if a.VersionDefinition.BaseID == "" {
+	if a.VersionDefinition.BaseID == "" || mcpToolCallKeepsListenPath(r, a.VersionDefinition.BaseID) {
 		return path
 	}
 

@@ -204,6 +204,7 @@ jobs:
         with:
           path: dist
           enforce: "false"
+          report-details: ${{ github.event.repository.private && 'true' || 'false' }}
       - name: Publish packages
         if: startsWith(github.ref, 'refs/tags/')
         timeout-minutes: 60
@@ -296,8 +297,6 @@ jobs:
           provenance: mode=max
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
-          cache-from: type=gha
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
           tags: ${{ steps.ci_metadata_ee.outputs.tags }}
           labels: ${{ steps.ci_metadata_ee.outputs.labels }}
           build-args: |
@@ -355,6 +354,7 @@ jobs:
         with:
           image: ${{ steps.ecr.outputs.registry }}/tyk-ee@${{ steps.ci_push_ee.outputs.digest }}
           enforce: "false"
+          report-details: ${{ github.event.repository.private && 'true' || 'false' }}
       - name: Docker metadata for ee tag push
         id: tag_metadata_ee
         if: startsWith(github.ref, 'refs/tags')
@@ -383,7 +383,6 @@ jobs:
           file: ci/Dockerfile.distroless
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           tags: ${{ steps.tag_metadata_ee.outputs.tags }}
           labels: ${{ steps.tag_metadata_ee.outputs.labels }}
@@ -461,8 +460,6 @@ jobs:
           provenance: mode=max
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
-          cache-from: type=gha
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
           tags: ${{ steps.ci_metadata_fips.outputs.tags }}
           labels: ${{ steps.ci_metadata_fips.outputs.labels }}
           build-args: |
@@ -520,6 +517,7 @@ jobs:
         with:
           image: ${{ steps.ecr.outputs.registry }}/tyk-fips@${{ steps.ci_push_fips.outputs.digest }}
           enforce: "false"
+          report-details: ${{ github.event.repository.private && 'true' || 'false' }}
       - name: Docker metadata for fips tag push
         id: tag_metadata_fips
         if: startsWith(github.ref, 'refs/tags')
@@ -547,7 +545,6 @@ jobs:
           file: ci/Dockerfile.distroless
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           tags: ${{ steps.tag_metadata_fips.outputs.tags }}
           labels: ${{ steps.tag_metadata_fips.outputs.labels }}
@@ -625,8 +622,6 @@ jobs:
           provenance: mode=max
           sbom: true
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
-          cache-from: type=gha
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
           tags: ${{ steps.ci_metadata_std.outputs.tags }}
           labels: ${{ steps.ci_metadata_std.outputs.labels }}
           build-args: |
@@ -682,6 +677,7 @@ jobs:
         with:
           image: ${{ steps.ecr.outputs.registry }}/tyk@${{ steps.ci_push_std.outputs.digest }}
           enforce: "false"
+          report-details: ${{ github.event.repository.private && 'true' || 'false' }}
       - name: Docker metadata for std tag push
         id: tag_metadata_std
         if: startsWith(github.ref, 'refs/tags')
@@ -710,7 +706,6 @@ jobs:
           file: ci/Dockerfile.distroless
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
           outputs: type=image,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
           tags: ${{ steps.tag_metadata_std.outputs.tags }}
           labels: ${{ steps.tag_metadata_std.outputs.labels }}
@@ -1175,8 +1170,6 @@ jobs:
           file: ci/Dockerfile.distroless
           platforms: ${{ steps.platform.outputs.platform }}
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           tags: ${{ steps.ecr.outputs.registry }}/tyk-analytics:tyk-${{ github.event.pull_request.number }}
           labels: |
             org.opencontainers.image.title=Tyk Dashboard (Custom Build for PR)

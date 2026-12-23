@@ -276,10 +276,6 @@ func TestOASIgnoreAuthentication_InvalidParameterWithValidateRequest(t *testing.
 	}...)
 }
 
-// TestClassicAllowList_ListenPathInEndpointPathUnchanged freezes the Classic
-// behaviour TT-18034 must not touch: an endpoint path that includes the listen
-// path still matches the full request URL, and the upstream receives the
-// stripped path.
 // TestOASBlockList_ListenPathPrefixOfEndpoints: a block entry keeps matching
 // the full URL, so the listen-path-only form stays blocked.
 // TestOASDenyingEntries_ListenPathPrefixOfEndpoints checks that block and
@@ -310,7 +306,27 @@ func TestOASDenyingEntries_ListenPathPrefixOfEndpoints(t *testing.T) {
 	}
 }
 
-func TestClassicAllowList_ListenPathInEndpointPathUnchanged(t *testing.T) {
+// TestClassicAllowList_ListenPathInEndpointPath covers a Classic endpoint path
+// that includes the listen path. By default it matches only the path proxied
+// upstream (TT-18822); allow_unsafe_listen_path_matching keeps the legacy
+// matching, where it also matches the full request URL and the upstream
+// receives the stripped path.
+func TestClassicAllowList_ListenPathInEndpointPath(t *testing.T) {
+	testCases := map[bool][]test.TestCase{
+		false: {
+			{Path: "/employees/static", Code: http.StatusForbidden},
+			{Path: "/employees/hello_world", Code: http.StatusForbidden},
+			{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
+			{Path: "/employees/foo/bar", Code: http.StatusForbidden},
+		},
+		true: {
+			{Path: "/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/static"`},
+			{Path: "/employees/hello_world", Code: http.StatusOK, BodyMatch: `"Url":"/hello_world"`},
+			{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
+			{Path: "/employees/foo/bar", Code: http.StatusOK, BodyMatch: `"Url":"/foo/bar"`},
+		},
+	}
+
 	for _, unsafe := range []bool{false, true} {
 		t.Run("allow_unsafe_listen_path_matching="+jsonMarshalString(unsafe), func(t *testing.T) {
 			ts := StartTest(func(globalConf *config.Config) {
@@ -331,12 +347,7 @@ func TestClassicAllowList_ListenPathInEndpointPathUnchanged(t *testing.T) {
 				})
 			})
 
-			_, _ = ts.Run(t, []test.TestCase{
-				{Path: "/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/static"`},
-				{Path: "/employees/hello_world", Code: http.StatusOK, BodyMatch: `"Url":"/hello_world"`},
-				{Path: "/employees/employees/static", Code: http.StatusOK, BodyMatch: `"Url":"/employees/static"`},
-				{Path: "/employees/foo/bar", Code: http.StatusOK, BodyMatch: `"Url":"/foo/bar"`},
-			}...)
+			_, _ = ts.Run(t, testCases[unsafe]...)
 		})
 	}
 }
@@ -515,7 +526,7 @@ func TestEndpointMatcher_SpecBuiltOutsideMakeSpecKeepsLegacyMatching(t *testing.
 	if _, ok := spec.matcher().(legacyEndpointMatcher); !ok {
 		t.Fatalf("matcher() = %T, want legacyEndpointMatcher", spec.matcher())
 	}
-	if !urlSpec.matchesPath("/repro/users", spec) {
+	if !urlSpec.matchesPath(nil, "/repro/users", spec) {
 		t.Fatal("legacy matching compares against the full URL")
 	}
 }
