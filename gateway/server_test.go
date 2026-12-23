@@ -2442,3 +2442,24 @@ func Test_GW_setupLogger(t *testing.T) {
 		assert.Len(t, gw.connectfulLogHooks(), 2, "Expected Graylog and Redis hooks")
 	})
 }
+
+// The startup warning about an unavailable script root must not name its host path.
+func TestNewGateway_UnavailableScriptRootWarning(t *testing.T) {
+	hook := log.GetTestHook(t)
+
+	NewGateway(config.Config{
+		EnableJSVM:     true,
+		MiddlewarePath: filepath.Join(t.TempDir(), "missing-root"),
+	}, context.Background())
+
+	var warned bool
+	for _, e := range hook.AllEntries() {
+		msg := e.Message
+		for _, field := range e.Data {
+			msg += " " + fmt.Sprint(field)
+		}
+		assert.NotContains(t, msg, "missing-root", "log entry leaks the script root")
+		warned = warned || strings.HasPrefix(e.Message, "Failed to initialize virtual endpoint script root")
+	}
+	assert.True(t, warned, "expected the startup warning")
+}

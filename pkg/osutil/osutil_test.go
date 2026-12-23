@@ -525,3 +525,55 @@ func TestRoot_Ensure_FallbackEscapeNamesWorkingDirFile(t *testing.T) {
 	assert.ErrorIs(t, err, osutil.ErrPathEscapesRoot)
 	assert.EqualError(t, err, "invalid path: '"+secret+"' attempts to escape root directory")
 }
+
+// Template lookups must give the same path or error as the resolver shipped before the fallback mode.
+func TestRoot_Ensure_FallbackMatchesShippedTemplateResolver(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	rootDir, cwd := filepath.Join(base, "templates"), filepath.Join(base, "cwd")
+	for _, dir := range []string{"templates/sub", "templates/dir", "cwd/outside", "cwd/dir", "other"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(base, dir), 0o755))
+	}
+	for _, file := range []string{"templates/in.tmpl", "templates/sub/x.tmpl", "templates/file", "other/y.tmpl", "cwd/outside/secret.tmpl", "cwd/in.tmpl"} {
+		require.NoError(t, os.WriteFile(filepath.Join(base, file), []byte("x"), 0o644))
+	}
+	require.NoError(t, os.Symlink(filepath.Join(base, "other", "y.tmpl"), filepath.Join(rootDir, "escape.tmpl")))
+	require.NoError(t, os.Symlink(filepath.Join(base, "other", "y.tmpl"), filepath.Join(cwd, "link.tmpl")))
+	require.NoError(t, os.Symlink(rootDir, filepath.Join(cwd, "templates")))
+	require.NoError(t, os.Symlink("loop", filepath.Join(rootDir, "loop")))
+	t.Chdir(cwd)
+
+	plain, err := osutil.NewRoot(rootDir)
+	require.NoError(t, err)
+	fallback, err := osutil.NewRoot(rootDir, osutil.WithWorkingDirFallback())
+	require.NoError(t, err)
+
+	isFile := func(path string) bool {
+		info, err := os.Stat(path)
+		return err == nil && !info.IsDir()
+	}
+	shipped := func(path string) (string, error) {
+		resolved, err := plain.Ensure(path)
+		if filepath.IsAbs(path) || (err == nil && isFile(resolved)) {
+			return resolved, err
+		}
+		if legacy, absErr := filepath.Abs(path); absErr == nil && isFile(legacy) {
+			return plain.Ensure(legacy)
+		}
+		return resolved, err
+	}
+
+	for _, path := range []string{
+		"in.tmpl", "sub/x.tmpl", "templates/in.tmpl", "templates/sub/x.tmpl", "missing.tmpl", "dir", "templates",
+		"../other/y.tmpl", "../../nowhere.tmpl", "../cwd/in.tmpl", "outside/secret.tmpl", "outside/missing.tmpl",
+		"link.tmpl", "escape.tmpl", "file/x.tmpl", "loop", "loop/x.tmpl", "",
+		filepath.Join(rootDir, "in.tmpl"), filepath.Join(base, "other", "y.tmpl"),
+	} {
+		want, wantErr := shipped(path)
+		got, gotErr := fallback.Ensure(path)
+
+		assert.Equal(t, want, got, "path %q", path)
+		assert.Equal(t, fmt.Sprint(wantErr), fmt.Sprint(gotErr), "path %q", path)
+	}
+}
