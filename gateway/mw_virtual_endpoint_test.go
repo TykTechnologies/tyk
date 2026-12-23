@@ -775,3 +775,32 @@ func TestPreLoadVirtualMetaCode_ScriptLogs(t *testing.T) {
 		}
 	}
 }
+
+// Inline code is logged as before; only file scripts have their path redacted.
+func TestVirtualEndpoint_RequestErrorLog(t *testing.T) {
+	for _, driver := range drivers {
+		t.Run(string(driver), func(t *testing.T) {
+			ts := StartTest(nil)
+			defer ts.Close()
+
+			ts.testPrepareVirtualEndpointWithDriver("abc", "GET", "/abc",
+				proxyOnErrorDisabled, keylessAuthEnabled, cacheDisabled, false, driver)
+
+			hook := log.GetTestHook(t)
+			_, _ = ts.Run(t, test.TestCase{Path: "/abc", Code: http.StatusInternalServerError})
+
+			var logged []*apidef.VirtualMeta
+			for _, e := range hook.AllEntries() {
+				if strings.Contains(e.Message, "Error during virtual endpoint execution") {
+					meta, ok := e.Data["vmeta"].(*apidef.VirtualMeta)
+					require.True(t, ok)
+					logged = append(logged, meta)
+				}
+			}
+
+			require.Len(t, logged, 1)
+			assert.Equal(t, apidef.UseBlob, logged[0].FunctionSourceType)
+			assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("abc")), logged[0].FunctionSourceURI)
+		})
+	}
+}

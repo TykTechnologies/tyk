@@ -342,9 +342,13 @@ func (d *VirtualEndpoint) ProcessRequest(w http.ResponseWriter, r *http.Request,
 
 	if _, err := d.ServeHTTPForCache(w, r, vmeta); err != nil {
 		message := "Error during virtual endpoint execution. Contact Administrator for more details."
-		logged := *vmeta
-		logged.FunctionSourceURI = ""
-		d.Logger().WithError(err).WithField("vmeta", &logged).Error(message)
+		logged := vmeta
+		if vmeta.FunctionSourceType == apidef.UseFile {
+			redacted := *vmeta
+			redacted.FunctionSourceURI = ""
+			logged = &redacted
+		}
+		d.Logger().WithError(err).WithField("vmeta", logged).Error(message)
 
 		if vmeta.ProxyOnError {
 			return nil, http.StatusOK
