@@ -29,6 +29,7 @@ import (
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/ctx"
+	"github.com/TykTechnologies/tyk/header"
 	"github.com/TykTechnologies/tyk/internal/cache"
 	"github.com/TykTechnologies/tyk/internal/crypto"
 	tykerrors "github.com/TykTechnologies/tyk/internal/errors"
@@ -1448,11 +1449,26 @@ func (k *JWTMiddleware) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 		errorDetails := strings.Split(err.Error(), ":")
 		if errorDetails[0] == UnexpectedSigningMethod {
 			ctx.SetErrorClassification(r, tykerrors.ClassifyJWTError(tykerrors.ErrTypeUnexpectedSigningMethod, k.Name()))
-			return k.prmError(w, r, errors.New(MsgKeyNotAuthorizedUnexpectedSigningMethod), http.StatusForbidden)
+			return k.invalidTokenError(w, r, errors.New(MsgKeyNotAuthorizedUnexpectedSigningMethod))
 		}
 	}
 	ctx.SetErrorClassification(r, tykerrors.ClassifyJWTError(tykerrors.ErrTypeTokenInvalid, k.Name()))
-	return k.prmError(w, r, errors.New("Key not authorized"), http.StatusForbidden)
+	return k.invalidTokenError(w, r, errors.New("Key not authorized"))
+}
+
+// invalidTokenError rejects a token that could not be parsed or verified.
+// On PRM-enabled APIs it returns 401 with an RFC 6750 §3.1 invalid_token
+// challenge, since MCP clients only re-authenticate on a 401. Other APIs
+// keep the long-standing 403.
+//
+//nolint:staticcheck // ST1008: middleware interface requires (error, int) return order
+func (k *JWTMiddleware) invalidTokenError(w http.ResponseWriter, r *http.Request, err error) (error, int) {
+	metadataURL := prmMetadataURL(r, k.Spec)
+	if metadataURL == "" {
+		return err, http.StatusForbidden
+	}
+	w.Header().Set(header.WWWAuthenticate, fmt.Sprintf(`Bearer realm="tyk", error="invalid_token", resource_metadata="%s"`, metadataURL))
+	return err, http.StatusUnauthorized
 }
 
 func ParseRSAPublicKey(data []byte) (interface{}, error) {
