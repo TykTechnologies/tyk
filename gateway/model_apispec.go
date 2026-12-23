@@ -464,9 +464,9 @@ func (classicEndpointMatcher) matchPath(r *http.Request, path string, api *APISp
 	return legacyEndpointMatcher{}.matchPath(r, path, api)
 }
 
-func (classicEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPath string, api *APISpec) bool {
+func (classicEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
 	if !grantsAccess(spec) || fullPathIsProxied(api) || agentprotocol.IsProtocolVEMPath(reqPath) {
-		return legacyEndpointMatcher{}.matchesPath(r, spec, reqPath, api)
+		return legacyEndpointMatcher{}.matchesPath(spec, reqPath, api)
 	}
 
 	// Match only the path proxied upstream. The full URL is not it, and
@@ -474,7 +474,7 @@ func (classicEndpointMatcher) matchesPath(r *http.Request, spec *URLSpec, reqPat
 	// stripped URL version segment from the request path, and with header or
 	// query versioning there is none, so StripVersionPath would drop a
 	// segment that is still proxied (/admin/users would match /users).
-	return spec.spec.MatchString(api.stripListenPathFor(r, reqPath))
+	return spec.spec.MatchString(api.StripListenPath(reqPath))
 }
 
 // grantsAccess reports whether a matched entry lets a request through the

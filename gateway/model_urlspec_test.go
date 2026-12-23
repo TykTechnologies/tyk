@@ -123,7 +123,7 @@ func TestURLSpec_matchesPath_ListenPathMatching(t *testing.T) {
 					want = *tc.classic
 				}
 
-				assert.Equal(t, want, urlSpec.matchesPath(nil, tc.reqPath, api))
+				assert.Equal(t, want, urlSpec.matchesPath(tc.reqPath, api))
 			})
 		}
 	}
@@ -145,8 +145,8 @@ func TestURLSpec_matchesPath_ListenPathNotStripped(t *testing.T) {
 	}
 
 	// Tyk Classic keeps the legacy matching, which includes the full request path.
-	assert.True(t, urlSpec.matchesPath(nil, "/employees/static", newAPI(false)))
+	assert.True(t, urlSpec.matchesPath("/employees/static", newAPI(false)))
 	// Tyk OAS endpoint paths are relative to the listen path.
-	assert.False(t, urlSpec.matchesPath(nil, "/employees/static", newAPI(true)))
-	assert.True(t, urlSpec.matchesPath(nil, "/employees/employees/static", newAPI(true)))
+	assert.False(t, urlSpec.matchesPath("/employees/static", newAPI(true)))
+	assert.True(t, urlSpec.matchesPath("/employees/employees/static", newAPI(true)))
 }
