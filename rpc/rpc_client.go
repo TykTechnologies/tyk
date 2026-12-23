@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,19 +19,22 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/TykTechnologies/gorpc"
-	"github.com/TykTechnologies/tyk-pump/serializer"
 
+	"github.com/TykTechnologies/tyk-pump/serializer"
 	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/uuid"
+	tyklog "github.com/TykTechnologies/tyk/log"
 )
 
 var (
 	GlobalRPCCallTimeout = 30 * time.Second
 	GlobalRPCPingTimeout = 60 * time.Second
 	Log                  = &logrus.Logger{}
+	logReducer           = newLogReducer()
 	Instrument           *health.Stream
 
 	clientSingleton     *gorpc.Client
+	reconnectSingleton  *reconnectBackOff
 	clientSingletonMu   sync.Mutex
 	funcClientSingleton *gorpc.DispatcherClient
 
@@ -90,7 +95,7 @@ func (r *rpcOpts) GetDNSCheckedAfterError() bool {
 	return false
 }
 
-func (r rpcOpts) ClientIsConnected() bool {
+func (r *rpcOpts) ClientIsConnected() bool {
 	if v := r.clientIsConnected.Load(); v != nil {
 		return v.(bool)
 	}
@@ -98,7 +103,7 @@ func (r rpcOpts) ClientIsConnected() bool {
 	return false
 }
 
-func (r rpcOpts) Config() Config {
+func (r *rpcOpts) Config() Config {
 	if v := r.config.Load(); v != nil {
 		return v.(Config)
 	}
@@ -185,6 +190,7 @@ func LoadCount() int {
 
 func Reset() {
 	StopDNSMonitor()
+	reconnectSingleton.stop()
 	clientSingleton.Stop()
 	clientSingleton = nil
 	funcClientSingleton = nil
@@ -309,9 +315,7 @@ func initializeClient() {
 		clientSingleton = gorpc.NewTCPClient(values.Config().ConnectionString)
 	}
 
-	if Log.Level != logrus.DebugLevel {
-		clientSingleton.LogError = gorpc.NilErrorLogger
-	}
+	clientSingleton.LogError = gorpcErrorLogger()
 
 	clientSingleton.OnConnect = onConnectFunc
 
@@ -320,12 +324,18 @@ func initializeClient() {
 		clientSingleton.Conns = 5
 	}
 
-	setupDialFunction(connID)
+	reconnectSingleton = newReconnectBackOff()
+	setupDialFunction(connID, reconnectSingleton)
 	clientSingleton.Start()
 }
 
-func setupDialFunction(connID string) {
+func setupDialFunction(connID string, reconnect *reconnectBackOff) {
 	clientSingleton.Dial = func(addr string) (conn net.Conn, err error) {
+		slot, err := reconnect.acquire()
+		if err != nil {
+			return nil, err
+		}
+
 		dialer := &net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -346,6 +356,7 @@ func setupDialFunction(connID string) {
 		}
 
 		if err != nil {
+			reconnect.release(slot)
 			EmitErrorEventKv(
 				ClientSingletonCall,
 				"dial",
@@ -362,7 +373,13 @@ func setupDialFunction(connID string) {
 		conn.Write([]byte{byte(len(connID))})
 		conn.Write([]byte(connID))
 
-		return conn, nil
+		if reconnect.isStopped() {
+			conn.Close()
+			reconnect.release(slot)
+			return nil, errReconnectStopped
+		}
+
+		return reconnect.track(conn, slot), nil
 	}
 }
 
@@ -570,25 +587,32 @@ func handleRPCError(err error, connectionString string) bool {
 	return false
 }
 
-var rpcConnectionsPool []net.Conn
+func gorpcErrorLogger() gorpc.LoggerFunc {
+	if Log.GetLevel() != logrus.DebugLevel {
+		return gorpc.NilErrorLogger
+	}
+	return logGorpcError
+}
+
+func newLogReducer() *tyklog.Reducer {
+	return tyklog.NewReducerFunc(func() logrus.FieldLogger { return Log })
+}
+
+// logGorpcError logs like gorpc's default log.Printf redirected to the stdlib entry, reduced per formatted message.
+func logGorpcError(format string, args ...interface{}) {
+	logReducer.WithField("prefix", "stdlib").Warn(strings.TrimRight(fmt.Sprintf(format, args...), "\n"))
+}
 
 func onConnectFunc(conn net.Conn) (net.Conn, string, error) {
 	values.clientIsConnected.Store(true)
 	remoteAddr := conn.RemoteAddr().String()
-	Log.WithField("remoteAddr", remoteAddr).Debug("connected to RPC server")
-	rpcConnectionsPool = append(rpcConnectionsPool, conn)
+	logReducer.WithField("remoteAddr", remoteAddr).Debug("connected to RPC server")
 	return conn, remoteAddr, nil
 }
 
+// Deprecated: CloseConnections is a no-op, connections are owned and closed by the gorpc client.
 func CloseConnections() {
-	for k, v := range rpcConnectionsPool {
-		err := v.Close()
-		if err != nil {
-			Log.WithError(err).Error("closing connection")
-		} else {
-			rpcConnectionsPool = append(rpcConnectionsPool[:k], rpcConnectionsPool[k+1:]...)
-		}
-	}
+	// Intentionally empty: kept for API compatibility.
 }
 
 func Disconnect() bool {
