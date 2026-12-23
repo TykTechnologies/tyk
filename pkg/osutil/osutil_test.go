@@ -295,3 +295,65 @@ func TestRoot_Ensure_WorkingDir(t *testing.T) {
 		})
 	}
 }
+
+func TestRoot_Ensure_UnusableCandidateDoesNotStopTheLookup(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	rootDir := filepath.Join(base, "root")
+	require.NoError(t, os.MkdirAll(filepath.Join(rootDir, "lib"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(rootDir, "locked"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "lib", "virt.js"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "locked", "virt.js"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "asset.js"), []byte("x"), 0o644))
+	// Files where a candidate expects a directory.
+	require.NoError(t, os.WriteFile(filepath.Join(base, "lib"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "root"), []byte("x"), 0o644))
+	require.NoError(t, os.Mkdir(filepath.Join(base, "locked"), 0o000))
+	t.Cleanup(func() { assert.NoError(t, os.Chmod(filepath.Join(base, "locked"), 0o755)) })
+	t.Chdir(base)
+
+	options := map[string]osutil.RootOption{
+		"fallback": osutil.WithWorkingDirFallback(),
+		"first":    osutil.WithWorkingDirFirst(),
+	}
+
+	for name, option := range options {
+		t.Run(name, func(t *testing.T) {
+			root, err := osutil.NewRoot(rootDir, option)
+			require.NoError(t, err)
+
+			t.Run("working directory has a file named like a folder", func(t *testing.T) {
+				got, err := root.Ensure("lib/virt.js")
+
+				assert.NoError(t, err)
+				assert.Equal(t, filepath.Join(rootDir, "lib", "virt.js"), got)
+			})
+
+			t.Run("working directory has an unreadable folder", func(t *testing.T) {
+				if os.Geteuid() == 0 {
+					t.Skip("root ignores directory permissions")
+				}
+
+				got, err := root.Ensure("locked/virt.js")
+
+				assert.NoError(t, err)
+				assert.Equal(t, filepath.Join(rootDir, "locked", "virt.js"), got)
+			})
+
+			t.Run("root has a file named like a folder", func(t *testing.T) {
+				got, err := root.Ensure("root/asset.js")
+
+				assert.NoError(t, err)
+				assert.Equal(t, filepath.Join(rootDir, "asset.js"), got)
+			})
+
+			t.Run("neither spelling is usable", func(t *testing.T) {
+				_, err := root.Ensure("root/missing.js")
+
+				assert.ErrorContains(t, err, "not a directory")
+				assert.NotErrorIs(t, err, osutil.ErrPathEscapesRoot)
+			})
+		})
+	}
+}

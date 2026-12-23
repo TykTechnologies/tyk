@@ -96,24 +96,24 @@ func (r *Root) Ensure(target string) (string, error) {
 	var fromWorkingDirEscape error
 	for _, candidate := range candidates {
 		resolved, err := r.ensure(candidate)
-		switch {
-		case errors.Is(err, ErrPathEscapesRoot):
-			if candidate == fromWorkingDir && exists(fromWorkingDir) {
-				fromWorkingDirEscape = err
-			}
-		case err != nil:
-			return "", err
-		case exists(resolved):
+		if err == nil && exists(resolved) {
 			return resolved, nil
+		}
+		if candidate == fromWorkingDir && errors.Is(err, ErrPathEscapesRoot) && exists(fromWorkingDir) {
+			fromWorkingDirEscape = err
 		}
 	}
 
+	// Neither file is usable: errors are reported for the root first.
+	resolved, err := r.ensure(target)
+	if err != nil {
+		return "", err
+	}
 	if fromWorkingDirEscape != nil {
 		return "", fromWorkingDirEscape
 	}
 
-	// Neither file exists: report it relative to the root.
-	return r.ensure(target)
+	return resolved, nil
 }
 
 func exists(path string) bool {
