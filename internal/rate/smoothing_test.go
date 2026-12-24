@@ -177,3 +177,64 @@ func TestSmoothing_Do(t *testing.T) {
 		})
 	}
 }
+
+func TestSmoothing_Current(t *testing.T) {
+	ctx := context.Background()
+	session := &apidef.RateLimitSmoothing{
+		Enabled:   true,
+		Threshold: 10,
+		Trigger:   0.5,
+		Step:      5,
+		Delay:     30,
+	}
+
+	t.Run("stored allowance", func(t *testing.T) {
+		stored := &Allowance{Delay: 30, Current: 25}
+		store := &mock.AllowanceStore{Allowance: stored}
+		d := &Smoothing{allowanceStore: store}
+
+		allowance, err := d.Current(ctx, session, "key")
+		assert.NoError(t, err)
+		assert.Equal(t, int64(25), allowance.Get())
+		assert.Same(t, stored, store.Allowance, "current must not write the allowance")
+	})
+
+	t.Run("no stored allowance: threshold, as Do would create", func(t *testing.T) {
+		store := &mock.AllowanceStore{Allowance: &Allowance{}}
+		d := &Smoothing{allowanceStore: store}
+
+		allowance, err := d.Current(ctx, session, "key")
+		assert.NoError(t, err)
+		assert.Equal(t, session.Threshold, allowance.Get())
+		assert.Equal(t, session.Delay, allowance.Delay)
+		assert.Zero(t, store.Allowance.Delay, "current must not write the allowance")
+
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+		created, err := d.Do(req, session, "key", 0, 100)
+		assert.NoError(t, err)
+		assert.Equal(t, created.Get(), allowance.Get(), "current matches the allowance Do creates")
+	})
+
+	t.Run("store error", func(t *testing.T) {
+		d := &Smoothing{allowanceStore: &mock.AllowanceStore{Err: errors.New("redis down")}}
+
+		allowance, err := d.Current(ctx, session, "key")
+		assert.EqualError(t, err, "smoothing: getting allowance: redis down")
+		assert.Nil(t, allowance)
+	})
+
+	t.Run("invalid session", func(t *testing.T) {
+		d := &Smoothing{allowanceStore: &mock.AllowanceStore{Allowance: &Allowance{Delay: 30, Current: 25}}}
+
+		for name, conf := range map[string]*apidef.RateLimitSmoothing{
+			"nil":      nil,
+			"disabled": {Enabled: false, Threshold: 10, Trigger: 0.5, Step: 5, Delay: 30},
+		} {
+			t.Run(name, func(t *testing.T) {
+				allowance, err := d.Current(ctx, conf, "key")
+				assert.EqualError(t, err, "smoothing invalid: rate limit smoothing disabled")
+				assert.Nil(t, allowance)
+			})
+		}
+	})
+}

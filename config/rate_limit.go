@@ -43,6 +43,22 @@ type RateLimit struct {
 	// This controls whether rate limit headers (X-RateLimit-Limit, X-RateLimit-Remaining, etc.)
 	// are populated from quota data or rate limit data. Valid values: "quotas", "rate_limits".
 	RateLimitResponseHeaders RateLimitSource `json:"rate_limit_response_headers"`
+
+	// DisableRateLimitSpikeArrest stops the Redis Rate Limiter from recording requests that it blocks.
+	// It applies to the Redis Rate Limiter, the Sentinel Rate Limiter and the Redis or Sentinel fallback of the
+	// distributed rate limiter, as they all use the Redis sliding log. The other rate limiters ignore it.
+	//
+	// By default (`false`) every request, blocked ones included, is recorded in the sliding log. A client that keeps
+	// retrying while it is rate limited moves `X-RateLimit-Reset` later with every HTTP 429, and is let through again
+	// only after it stops sending requests for a whole rate limit period ("spike arrest").
+	//
+	// Set to `true` to record only the requests that are let through. HTTP 429 responses then do not count towards
+	// the rate limit: `X-RateLimit-Reset` stays at the time the oldest allowed request leaves the window, and requests
+	// are let through again from that moment even if the client kept retrying. With the Sentinel Rate Limiter the
+	// sentinel key then expires at that moment too, instead of after a whole rate limit period.
+	//
+	// Set the same value on every Gateway that shares the Redis rate limiter storage.
+	DisableRateLimitSpikeArrest bool `json:"disable_rate_limit_spike_arrest"`
 }
 
 type RateLimitSource string
@@ -67,6 +83,11 @@ func (r *RateLimit) String() string {
 	// do not support smoothing. Smoothing is applied for RRL/Sentinel.
 	if r.EnableRateLimitSmoothing {
 		info = info + ", with smoothing"
+	}
+
+	// Spike arrest is a property of the sliding log, used by every rate limiter below.
+	if r.DisableRateLimitSpikeArrest {
+		info = info + ", without spike arrest"
 	}
 
 	if r.EnableRedisRollingLimiter {
