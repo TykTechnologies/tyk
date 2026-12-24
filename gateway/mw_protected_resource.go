@@ -173,7 +173,7 @@ func (m *PRMMiddleware) serveMirroredPRM(w http.ResponseWriter, r *http.Request)
 // auto-derived from the API's upstream URL via the path-suffix variant
 // (RFC 9728 §3.1).
 func (gw *Gateway) upstreamPRMDoc(ctx context.Context, spec *APISpec) (*mcp.PRMDocument, error) {
-	if spec.GetPRMConfig() == nil {
+	if !spec.IsPRMEnabled() {
 		return nil, fmt.Errorf("API %q has no PRM config", spec.APIID)
 	}
 	upstreamPRMURL, err := mcp.DeriveUpstreamPRMURL(spec.Proxy.TargetURL)
@@ -218,6 +218,16 @@ func prmWellKnownPath(spec *APISpec, prm *oas.ProtectedResourceMetadata) string 
 // API's listen path.
 func oauth2PRMWellKnownPath(spec *APISpec, prm *oas.OAuth2PRM) string {
 	return path.Join(spec.Proxy.ListenPath, prm.GetWellKnownPath())
+}
+
+// prmIsMirrored reports whether the PRM document this API publishes is the
+// upstream's. The oauth2.protectedResourceMetadata location wins when
+// configured, otherwise the deprecated top-level block.
+func prmIsMirrored(spec *APISpec) bool {
+	if _, prm := spec.GetOAuth2PRMConfig(); prm != nil {
+		return prm.IsMirrorMode(spec.IsMCPManaged())
+	}
+	return spec.GetPRMConfig().IsMirrorMode(spec.IsMCPManaged())
 }
 
 // prmDocumentPath returns the path of the PRM document this API publishes,
