@@ -344,6 +344,12 @@ type AnalyticsConfigConfig struct {
 
 	// Determines the serialization engine for analytics. Available options: msgpack, and protobuf. By default, msgpack.
 	SerializerType string `json:"serializer_type"`
+
+	// Set this to `true` to add the OpenTelemetry trace ID to each analytics record as a `trace-id-<id>` tag, so that you can match a traffic log to its trace.
+	// This has an effect only when OpenTelemetry tracing is enabled. The default is `false`.
+	//
+	// The trace ID is normally different for every request. If you store aggregated analytics, add `trace-id-` to `ignore_tag_prefix_list` in the aggregate or hybrid pump, otherwise every request adds a new tag to the aggregate data.
+	EnableTraceIDTag bool `json:"enable_trace_id_tag"`
 }
 
 // AccessLogsConfig defines the type of transactions logs printed to stdout.

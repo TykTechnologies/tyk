@@ -190,8 +190,12 @@ func recordMCPDetails(rec *analytics.AnalyticsRecord, r *http.Request) {
 
 const traceTagPrefix = "trace-id-"
 
+// addTraceIDTag tags the analytics record with the request's trace ID. It is
+// opt-in: the ID is unique per request, so as a tag it makes aggregated
+// analytics grow with every request.
 func (s *SuccessHandler) addTraceIDTag(reqCtx context.Context, tags []string) []string {
-	if !s.Gw.GetConfig().OpenTelemetry.TracesEnabled() {
+	conf := s.Gw.GetConfig()
+	if !conf.AnalyticsConfig.EnableTraceIDTag || !conf.OpenTelemetry.TracesEnabled() {
 		return tags
 	}
 	if id := otel.ExtractTraceID(reqCtx); id != "" {

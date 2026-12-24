@@ -308,24 +308,34 @@ func TestSuccessHandler_addTraceIDTag(t *testing.T) {
 
 	tests := map[string]struct {
 		enableOTel bool
+		enableTag  bool
 		ctx        context.Context
 		in         []string
 		want       []string
 	}{
+		"otel_enabled_tag_not_enabled_noop": {
+			enableOTel: true,
+			ctx:        makeCtxWithTrace("0123456789abcdef0123456789abcdef"),
+			in:         []string{"a", "b"},
+			want:       []string{"a", "b"},
+		},
 		"enabled_with_trace_appends": {
 			enableOTel: true,
+			enableTag:  true,
 			ctx:        makeCtxWithTrace("0123456789abcdef0123456789abcdef"),
 			in:         []string{"a", "b"},
 			want:       []string{"a", "b", traceTagPrefix + "0123456789abcdef0123456789abcdef"},
 		},
 		"enabled_without_trace_noop": {
 			enableOTel: true,
+			enableTag:  true,
 			ctx:        context.Background(),
 			in:         []string{"x"},
 			want:       []string{"x"},
 		},
-		"disabled_with_trace_noop": {
+		"otel_disabled_with_trace_noop": {
 			enableOTel: false,
+			enableTag:  true,
 			ctx:        makeCtxWithTrace("ffffffffffffffffffffffffffffffff"),
 			in:         []string{},
 			want:       []string{},
@@ -336,6 +346,7 @@ func TestSuccessHandler_addTraceIDTag(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := ts.Gw.GetConfig()
 			cfg.OpenTelemetry.Enabled = tc.enableOTel
+			cfg.AnalyticsConfig.EnableTraceIDTag = tc.enableTag
 			ts.Gw.SetConfig(cfg)
 
 			tags := make([]string, 0, len(tc.in))
@@ -350,6 +361,62 @@ func TestSuccessHandler_addTraceIDTag(t *testing.T) {
 
 			if diff := cmp.Diff(tags, want); diff != "" {
 				t.Fatalf("tags mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+// The trace ID tag is unique per request, so it must stay out of the stored
+// record unless it is asked for, even when tracing is enabled.
+func TestAnalyticsRecord_TraceIDTagIsOptIn(t *testing.T) {
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+
+	for name, enableTag := range map[string]bool{"default": false, "enabled": true} {
+		t.Run(name, func(t *testing.T) {
+			ts := StartTest(func(globalConf *config.Config) {
+				globalConf.OpenTelemetry.Enabled = true
+				globalConf.OpenTelemetry.Exporter = "http"
+				globalConf.OpenTelemetry.Endpoint = collector.URL
+				globalConf.OpenTelemetry.SpanProcessorType = "simple"
+				if enableTag {
+					globalConf.AnalyticsConfig.EnableTraceIDTag = true
+				}
+			}, TestConfig{Delay: 20 * time.Millisecond})
+			defer ts.Close()
+
+			ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+				spec.UseKeylessAccess = true
+				spec.Proxy.ListenPath = "/"
+			})
+
+			key := analyticsKeyName + ts.Gw.Analytics.analyticsSerializer.GetSuffix()
+			ts.Gw.Analytics.Store.GetAndDeleteSet(key)
+
+			resp, err := ts.Run(t, test.TestCase{Path: "/", Code: http.StatusOK})
+			assert.NoError(t, err)
+			traceID := resp.Header.Get("X-Tyk-Trace-Id")
+			assert.NotEmpty(t, traceID, "the response header does not depend on the tag setting")
+
+			ts.Gw.Analytics.Flush()
+			results := ts.Gw.Analytics.Store.GetAndDeleteSet(key)
+			if !assert.Len(t, results, 1) {
+				return
+			}
+
+			raw, ok := results[0].(string)
+			assert.True(t, ok)
+			var record analytics.AnalyticsRecord
+			assert.NoError(t, ts.Gw.Analytics.analyticsSerializer.Decode([]byte(raw), &record))
+
+			if enableTag {
+				assert.Contains(t, record.Tags, traceTagPrefix+traceID)
+				return
+			}
+			for _, tag := range record.Tags {
+				assert.NotContains(t, tag, traceTagPrefix)
 			}
 		})
 	}
