@@ -633,6 +633,9 @@
         },
         "serializer_type": {
           "type": "string"
+        },
+        "enable_trace_id_tag": {
+          "type": "boolean"
         }
       }
     },
