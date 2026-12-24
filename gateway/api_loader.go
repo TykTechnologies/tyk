@@ -1116,12 +1116,15 @@ func (gw *Gateway) registerMCPPRMSuffixRoutes(spec *APISpec, router *mux.Router)
 	if spec == nil || !spec.IsMCPManaged() {
 		return
 	}
-	prm := spec.GetPRMConfig()
-	if prm == nil {
+	if !spec.IsPRMEnabled() {
 		return
 	}
+	// The authorization-server routes belong to mirror mode. GetPRMConfig also
+	// defaults to mirror mode when only a static oauth2 block is set, so those
+	// APIs already publish the routes and keep them.
+	publishASRoutes := prmIsMirrored(spec) || spec.GetPRMConfig().IsMirrorMode(spec.IsMCPManaged())
 	brokerEnabled := spec.MCP != nil && spec.MCP.OAuthBroker != nil && spec.MCP.OAuthBroker.Enabled
-	if brokerEnabled && prm.IsMirrorMode(spec.IsMCPManaged()) {
+	if brokerEnabled && publishASRoutes {
 		gw.registerMCPASBrokerRoutes(spec, router)
 	}
 
@@ -1145,7 +1148,7 @@ func (gw *Gateway) registerMCPPRMSuffixRoutes(spec *APISpec, router *mux.Router)
 	// request with `invalid_target` because mcp-remote sends the
 	// gateway URL as the resource (per the mirrored PRM doc) but the
 	// upstream AS only knows the upstream URL.
-	if prm.IsMirrorMode(spec.IsMCPManaged()) && !brokerEnabled {
+	if publishASRoutes && !brokerEnabled {
 		gw.registerMCPASProxyRoutes(spec, router)
 	}
 }
@@ -1194,22 +1197,30 @@ func (gw *Gateway) registerMCPASProxyRoutes(spec *APISpec, router *mux.Router) {
 
 // mcpPRMSuffixHandler returns the http.HandlerFunc that serves the PRM
 // document at the gateway-root well-known URL. It dispatches into the
-// PRMMiddleware logic so static and mirror modes share a code path.
+// PRMMiddleware logic so static and mirror modes share a code path. As in
+// PRMMiddleware, the oauth2 block wins over the deprecated top-level one.
 func (gw *Gateway) mcpPRMSuffixHandler(spec *APISpec) http.HandlerFunc {
 	mw := &PRMMiddleware{BaseMiddleware: &BaseMiddleware{Spec: spec, Gw: gw}}
+	mirrored := prmIsMirrored(spec)
+	oauth2Name, oauth2PRM := spec.GetOAuth2PRMConfig()
 	prm := spec.GetPRMConfig()
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Reuse the mirror serving path directly. For static-mode APIs we
 		// fall back to assembling from the configured fields.
-		if prm == nil {
-			http.NotFound(w, r)
-			return
-		}
-		if prm.IsMirrorMode(spec.IsMCPManaged()) {
+		if mirrored {
 			if err := mw.serveMirroredPRM(w, r); err != nil {
 				log.WithError(err).Warn("PRM mirror failed at suffix route")
 				http.Error(w, "upstream PRM unavailable", http.StatusBadGateway)
 			}
+			return
+		}
+		if oauth2PRM != nil {
+			//nolint:errcheck // the static document is always written, and there is no chain to stop
+			_, _ = mw.serveOAuth2PRM(w, r, oauth2Name, oauth2PRM)
+			return
+		}
+		if prm == nil {
+			http.NotFound(w, r)
 			return
 		}
 		// Static mode at the suffix route: assemble inline. (We don't go

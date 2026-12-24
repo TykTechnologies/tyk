@@ -1,13 +1,18 @@
 package gateway
 
 import (
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/header"
 	"github.com/TykTechnologies/tyk/test"
@@ -318,4 +323,120 @@ func TestOAuth2PRM_ResourceMetadataOnChallenge(t *testing.T) {
 			},
 		})
 	})
+}
+
+// TestOAuth2PRM_SuffixRoute covers the RFC 9728 address MCP clients request,
+// /.well-known/oauth-protected-resource/<listen path>, for PRM configured under
+// the oauth2 scheme. It must serve what the in-listen-path address serves.
+func TestOAuth2PRM_SuffixRoute(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(header.ContentType, header.ApplicationJSON)
+		_, err := io.WriteString(w, `{"resource":"https://upstream.example/mcp","authorization_servers":["https://upstream-as.example"]}`)
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(upstream.Close)
+
+	ts := StartTest(nil)
+	t.Cleanup(ts.Close)
+
+	static := &oas.OAuth2PRM{
+		Enabled:              true,
+		Resource:             "https://new.example.com/",
+		AuthorizationServers: []string{"https://new-as.example.com/"},
+	}
+	mirror := &oas.OAuth2PRM{Enabled: true}
+
+	cases := []struct {
+		name         string
+		prm          *oas.OAuth2PRM
+		legacy       *oas.ProtectedResourceMetadata
+		wantResource string
+		wantAS       string
+	}{
+		{
+			name:         "static block",
+			prm:          static,
+			wantResource: "https://new.example.com/",
+			wantAS:       "https://new-as.example.com/",
+		},
+		{
+			name: "static block wins over the deprecated one",
+			prm:  static,
+			legacy: &oas.ProtectedResourceMetadata{
+				Enabled:              true,
+				Resource:             "https://old.example.com/",
+				AuthorizationServers: []string{"https://old-as.example.com/"},
+			},
+			wantResource: "https://new.example.com/",
+			wantAS:       "https://new-as.example.com/",
+		},
+		{
+			name:         "static block with the deprecated one disabled",
+			prm:          static,
+			legacy:       &oas.ProtectedResourceMetadata{Enabled: false},
+			wantResource: "https://new.example.com/",
+			wantAS:       "https://new-as.example.com/",
+		},
+		{
+			name:         "mirror block with the deprecated one disabled",
+			prm:          mirror,
+			legacy:       &oas.ProtectedResourceMetadata{Enabled: false},
+			wantResource: ts.URL + "/prm-suffix/",
+			wantAS:       ts.URL + "/__tyk-as/prm-suffix",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := newOAuth2PRMOAS("/prm-suffix/", tc.prm, nil)
+			//nolint:staticcheck // intentional: the deprecated block must not win here.
+			doc.GetTykExtension().Server.Authentication.ProtectedResourceMetadata = tc.legacy
+			ts.Gw.BuildAndLoadAPI(func(spec *APISpec) {
+				spec.APIID = "prm-suffix"
+				spec.UseKeylessAccess = true
+				spec.MarkAsMCP()
+				spec.Proxy.ListenPath = "/prm-suffix/"
+				spec.Proxy.TargetURL = upstream.URL
+				spec.IsOAS = true
+				spec.OAS = doc
+			})
+
+			inListenPath := callPRMTest(t, ts, http.MethodGet, "/prm-suffix"+prmWellKnown, nil)
+			require.Equal(t, http.StatusOK, inListenPath.status, inListenPath.body)
+
+			for _, path := range []string{prmWellKnown + "/prm-suffix", prmWellKnown + "/prm-suffix/"} {
+				res := callPRMTest(t, ts, http.MethodGet, path, nil)
+				require.Equal(t, http.StatusOK, res.status, res.body)
+				assert.Contains(t, res.body, `"resource":"`+tc.wantResource+`"`)
+				assert.Contains(t, res.body, `"authorization_servers":["`+tc.wantAS+`"]`)
+				assert.JSONEq(t, inListenPath.body, res.body)
+			}
+		})
+	}
+}
+
+// TestOAuth2PRM_StaticBlockKeepsASRoutes pins that MCP APIs with a static
+// oauth2 block keep the authorization-server routes they already publish.
+func TestOAuth2PRM_StaticBlockKeepsASRoutes(t *testing.T) {
+	ts := StartTest(nil)
+	t.Cleanup(ts.Close)
+
+	for name, broker := range map[string]*apidef.MCPOAuthBrokerConfig{
+		"proxy":  nil,
+		"broker": {Enabled: true, PublicOrigin: "https://gw.example.com", PublicResource: "https://gw.example.com/mcp/"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := &APISpec{APIDefinition: &apidef.APIDefinition{IsOAS: true, APIID: "keep-as"}}
+			spec.MarkAsMCP()
+			spec.Proxy.ListenPath = "/mcp/"
+			spec.OAS = newOAuth2PRMOAS("/mcp/", staticOAuth2PRM(), nil)
+			spec.MCP = &apidef.MCPConfig{OAuthBroker: broker}
+
+			router := mux.NewRouter()
+			ts.Gw.registerMCPPRMSuffixRoutes(spec, router)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, mcpASProxyPathPrefix+"keep-as/token", nil)
+			assert.True(t, router.Match(req, &mux.RouteMatch{}))
+		})
+	}
 }
