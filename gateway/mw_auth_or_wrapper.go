@@ -8,6 +8,7 @@ import (
 	"github.com/TykTechnologies/tyk/apidef"
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/coprocess"
+	"github.com/TykTechnologies/tyk/header"
 )
 
 // OpenAPI security scheme constants
@@ -65,6 +66,8 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 
 	var lastError error
 	var lastCode int
+	var lastHeaders http.Header
+	var lastWWWAuthenticate []string
 
 	for groupIdx, requirement := range a.Spec.SecurityRequirements {
 		a.Logger().Debugf("OR wrapper: trying security requirement group %d/%d: %v", groupIdx+1, len(a.Spec.SecurityRequirements), requirement)
@@ -72,6 +75,7 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 		groupSuccess := true
 		var groupError error
 		var groupCode int
+		var groupHeaders http.Header
 		var lastSuccessfulClone *http.Request
 
 		for _, schemeName := range requirement {
@@ -81,6 +85,7 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 				groupSuccess = false
 				groupError = fmt.Errorf("security scheme %s is not configured", schemeName)
 				groupCode = http.StatusInternalServerError
+				groupHeaders = nil
 				break
 			}
 
@@ -95,6 +100,7 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 				groupSuccess = false
 				groupError = err
 				groupCode = code
+				groupHeaders = recorder.Header()
 				break
 			}
 			a.Logger().Debugf("OR wrapper: auth method %s succeeded", mw.Name())
@@ -128,9 +134,33 @@ func (a *AuthORWrapper) ProcessRequest(w http.ResponseWriter, r *http.Request, _
 
 		lastError = groupError
 		lastCode = groupCode
+		lastHeaders = groupHeaders
+		if groupCode == http.StatusUnauthorized {
+			if vals := groupHeaders.Values(header.WWWAuthenticate); len(vals) > 0 {
+				lastWWWAuthenticate = append([]string(nil), vals...)
+			}
+		}
+	}
+
+	// Propagate response headers (e.g. WWW-Authenticate with RFC 9728 resource_metadata)
+	// from the failing scheme that produces the returned error and status code, without
+	// leaking unrelated headers from other failed schemes.
+	copyResponseHeaders(w.Header(), lastHeaders)
+	if lastCode == http.StatusUnauthorized && len(w.Header().Values(header.WWWAuthenticate)) == 0 && len(lastWWWAuthenticate) > 0 {
+		for _, v := range lastWWWAuthenticate {
+			w.Header().Add(header.WWWAuthenticate, v)
+		}
 	}
 
 	return lastError, lastCode
+}
+
+func copyResponseHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
 }
 
 func (a *AuthORWrapper) getMiddlewareForScheme(schemeName string) TykMiddleware {
