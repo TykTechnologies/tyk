@@ -71,6 +71,27 @@ func TestParseServerUrl(t *testing.T) {
 					},
 				},
 			}},
+			{"supports regex quantifiers", "https://{code:[a-z]{2,4}}.example.com/{ver:v[0-9]{1,2}}", &oasutil.ServerUrl{
+				Url:           "https://{code:[a-z]{2,4}}.example.com/{ver:v[0-9]{1,2}}",
+				UrlNormalized: "https://{code}.example.com/{ver}",
+				Variables: map[string]*openapi3.ServerVariable{
+					"code": {
+						Default: oasutil.DefaultServerUrlPrefix + "1",
+					},
+					"ver": {
+						Default: oasutil.DefaultServerUrlPrefix + "2",
+					},
+				},
+			}},
+			{"supports closing brace inside character class and escaped brace", "https://{tok:[a-z}]+\\}}.example.com", &oasutil.ServerUrl{
+				Url:           "https://{tok:[a-z}]+\\}}.example.com",
+				UrlNormalized: "https://{tok}.example.com",
+				Variables: map[string]*openapi3.ServerVariable{
+					"tok": {
+						Default: oasutil.DefaultServerUrlPrefix + "1",
+					},
+				},
+			}},
 		} {
 			t.Run(tCase.name, func(t *testing.T) {
 				res, err := oasutil.ParseServerUrl(tCase.input)
@@ -93,6 +114,7 @@ func TestParseServerUrl(t *testing.T) {
 			{"empty variable name", "example{}.com", oasutil.ErrEmptyVariableName},
 			{"empty variable name 2", "example{:[a-z]+}.com", oasutil.ErrEmptyVariableName},
 			{"no closed brace", "{example.com", oasutil.ErrParse},
+			{"unclosed brace after quantifier", "https://{code:[a-z]{2,4}.example.com", oasutil.ErrParse},
 			{"server variable collision", "{version:[a-z]+}.example.com/{version:[0-9]+}", oasutil.ErrVariableCollision},
 			{"double open", "{{subdomain}.example.com", oasutil.ErrInvalidVariableName},
 			{"invalid pattern", "{subdomain:[a-z]++}.example.com", oasutil.ErrInvalidPattern},

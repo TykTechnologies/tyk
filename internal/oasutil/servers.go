@@ -130,11 +130,49 @@ func (p *serverUrlParser) extractValueBetweenBraces() (serverVariable, error) {
 
 	p.pos++
 	start := p.pos
+	inPattern := false
+	inClass := false
+	escaped := false
+	braceDepth := 0
 
 	for p.pos < len(p.url) {
 		ch := p.url[p.pos]
 
+		if inPattern {
+			switch {
+			case escaped:
+				escaped = false
+				p.pos++
+				continue
+			case ch == '\\':
+				escaped = true
+				p.pos++
+				continue
+			case inClass:
+				if ch == ']' {
+					inClass = false
+				}
+				p.pos++
+				continue
+			case ch == '[':
+				inClass = true
+				p.pos++
+				continue
+			case ch == openCurlyBrace:
+				braceDepth++
+				p.pos++
+				continue
+			case ch == closeCurlyBrace && braceDepth > 0:
+				braceDepth--
+				p.pos++
+				continue
+			}
+		}
+
 		switch {
+		case ch == ':' && !inPattern:
+			inPattern = true
+			p.pos++
 		case ch == closeCurlyBrace && p.pos == start:
 			return serverVariable{}, ErrEmptyVariableName
 		case ch == closeCurlyBrace:
