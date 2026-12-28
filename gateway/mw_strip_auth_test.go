@@ -85,6 +85,13 @@ func TestStripAuth_stripFromHeaders(t *testing.T) {
 		stripFromCookieTest(t, req, key, sa, "Dummy=DUMMY;Authorization=AUTHORIZATION", "Dummy=DUMMY")
 		stripFromCookieTest(t, req, key, sa, "Dummy=DUMMY;Authorization=AUTHORIZATION;Dummy2=DUMMY2", "Dummy=DUMMY;Dummy2=DUMMY2")
 
+		// Regression: only an exact cookie-name match may be stripped. A decoy
+		// cookie whose name merely starts with the configured name must not be
+		// stripped in place of the real one (that would leave the credential to
+		// leak upstream), and an unrelated cookie sharing the prefix must be kept.
+		stripFromCookieTest(t, req, key, sa, "AuthorizationFake=DECOY;Authorization=AUTHORIZATION", "AuthorizationFake=DECOY")
+		stripFromCookieTest(t, req, key, sa, "AuthorizationHint=keep", "AuthorizationHint=keep")
+
 		key = "NonDefaultName"
 		sa.Spec.AuthConfigs = map[string]apidef.AuthConfig{
 			apidef.AuthTokenType: {CookieName: key},
