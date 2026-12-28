@@ -711,16 +711,22 @@ func checkTriggerOptions(r *http.Request, options apidef.RoutingTriggerOptions, 
 func checkHeaderTrigger(r *http.Request, options map[string]apidef.StringRegexMap, any bool, triggernum int) bool {
 	contextData := ctxGetData(r)
 	fCount := 0
+	matchedOptions := 0
 	for mh, mr := range options {
 		mhCN := textproto.CanonicalMIMEHeaderKey(mh)
 		vals, ok := r.Header[mhCN]
 		if ok {
+			optionMatched := false
 			for i, v := range vals {
 				matched, match := mr.FindStringSubmatch(v)
 				if matched {
 					addMatchToContextData(contextData, match, triggernum, mhCN, i)
 					fCount++
+					optionMatched = true
 				}
+			}
+			if optionMatched {
+				matchedOptions++
 			}
 		}
 	}
@@ -731,7 +737,11 @@ func checkHeaderTrigger(r *http.Request, options map[string]apidef.StringRegexMa
 			return true
 		}
 
-		return len(options) <= fCount
+		// apidef.All requires every configured option to match. Count distinct
+		// matched options, not matching values: a single header with several
+		// values must not satisfy the threshold on its own while other options
+		// never matched.
+		return matchedOptions == len(options)
 	}
 
 	return false
@@ -740,16 +750,22 @@ func checkHeaderTrigger(r *http.Request, options map[string]apidef.StringRegexMa
 func checkQueryString(r *http.Request, options map[string]apidef.StringRegexMap, any bool, triggernum int) bool {
 	contextData := ctxGetData(r)
 	fCount := 0
+	matchedOptions := 0
 	for mv, mr := range options {
 		qvals := r.URL.Query()
 		vals, ok := qvals[mv]
 		if ok {
+			optionMatched := false
 			for i, v := range vals {
 				matched, match := mr.FindStringSubmatch(v)
 				if matched {
 					addMatchToContextData(contextData, match, triggernum, mv, i)
 					fCount++
+					optionMatched = true
 				}
+			}
+			if optionMatched {
+				matchedOptions++
 			}
 		}
 	}
@@ -760,7 +776,11 @@ func checkQueryString(r *http.Request, options map[string]apidef.StringRegexMap,
 			return true
 		}
 
-		return len(options) <= fCount
+		// apidef.All requires every configured option to match. Count distinct
+		// matched options, not matching values: a single query parameter with
+		// several values must not satisfy the threshold on its own while other
+		// options never matched.
+		return matchedOptions == len(options)
 	}
 
 	return false
@@ -769,15 +789,21 @@ func checkQueryString(r *http.Request, options map[string]apidef.StringRegexMap,
 func checkPathParts(r *http.Request, options map[string]apidef.StringRegexMap, any bool, triggernum int) bool {
 	contextData := ctxGetData(r)
 	fCount := 0
+	matchedOptions := 0
 	for mv, mr := range options {
 		pathParts := strings.Split(r.URL.Path, "/")
 
+		optionMatched := false
 		for _, part := range pathParts {
 			matched, match := mr.FindStringSubmatch(part)
 			if matched {
 				addMatchToContextData(contextData, match, triggernum, mv, fCount)
 				fCount++
+				optionMatched = true
 			}
+		}
+		if optionMatched {
+			matchedOptions++
 		}
 	}
 
@@ -787,7 +813,11 @@ func checkPathParts(r *http.Request, options map[string]apidef.StringRegexMap, a
 			return true
 		}
 
-		return len(options) <= fCount
+		// apidef.All requires every configured option to match. Count distinct
+		// matched options, not matching path segments: a single option matching
+		// several segments must not satisfy the threshold on its own while other
+		// options never matched.
+		return matchedOptions == len(options)
 	}
 
 	return false
