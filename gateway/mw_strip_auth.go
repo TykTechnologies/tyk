@@ -86,14 +86,26 @@ func (sa *StripAuth) stripFromHeaders(r *http.Request, config *apidef.AuthConfig
 	}
 
 	cookieValue := r.Header.Get("Cookie")
+	if cookieValue == "" {
+		return
+	}
 
 	cookies := strings.Split(cookieValue, ";")
-	for i, c := range cookies {
-		if strings.HasPrefix(strings.TrimSpace(c), cookieName) {
-			cookies = append(cookies[:i], cookies[i+1:]...)
-			cookieValue = strings.Join(cookies, ";")
-			r.Header.Set("Cookie", cookieValue)
-			break
+	filtered := make([]string, 0, len(cookies))
+	for _, c := range cookies {
+		// Match the exact cookie name, not a prefix. A prefix match meant a
+		// decoy cookie whose name merely starts with cookieName (e.g.
+		// "AuthorizationFake" vs "Authorization") could be stripped instead
+		// of the real one, leaving the credential to leak upstream, and an
+		// unrelated cookie sharing the prefix could be stripped by mistake.
+		name, _, _ := strings.Cut(strings.TrimSpace(c), "=")
+		if name == cookieName {
+			continue
 		}
+		filtered = append(filtered, c)
+	}
+
+	if len(filtered) != len(cookies) {
+		r.Header.Set("Cookie", strings.Join(filtered, ";"))
 	}
 }
