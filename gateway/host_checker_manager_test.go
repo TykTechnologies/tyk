@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 
 	"github.com/TykTechnologies/tyk/apidef"
@@ -32,6 +34,36 @@ func TestHostCheckerManagerInit(t *testing.T) {
 	if hc.resetsInitiated == nil {
 		t.Error("HostCheckerManager should initialize resetsInitiated on Init")
 	}
+}
+
+// TestHostCheckerManager_resetsInitiatedConcurrentAccess is a regression test
+// for a data race on the resetsInitiated map. OnHostDown runs in its own
+// goroutine per failed host (see HostUptimeChecker), and schedules a delayed
+// reset goroutine, so the map is read, written and deleted concurrently. This
+// hammers the guarded accessors from many goroutines on overlapping API IDs;
+// run with -race it fails if the guarding mutex is removed.
+func TestHostCheckerManager_resetsInitiatedConcurrentAccess(t *testing.T) {
+	hc := &HostCheckerManager{resetsInitiated: map[string]bool{}}
+
+	const (
+		workers = 64
+		apis    = 4
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(i int) {
+			defer wg.Done()
+			apiID := fmt.Sprintf("api-%d", i%apis)
+			// Mark then clear, mirroring a host-down event and its delayed
+			// reset, racing other goroutines on the same keys.
+			if hc.markResetInitiated(apiID) {
+				hc.clearResetInitiated(apiID)
+			}
+		}(i)
+	}
+	wg.Wait()
 }
 
 func TestAmIPolling(t *testing.T) {

@@ -29,6 +29,7 @@ type HostCheckerManager struct {
 	pollerStarted     bool
 	unhealthyHostList *sync.Map
 	currentHostList   map[string]HostData
+	resetsMu          sync.Mutex
 	resetsInitiated   map[string]bool
 }
 
@@ -271,10 +272,11 @@ func (hc *HostCheckerManager) OnHostDown(ctx context.Context, report HostHealthR
 	if spec.UptimeTests.Config.ServiceDiscovery.UseDiscoveryService {
 		apiID := spec.APIID
 
-		// only do this once
-		_, initiated := hc.resetsInitiated[apiID]
-		if !initiated {
-			hc.resetsInitiated[apiID] = true
+		// Only do this once per API. OnHostDown runs in its own goroutine per
+		// failed host (see HostUptimeChecker), so the resetsInitiated map is
+		// accessed concurrently by parallel OnHostDown calls and by the delayed
+		// reset goroutine below; guard it to avoid a concurrent map read/write.
+		if hc.markResetInitiated(apiID) {
 			// Lets re-check the uptime tests after x seconds
 			go func() {
 				log.WithFields(logrus.Fields{
@@ -282,10 +284,33 @@ func (hc *HostCheckerManager) OnHostDown(ctx context.Context, report HostHealthR
 				}).Printf("[HOST CHECKER MANAGER] Resetting test host list in %v seconds for API: %v", spec.UptimeTests.Config.RecheckWait, apiID)
 				time.Sleep(time.Duration(spec.UptimeTests.Config.RecheckWait) * time.Second)
 				hc.DoServiceDiscoveryListUpdateForID(apiID)
-				delete(hc.resetsInitiated, apiID)
+				hc.clearResetInitiated(apiID)
 			}()
 		}
 	}
+}
+
+// markResetInitiated records that a service-discovery reset has been scheduled
+// for apiID and reports whether this call is the one that scheduled it. It is
+// safe for concurrent use: OnHostDown runs in its own goroutine per failed host.
+func (hc *HostCheckerManager) markResetInitiated(apiID string) bool {
+	hc.resetsMu.Lock()
+	defer hc.resetsMu.Unlock()
+
+	if hc.resetsInitiated[apiID] {
+		return false
+	}
+	hc.resetsInitiated[apiID] = true
+	return true
+}
+
+// clearResetInitiated clears the reset flag for apiID so a later host-down event
+// can schedule a new service-discovery reset. Safe for concurrent use.
+func (hc *HostCheckerManager) clearResetInitiated(apiID string) {
+	hc.resetsMu.Lock()
+	defer hc.resetsMu.Unlock()
+
+	delete(hc.resetsInitiated, apiID)
 }
 
 func (hc *HostCheckerManager) OnHostBackUp(ctx context.Context, report HostHealthReport) {
