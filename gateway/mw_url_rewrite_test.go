@@ -297,6 +297,40 @@ func TestRewriterTriggers(t *testing.T) {
 		func() TestDef {
 			r, _ := http.NewRequest("GET", "/test/straight/rewrite", nil)
 
+			// Same header sent twice (both matching); the second "all" condition
+			// x-test-Two is absent. The trigger must NOT fire: a single option
+			// matching multiple values must not satisfy an "all" group on its own.
+			r.Header.Add("x-test", "hello")
+			r.Header.Add("x-test", "hello")
+
+			hOpt := apidef.StringRegexMap{MatchPattern: "hello"}
+			hOpt.Init()
+			hOpt2 := apidef.StringRegexMap{MatchPattern: "bar"}
+			hOpt2.Init()
+
+			return TestDef{
+				"Header Multi All Duplicate Value Does Not Over-Count",
+				"/test/straight/rewrite", "/change/to/me/ignore",
+				"/test/straight/rewrite", "/change/to/me/ignore",
+				[]apidef.RoutingTrigger{
+					{
+						On: apidef.All,
+						Options: apidef.RoutingTriggerOptions{
+							HeaderMatches: map[string]apidef.StringRegexMap{
+								"x-test":     hOpt,
+								"x-test-Two": hOpt2,
+							},
+						},
+						RewriteTo: "/change/to/me/$tyk_context.trigger-0-X-Test-0",
+					},
+				},
+				r,
+				false,
+			}
+		},
+		func() TestDef {
+			r, _ := http.NewRequest("GET", "/test/straight/rewrite", nil)
+
 			r.Header.Set("x-test-Two", "bar")
 			r.Header.Set("x-test", "hello")
 
