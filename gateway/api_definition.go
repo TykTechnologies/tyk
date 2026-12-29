@@ -334,6 +334,15 @@ func (a APIDefinitionLoader) MakeSpec(def *model.MergedAPI, logger *logrus.Entry
 		return currSpec, nil
 	}
 
+	// Must run before OAS.Initialize, which drops the token exchange block of a
+	// scheme whose OpenAPI component is not oauth2.
+	if spec.IsOAS {
+		if err := validateOAuth2ExchangeSupport(def.OAS); err != nil {
+			logger.WithError(err).Error("API refused")
+			return nil, err
+		}
+	}
+
 	// new expiration feature
 	if def.Expiration != "" {
 		if t, err := time.Parse(apidef.ExpirationTimeFormat, def.Expiration); err != nil {

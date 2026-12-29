@@ -2200,8 +2200,17 @@
         },
         "grantType": {
           "type": "string",
-          "enum": ["token-exchange", "jwt-bearer"],
-          "description": "Grant the exchange request uses. Defaults to token-exchange (the RFC 8693 grant). Set jwt-bearer (RFC 7523) for identity providers that implement delegation on that grant: the inbound token is sent as assertion and the target audience/scopes are rendered into scope."
+          "enum": ["token-exchange", "jwt-bearer", "id-jag"],
+          "description": "Grant the exchange request uses. Defaults to token-exchange (the RFC 8693 grant). Set jwt-bearer (RFC 7523) for identity providers that implement delegation on that grant: the inbound token is sent as assertion and the target audience/scopes are rendered into scope. Set id-jag to record an Enterprise-Managed Authorization (ID-JAG) setup. No gateway runs id-jag yet: a gateway refuses to load an API that uses it."
+        },
+        "startingCredential": {
+          "type": "string",
+          "enum": ["id_token", "access_token"],
+          "description": "Kind of inbound token shown to the identity provider when grantType is id-jag. Defaults to id_token. Ignored for other grant types."
+        },
+        "expectedAudience": {
+          "type": "string",
+          "description": "Audience Tyk expects in the inbound token when startingCredential is access_token. Ignored unless grantType is id-jag."
         },
         "issuers": {
           "type": "array",
@@ -2234,11 +2243,27 @@
         },
         "cache": {
           "$ref": "#/definitions/X-Tyk-OAuth2-ExchangeCache"
+        },
+        "targetServer": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-TargetServer"
         }
       },
       "required": [
         "name"
       ]
+    },
+    "X-Tyk-OAuth2-TargetServer": {
+      "type": "object",
+      "description": "Authorization server that issues the access token for the upstream when grantType is id-jag. Ignored for other grant types.",
+      "properties": {
+        "tokenEndpoint": {
+          "type": "string",
+          "description": "Token endpoint of the target authorization server."
+        },
+        "clientAuth": {
+          "$ref": "#/definitions/X-Tyk-OAuth2-ClientAuth"
+        }
+      }
     },
     "X-Tyk-OAuth2-ExchangeCache": {
       "type": "object",
