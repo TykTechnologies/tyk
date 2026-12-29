@@ -19,7 +19,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/gorilla/mux"
 	"github.com/lonelycode/osin"
-	"github.com/ohler55/ojg/jp"
 	"github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	expmaps "golang.org/x/exp/maps"
@@ -27,6 +26,7 @@ import (
 	"github.com/TykTechnologies/tyk/apidef/oas"
 	"github.com/TykTechnologies/tyk/ctx"
 	"github.com/TykTechnologies/tyk/internal/cache"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	tykerrors "github.com/TykTechnologies/tyk/internal/errors"
 	"github.com/TykTechnologies/tyk/internal/jwkcompat"
 	"github.com/TykTechnologies/tyk/internal/model"
@@ -156,9 +156,9 @@ func (k *JWTMiddleware) legacyGetSecretFromURL(url, kid, keyType string) (interf
 	if err != nil {
 		// Fallback to original client
 		client = &http.Client{
-			Transport: &http.Transport{
+			Transport: crypto.TransportTLSDefaults(&http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: k.Gw.GetConfig().JWTSSLInsecureSkipVerify},
-			},
+			}),
 		}
 	}
 
@@ -1291,12 +1291,6 @@ func (k *JWTMiddleware) validateCustomClaimsNew(claims jwt.MapClaims) error {
 		return fmt.Errorf("error parsing claims: %w", err)
 	}
 	for claimsPath, validation := range validationRules {
-		// validate json path
-		_, err = jp.Parse([]byte(fmt.Sprintf("$.%s", claimsPath)))
-		if err != nil {
-			return fmt.Errorf("invalid claim path: %s", claimsPath)
-		}
-
 		result := gjson.Get(string(claimsJson), claimsPath)
 		if !result.Exists() {
 			if validation.NonBlocking {
@@ -1543,9 +1537,9 @@ func parseJWTKey(signingMethod string, secret interface{}) (interface{}, error) 
 // getJWK gets the JWK from URL.
 func getJWK(url string, jwtSSLInsecureSkipVerify bool) (*jose.JSONWebKeySet, error) {
 	client := http.Client{
-		Transport: &http.Transport{
+		Transport: crypto.TransportTLSDefaults(&http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: jwtSSLInsecureSkipVerify},
-		},
+		}),
 	}
 
 	return getJWKWithClient(url, &client)

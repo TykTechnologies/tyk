@@ -149,6 +149,7 @@ func defaultSafeReconnectRPCClient(suppressRegister bool) {
 	// Stop existing client
 	if clientSingleton != nil {
 		oldClient := clientSingleton
+		reconnectSingleton.stop()
 		clientSingleton = nil // Clear reference first
 		oldClient.Stop()      // Then stop the old client
 	}

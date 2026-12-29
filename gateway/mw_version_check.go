@@ -95,6 +95,10 @@ func (v *VersionCheck) ProcessRequest(w http.ResponseWriter, r *http.Request, _ 
 
 		v.Spec.SanitizeProxyPaths(r)
 
+		if !v.Spec.Proxy.StripListenPath {
+			ctxSetBaseListenPath(r, v.Spec.Proxy.ListenPath)
+		}
+
 		handler.ServeHTTP(w, r)
 		return nil, middleware.StatusRespond
 	}

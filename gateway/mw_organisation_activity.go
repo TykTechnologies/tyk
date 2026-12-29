@@ -69,7 +69,7 @@ func (k *OrganizationMonitor) ProcessRequest(w http.ResponseWriter, r *http.Requ
 	// try to check in in-app cache 1st
 	if !k.Spec.GlobalConfig.LocalSessionCache.DisableCacheSessionState {
 		var cachedSession interface{}
-		if cachedSession, found = k.Gw.SessionCache.Get(k.Spec.OrgID); found {
+		if cachedSession, found = k.Gw.OrgSessionCache.Get(k.Spec.OrgID); found {
 			sess := cachedSession.(user.SessionState)
 			orgSession = sess.Clone()
 		}
@@ -108,7 +108,7 @@ func (k *OrganizationMonitor) refreshOrgSession(orgID string) {
 		if found && !k.Spec.GlobalConfig.LocalSessionCache.DisableCacheSessionState {
 			sessionLifeTime := session.Lifetime(k.Spec.GetSessionLifetimeRespectsKeyExpiration(), k.Spec.SessionLifetime, k.Gw.GetConfig().ForceGlobalSessionLifetime, k.Gw.GetConfig().GlobalSessionLifetime)
 
-			k.Gw.SessionCache.Set(orgID, session.Clone(), sessionLifeTime)
+			k.Gw.OrgSessionCache.Set(orgID, session.Clone(), sessionLifeTime)
 			k.Logger().Debug("Background org session fetch completed for: ", orgID)
 			return session, nil
 		}
@@ -153,7 +153,7 @@ func (k *OrganizationMonitor) ProcessRequestLive(
 	if err := k.Spec.OrgSessionManager.UpdateSession(k.Spec.OrgID, orgSession, sessionLifeTime, false); err == nil {
 		// update in-app cache if needed
 		if !k.Spec.GlobalConfig.LocalSessionCache.DisableCacheSessionState {
-			k.Gw.SessionCache.Set(k.Spec.OrgID, orgSession.Clone(), sessionLifeTime)
+			k.Gw.OrgSessionCache.Set(k.Spec.OrgID, orgSession.Clone(), sessionLifeTime)
 		}
 	} else {
 		logger.WithError(err).Error("Could not update org session")
@@ -293,7 +293,7 @@ func (k *OrganizationMonitor) AllowAccessNext(
 	if err := k.Spec.OrgSessionManager.UpdateSession(k.Spec.OrgID, session, sessionLifeTime, false); err == nil {
 		// update in-app cache if needed
 		if !k.Spec.GlobalConfig.LocalSessionCache.DisableCacheSessionState {
-			k.Gw.SessionCache.Set(k.Spec.OrgID, session.Clone(), sessionLifeTime)
+			k.Gw.OrgSessionCache.Set(k.Spec.OrgID, session.Clone(), sessionLifeTime)
 		}
 	} else {
 		logEntry.WithError(err).WithField("orgID", k.Spec.OrgID).Error("Could not update org session")

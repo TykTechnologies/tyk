@@ -459,10 +459,10 @@ func TestOrganizationMonitor_RefreshOrgSession(t *testing.T) {
 			},
 		})
 
-		ts.Gw.SessionCache.Flush()
+		ts.Gw.OrgSessionCache.Flush()
 
 		// Verify cache is empty
-		_, found := ts.Gw.SessionCache.Get(orgID)
+		_, found := ts.Gw.OrgSessionCache.Get(orgID)
 		if found {
 			t.Error("Cache should be empty")
 		}
@@ -482,7 +482,7 @@ func TestOrganizationMonitor_RefreshOrgSession(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 
 		// Verify cache is now populated
-		_, found = ts.Gw.SessionCache.Get(orgID)
+		_, found = ts.Gw.OrgSessionCache.Get(orgID)
 		if !found {
 			t.Error("Cache should be populated after refreshOrgSession")
 		}
@@ -584,9 +584,9 @@ func TestOrganizationMonitor_AsyncRPCMode(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	t.Run("Request does not block in RPC mode when org session not in cache", func(t *testing.T) {
-		ts.Gw.SessionCache.Flush()
+		ts.Gw.OrgSessionCache.Flush()
 
-		_, found := ts.Gw.SessionCache.Get(orgID)
+		_, found := ts.Gw.OrgSessionCache.Get(orgID)
 		if found {
 			t.Error("Cache should be empty before test")
 		}
@@ -613,7 +613,7 @@ func TestOrganizationMonitor_AsyncRPCMode(t *testing.T) {
 	})
 
 	t.Run("Multiple concurrent requests do not block in RPC mode", func(t *testing.T) {
-		ts.Gw.SessionCache.Flush()
+		ts.Gw.OrgSessionCache.Flush()
 
 		// Make multiple concurrent requests
 		numRequests := 10

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/TykTechnologies/tyk/internal/crypto"
 )
 
 // RequestDefinition defines a batch request
@@ -40,7 +42,7 @@ type BatchRequestHandler struct {
 
 // doRequest will make the same request but return a BatchReplyUnit
 func (b *BatchRequestHandler) doRequest(req *http.Request, relURL string) BatchReplyUnit {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{}}
+	tr := &http.Transport{TLSClientConfig: crypto.ClientTLSDefaults(&tls.Config{})}
 
 	if cert := b.Gw.getUpstreamCertificate(req.Host, b.API); cert != nil {
 		tr.TLSClientConfig.Certificates = []tls.Certificate{*cert}

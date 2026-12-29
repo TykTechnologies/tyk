@@ -4,6 +4,11 @@
 name: Drift Check
 on:
   pull_request:
+
+# Jobs that need more declare it themselves.
+permissions:
+  contents: read
+
 jobs:
   drift:
     uses: TykTechnologies/github-actions/.github/workflows/drift-check.yml@production

@@ -19,6 +19,7 @@ import (
 	_ "github.com/robertkrimen/otto/underscore"
 
 	"github.com/TykTechnologies/tyk/apidef"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/httpctx"
 	"github.com/TykTechnologies/tyk/internal/middleware"
 	"github.com/TykTechnologies/tyk/user"
@@ -557,9 +558,9 @@ func (j *JSVM) LoadTykJSApi() {
 			maxSSLVersion = j.Spec.Proxy.Transport.SSLMaxVersion
 		}
 
-		tr := &http.Transport{TLSClientConfig: &tls.Config{
+		tr := &http.Transport{TLSClientConfig: crypto.ClientTLSDefaults(&tls.Config{
 			MaxVersion: maxSSLVersion,
-		}}
+		})}
 
 		if cert := j.Gw.getUpstreamCertificate(r.Host, j.Spec); cert != nil {
 			tr.TLSClientConfig.Certificates = []tls.Certificate{*cert}

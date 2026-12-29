@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/TykTechnologies/tyk/header"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 )
 
 var dashLog = log.WithField("prefix", "dashboard")
@@ -81,11 +82,11 @@ func (gw *Gateway) initialiseClient() *http.Client {
 
 		if conf.HttpServerOptions.UseSSL {
 			// Setup HTTPS client
-			tlsConfig := &tls.Config{
+			tlsConfig := crypto.ClientTLSDefaults(&tls.Config{
 				InsecureSkipVerify: gw.GetConfig().HttpServerOptions.SSLInsecureSkipVerify,
 				MinVersion:         gw.GetConfig().HttpServerOptions.MinVersion,
 				MaxVersion:         gw.GetConfig().HttpServerOptions.MaxVersion,
-			}
+			})
 
 			dashClient.Transport = &http.Transport{TLSClientConfig: tlsConfig}
 		}

@@ -12,9 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
+
 	"github.com/TykTechnologies/tyk/certs"
 	"github.com/TykTechnologies/tyk/config"
-	"github.com/go-jose/go-jose/v4"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 )
 
 // Error types for proper error handling with errors.Is()
@@ -308,9 +310,9 @@ func splitBypassProxy(bypassProxy string) []string {
 // getTLSConfig creates TLS configuration based on mTLS settings.
 // It supports both file-based and certificate store configurations.
 func (f *ExternalHTTPClientFactory) getTLSConfig(serviceConfig config.ServiceConfig) (*tls.Config, error) {
-	tlsConfig := &tls.Config{
+	tlsConfig := crypto.ClientTLSDefaults(&tls.Config{
 		InsecureSkipVerify: serviceConfig.MTLS.InsecureSkipVerify,
-	}
+	})
 
 	// Validate mTLS configuration
 	if err := serviceConfig.MTLS.Validate(); err != nil {

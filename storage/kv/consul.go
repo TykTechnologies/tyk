@@ -4,6 +4,7 @@ import (
 	consulapi "github.com/hashicorp/consul/api"
 
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/crypto"
 )
 
 // Consul is an implementation of a KV store which uses Consul as it's backend
@@ -92,6 +93,10 @@ func newConsul(conf config.ConsulConfig) (Store, error) {
 		defaultCfg.TLSConfig.InsecureSkipVerify = conf.TLSConfig.InsecureSkipVerify
 	}
 
+	if err := applyLegacyTLSDefaults(defaultCfg); err != nil {
+		return nil, err
+	}
+
 	client, err := consulapi.NewClient(defaultCfg)
 	if err != nil {
 		return nil, err
@@ -100,4 +105,28 @@ func newConsul(conf config.ConsulConfig) (Store, error) {
 	return &Consul{
 		store: client.KV(),
 	}, nil
+}
+
+// applyLegacyTLSDefaults sets the legacy cipher suites on the TLS config of the
+// client's transport when legacy_tls_defaults is on, because the Consul settings
+// have no cipher list. consulapi.NewClient builds that TLS config from
+// cfg.TLSConfig only when the transport has none, so it is built here the same
+// way first.
+func applyLegacyTLSDefaults(cfg *consulapi.Config) error {
+	if !crypto.LegacyTLSDefaults() || cfg.Transport == nil {
+		return nil
+	}
+
+	if cfg.Transport.TLSClientConfig == nil {
+		tlsClientConfig, err := consulapi.SetupTLSConfig(&cfg.TLSConfig)
+		if err != nil {
+			return err
+		}
+
+		cfg.Transport.TLSClientConfig = tlsClientConfig
+	}
+
+	crypto.ClientTLSDefaults(cfg.Transport.TLSClientConfig)
+
+	return nil
 }

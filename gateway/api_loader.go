@@ -617,7 +617,6 @@ func (gw *Gateway) processSpec(
 	}
 
 	if spec.APIDefinition.AnalyticsPlugin.Enabled {
-
 		ap := &GoAnalyticsPlugin{
 			Path:     spec.AnalyticsPlugin.PluginPath,
 			FuncName: spec.AnalyticsPlugin.FuncName,

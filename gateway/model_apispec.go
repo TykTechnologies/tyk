@@ -63,6 +63,10 @@ type APISpec struct {
 	OrgHasNoSession          bool
 	AnalyticsPluginConfig    *GoAnalyticsPlugin
 
+	// Chosen once in MakeSpec from the API type and the Gateway config.
+	// Read through matcher().
+	endpointMatcher endpointMatcher
+
 	unloadHooks []func()
 
 	network analytics.NetworkStats
@@ -109,6 +113,12 @@ type APISpec struct {
 	// compiledErrorOverrides holds the indexed error override rules for O(1) lookup.
 	// Built from apidef.ErrorOverrides during gateway startup.
 	compiledErrorOverrides atomic.Pointer[CompiledErrorOverrides]
+
+	// WebSocket origin checking is immutable for a loaded spec. Build the
+	// checker once, off the request path.
+	webSocketOriginOnce sync.Once
+	webSocketOrigin     *httputil.WebSocketOriginChecker
+	webSocketOriginErr  error
 }
 
 // CheckSpecMatchesStatus checks if a URL spec has a specific status.
@@ -228,9 +238,7 @@ func (a *APISpec) getMatchPathAndMethod(r *http.Request, mode URLStatus) (string
 		}
 	}
 
-	if a.Proxy.ListenPath != "/" && !isJSONRPCVEMPath(r, matchPath) {
-		matchPath = a.StripListenPath(matchPath)
-	}
+	matchPath = a.matcher().matchPath(r, matchPath, a)
 
 	if !strings.HasPrefix(matchPath, "/") {
 		matchPath = "/" + matchPath
@@ -330,6 +338,287 @@ func (a *APISpec) findRouteForOASPath(oasPath, method, actualPath, fullRequestPa
 	pathParams := extractPathParams(oasPath, actualPath)
 
 	return route, pathParams, nil
+}
+
+// endpointMatcher decides how a request path is matched against the endpoint
+// specs of an API. One implementation per matching mode, chosen once per API
+// in MakeSpec, so no per-request code consults the mode.
+type endpointMatcher interface {
+	// matchPath returns the request path CheckSpecMatchesStatus and
+	// FindSpecMatchesStatus hand to matchesPath.
+	matchPath(r *http.Request, path string, api *APISpec) string
+	// matchesPath reports whether the request path matches the spec regex.
+	matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool
+	// grants reports whether a matched allow or ignoreAuthentication entry
+	// applies to the request.
+	grants(r *http.Request, spec *URLSpec, api *APISpec) bool
+}
+
+// matcher returns the API's endpoint matcher. A spec built outside MakeSpec
+// has none and keeps the matching every API used before TT-18034.
+func (a *APISpec) matcher() endpointMatcher {
+	if a.endpointMatcher == nil {
+		return legacyEndpointMatcher{}
+	}
+	return a.endpointMatcher
+}
+
+// newEndpointMatcher picks the matcher for the API. Tyk OAS endpoints, and the
+// allow list and ignoreAuthentication entries of Tyk Classic APIs, match the
+// path proxied upstream; allow_unsafe_listen_path_matching restores
+// legacyEndpointMatcher for both.
+func newEndpointMatcher(spec *APISpec) endpointMatcher {
+	switch {
+	case spec.GlobalConfig.AllowUnsafeListenPathMatching:
+		return legacyEndpointMatcher{}
+	case spec.IsOAS:
+		return oasEndpointMatcher{}
+	default:
+		return classicEndpointMatcher{}
+	}
+}
+
+// legacyEndpointMatcher is the matching every API used before TT-18034: the
+// listen path is stripped before matching, and the regex is tried against the
+// path with listen path and version stripped, with the listen path stripped,
+// and against the full URL including the listen path. Customers declare
+// Classic endpoint paths that include the listen path, so the last step stays.
+type legacyEndpointMatcher struct{}
+
+func (legacyEndpointMatcher) matchPath(r *http.Request, path string, api *APISpec) string {
+	if api.Proxy.ListenPath != "/" && !isJSONRPCVEMPath(r, path) {
+		return api.StripListenPath(path)
+	}
+	return path
+}
+
+func (legacyEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
+	clean := api.StripListenPath(reqPath)
+	noVersion := api.StripVersionPath(clean)
+	// match /users
+	if noVersion != clean && spec.spec.MatchString(noVersion) {
+		return true
+	}
+	// match /v3/users
+	if spec.spec.MatchString(clean) {
+		return true
+	}
+	// match /listenpath/v3/users
+	if spec.spec.MatchString(reqPath) {
+		return true
+	}
+	return false
+}
+
+func (legacyEndpointMatcher) grants(*http.Request, *URLSpec, *APISpec) bool {
+	return true
+}
+
+// oasEndpointMatcher matches Tyk OAS endpoints against the path proxied
+// upstream only: the listen path is stripped once, in matchesPath, and the
+// full URL is never tried, so what the allow list approves is what the
+// upstream receives. Allow and ignoreAuthentication entries additionally
+// require the exact declared operation.
+type oasEndpointMatcher struct{}
+
+func (oasEndpointMatcher) matchPath(_ *http.Request, path string, _ *APISpec) string {
+	return path
+}
+
+func (oasEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
+	clean := api.StripListenPath(reqPath)
+	noVersion := api.StripVersionPath(clean)
+	// match /users
+	if noVersion != clean && spec.spec.MatchString(noVersion) {
+		return true
+	}
+	// match /v3/users
+	if spec.spec.MatchString(clean) {
+		return true
+	}
+	// Denying entries keep the full URL step: narrowing a denial is not safe.
+	// VEM paths are internal looping targets without a listen path, so the
+	// full URL is the only form they can be matched against.
+	if spec.Status == BlackList || spec.Status == Internal || agentprotocol.IsProtocolVEMPath(reqPath) {
+		return spec.spec.MatchString(reqPath)
+	}
+	return false
+}
+
+func (oasEndpointMatcher) grants(r *http.Request, spec *URLSpec, api *APISpec) bool {
+	return api.oasOperationMatches(r, spec)
+}
+
+// classicEndpointMatcher keeps legacyEndpointMatcher for Tyk Classic APIs,
+// except for allow list and ignoreAuthentication entries on APIs that strip the
+// listen path: those are matched only against the path proxied upstream, as
+// matching them against the full URL or a version-stripped form can approve
+// one endpoint and proxy another. Endpoint-level middleware, block list and
+// internal entries, VEM paths and APIs that do not strip the listen path keep
+// the legacy matching unchanged. For the latter, legacy matching also accepts
+// the path with the listen path stripped, which is not the path proxied
+// upstream.
+type classicEndpointMatcher struct{}
+
+func (classicEndpointMatcher) matchPath(r *http.Request, path string, api *APISpec) string {
+	return legacyEndpointMatcher{}.matchPath(r, path, api)
+}
+
+func (classicEndpointMatcher) matchesPath(spec *URLSpec, reqPath string, api *APISpec) bool {
+	if !grantsAccess(spec) || fullPathIsProxied(api) || agentprotocol.IsProtocolVEMPath(reqPath) {
+		return legacyEndpointMatcher{}.matchesPath(spec, reqPath, api)
+	}
+
+	// Match only the path proxied upstream. The full URL is not it, and
+	// neither is StripVersionPath(clean): VersionCheck has already removed a
+	// stripped URL version segment from the request path, and with header or
+	// query versioning there is none, so StripVersionPath would drop a
+	// segment that is still proxied (/admin/users would match /users).
+	return spec.spec.MatchString(api.StripListenPath(reqPath))
+}
+
+// grantsAccess reports whether a matched entry lets a request through the
+// allow list or past authentication.
+func grantsAccess(spec *URLSpec) bool {
+	return spec.Status == WhiteList || spec.Status == Ignored
+}
+
+func (classicEndpointMatcher) grants(*http.Request, *URLSpec, *APISpec) bool {
+	return true
+}
+
+// fullPathIsProxied reports whether the full request path, including the listen
+// path, is the path proxied upstream, i.e. a Tyk Classic API that does not strip
+// the listen path. Such APIs keep the legacy matching, which also accepts the
+// path with the listen path stripped: entries may be written either relative to
+// the listen path or with it, and the gateway cannot tell which. Tyk OAS
+// endpoint paths are relative to the listen path by definition, so this only
+// applies to Tyk Classic APIs.
+func fullPathIsProxied(api *APISpec) bool {
+	return !api.IsOAS && !api.Proxy.StripListenPath
+}
+
+// oasOperationMatches reports whether the request targets exactly the OAS
+// operation an allow or ignoreAuthentication entry was declared for, path
+// parameter schemas included. Other entries, and entries not declared in the
+// OAS document, keep the regex verdict.
+func (a *APISpec) oasOperationMatches(r *http.Request, spec *URLSpec) bool {
+	if !spec.oasExact.enabled {
+		return true
+	}
+
+	meta := spec.Whitelist
+	if spec.Status == Ignored {
+		meta = spec.Ignored
+	}
+
+	pathItem := a.OAS.Paths.Value(meta.Path)
+	if pathItem == nil {
+		return true
+	}
+
+	method := meta.Method
+	if method == "" {
+		method = r.Method
+	}
+
+	operation := pathItem.GetOperation(strings.ToUpper(method))
+	if operation == nil {
+		return true
+	}
+
+	// Versioning has already removed a stripped version from the path, so
+	// StripVersionPath, which drops any first segment, is not applied here.
+	clean := a.stripBaseListenPath(r, a.StripListenPath(oasMatchPath(r.URL)))
+	for _, candidate := range []string{a.stripURLVersionSegment(r, clean), clean} {
+		params, ok := spec.oasExact.matches(candidate)
+		if !ok {
+			continue
+		}
+		// validateRequest on the operation keeps answering invalid parameter
+		// values with its configured status code. It runs after authentication,
+		// so an ignoreAuthentication entry still checks the parameters itself.
+		if spec.Status == WhiteList && a.validateRequestEnabled(operation.OperationID) {
+			return true
+		}
+		return pathParamsMatchParameters(params, pathParameters(pathItem, operation))
+	}
+
+	return false
+}
+
+// stripBaseListenPath makes the path of a child version relative to the
+// listen path of a base API that kept it in the path.
+func (a *APISpec) stripBaseListenPath(r *http.Request, path string) string {
+	if a.VersionDefinition.BaseID == "" {
+		return path
+	}
+
+	listenPath := ctxGetBaseListenPath(r)
+	if listenPath == "" {
+		return path
+	}
+
+	return httputil.StripListenPath(listenPath, path)
+}
+
+// stripURLVersionSegment removes the URL version segment that versioning left
+// in the path, on the base API and on its child versions. OAS paths never
+// contain it, whether or not the upstream receives it.
+func (a *APISpec) stripURLVersionSegment(r *http.Request, path string) string {
+	if a.VersionDefinition.Location != apidef.URLLocation && a.VersionDefinition.BaseID == "" {
+		return path
+	}
+
+	segment := ctxGetURLVersionSegment(r)
+	if segment == "" {
+		return path
+	}
+
+	if rest, ok := strings.CutPrefix(path, "/"+segment+"/"); ok {
+		return "/" + rest
+	}
+
+	return path
+}
+
+// pathParameters returns the operation parameters plus the path item
+// parameters the operation does not override (same name and location).
+func pathParameters(pathItem *openapi3.PathItem, operation *openapi3.Operation) openapi3.Parameters {
+	if len(pathItem.Parameters) == 0 {
+		return operation.Parameters
+	}
+
+	merged := make(openapi3.Parameters, 0, len(operation.Parameters)+len(pathItem.Parameters))
+	merged = append(merged, operation.Parameters...)
+	for _, ref := range pathItem.Parameters {
+		if ref == nil || ref.Value == nil {
+			continue
+		}
+		overridden := false
+		for _, opRef := range operation.Parameters {
+			if opRef != nil && opRef.Value != nil && opRef.Value.Name == ref.Value.Name && opRef.Value.In == ref.Value.In {
+				overridden = true
+				break
+			}
+		}
+		if !overridden {
+			merged = append(merged, ref)
+		}
+	}
+
+	return merged
+}
+
+// validateRequestEnabled reports whether the Tyk validateRequest middleware
+// is enabled on the OAS operation.
+func (a *APISpec) validateRequestEnabled(operationID string) bool {
+	middleware := a.OAS.GetTykMiddleware()
+	if middleware == nil {
+		return false
+	}
+	operation := middleware.Operations[operationID]
+	return operation != nil && operation.ValidateRequest != nil && operation.ValidateRequest.Enabled
 }
 
 // matchCandidatePath looks up the path item and operation from the OAS spec for a

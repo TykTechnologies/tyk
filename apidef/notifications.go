@@ -6,13 +6,26 @@ import (
 	"io/ioutil"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
+	"github.com/TykTechnologies/tyk/internal/crypto"
 	logger "github.com/TykTechnologies/tyk/log"
 )
 
 var log = logger.Get()
-var httpClient = initHttpNotificationClient()
+
+// The client is built on first use, not at package initialisation: by then the
+// configuration is loaded and legacy_tls_defaults is known.
+var (
+	httpClientOnce sync.Once
+	httpClient     *http.Client
+)
+
+func notificationClient() *http.Client {
+	httpClientOnce.Do(func() { httpClient = initHttpNotificationClient() })
+	return httpClient
+}
 
 // NotificationsManager handles sending notifications to OAuth endpoints to notify the provider of key changes.
 // TODO: Make this more generic
@@ -22,12 +35,12 @@ type NotificationsManager struct {
 }
 
 func initHttpNotificationClient() *http.Client {
-	var netTransport = &http.Transport{
+	var netTransport = crypto.TransportTLSDefaults(&http.Transport{
 		Dial: (&net.Dialer{
 			Timeout: 5 * time.Second,
 		}).Dial,
 		TLSHandshakeTimeout: 5 * time.Second,
-	}
+	})
 	return &http.Client{
 		Timeout:   time.Second * 10,
 		Transport: netTransport,
@@ -71,7 +84,7 @@ func (n NotificationsManager) SendRequest(wait bool, count int, notification int
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Tyk-Shared-Secret", n.SharedSecret)
 
-	resp, err = httpClient.Do(req)
+	resp, err = notificationClient().Do(req)
 	if err != nil {
 		log.Error("Request failed, trying again in 10s. Error was: ", err)
 		count++

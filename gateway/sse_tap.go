@@ -120,15 +120,14 @@ func (t *SSETap) Read(p []byte) (int, error) {
 		}
 
 		// 7. If we produced output, the next iteration will return it.
-		// If upstream hit EOF but processInputBuffer produced nothing,
-		// flush any remaining unparseable bytes as-is (fail-open).
-		if t.outputBuffer.Len() == 0 && t.upstreamEOF {
-			if len(t.inputBuffer) > 0 {
-				// Forward leftover bytes unchanged (incomplete event
-				// at stream end).
-				t.outputBuffer.Write(t.inputBuffer)
-				t.inputBuffer = nil
-			}
+		// If upstream hit EOF, flush any remaining unparseable bytes as-is
+		// (fail-open).
+		if t.upstreamEOF && len(t.inputBuffer) > 0 {
+			// Forward leftover bytes unchanged (incomplete event at stream
+			// end), after any events completed by the same read: once
+			// upstreamEOF is set, nothing else would send them.
+			t.outputBuffer.Write(t.inputBuffer)
+			t.inputBuffer = nil
 		}
 
 		// Loop continues; next iteration will either return output or EOF.
