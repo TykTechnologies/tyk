@@ -205,8 +205,7 @@ type OAuth2TokenExchangeProvider struct {
 	//
 	// "id-jag" records an Enterprise-Managed Authorization (ID-JAG) setup: this
 	// provider is the identity provider, and TargetServer is the authorization
-	// server that issues the access token. No gateway runs id-jag yet: a gateway
-	// refuses to load an API that uses it.
+	// server that issues the access token.
 	GrantType string `bson:"grantType,omitempty" json:"grantType,omitempty"`
 
 	// StartingCredential is the kind of inbound token shown to the identity

@@ -1810,7 +1810,7 @@
         "grantType": {
           "type": "string",
           "enum": ["token-exchange", "jwt-bearer", "id-jag"],
-          "description": "Grant the exchange request uses. Defaults to token-exchange (the RFC 8693 grant). Set jwt-bearer (RFC 7523) for identity providers that implement delegation on that grant: the inbound token is sent as assertion and the target audience/scopes are rendered into scope. Set id-jag to record an Enterprise-Managed Authorization (ID-JAG) setup. No gateway runs id-jag yet: a gateway refuses to load an API that uses it."
+          "description": "Grant the exchange request uses. Defaults to token-exchange (the RFC 8693 grant). Set jwt-bearer (RFC 7523) for identity providers that implement delegation on that grant: the inbound token is sent as assertion and the target audience/scopes are rendered into scope. Set id-jag to record an Enterprise-Managed Authorization (ID-JAG) setup."
         },
         "startingCredential": {
           "type": "string",

@@ -203,7 +203,7 @@ func TestIDJAG_DescribedInEverySchema(t *testing.T) {
 
 			provider := doc.Definitions["X-Tyk-OAuth2-Provider"].Properties
 			assert.Equal(t, []string{"token-exchange", "jwt-bearer", "id-jag"}, provider["grantType"].Enum)
-			assert.Contains(t, provider["grantType"].Description, "No gateway runs id-jag yet")
+			assert.Contains(t, provider["grantType"].Description, "Set id-jag to record")
 			assert.Equal(t, []string{"id_token", "access_token"}, provider["startingCredential"].Enum)
 			assert.NotEmpty(t, provider["expectedAudience"].Description)
 			assert.Equal(t, "#/definitions/X-Tyk-OAuth2-TargetServer", provider["targetServer"].Ref)
