@@ -178,6 +178,11 @@ func (gw *Gateway) traceHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := validateOAuth2ExchangeSupport(traceReq.OAS); err != nil {
+		doJSONWrite(w, http.StatusBadRequest, apiError(err.Error()))
+		return
+	}
+
 	if traceReq.OAS != nil {
 		var newDef apidef.APIDefinition
 		traceReq.OAS.ExtractTo(&newDef)

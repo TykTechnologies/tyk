@@ -86,6 +86,11 @@ func (gw *Gateway) validateMCP(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
+		if err = validateOAuth2ExchangeSupport(mcpObj); err != nil {
+			doJSONWrite(w, http.StatusBadRequest, apiError(err.Error()))
+			return
+		}
+
 		// MCP-aware validate: PRM is checked with isMCP=true so the
 		// empty-mode + no-resource shape resolves to mirror (auto) rather
 		// than static-with-missing-resource. This lets users enable PRM

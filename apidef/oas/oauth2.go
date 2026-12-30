@@ -2,8 +2,10 @@ package oas
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -200,7 +202,20 @@ type OAuth2TokenExchangeProvider struct {
 	// grant; "jwt-bearer" sends the RFC 7523 jwt-bearer grant with the inbound
 	// token as `assertion` and the target rendered into `scope`. The default
 	// keeps existing providers unchanged.
+	//
+	// "id-jag" records an Enterprise-Managed Authorization (ID-JAG) setup: this
+	// provider is the identity provider, and TargetServer is the authorization
+	// server that issues the access token.
 	GrantType string `bson:"grantType,omitempty" json:"grantType,omitempty"`
+
+	// StartingCredential is the kind of inbound token shown to the identity
+	// provider when GrantType is "id-jag": "id_token" or "access_token".
+	// Empty means "id_token". Ignored for other grant types.
+	StartingCredential string `bson:"startingCredential,omitempty" json:"startingCredential,omitempty"`
+
+	// ExpectedAudience is the audience Tyk expects in the inbound token when
+	// StartingCredential is "access_token". Ignored unless GrantType is "id-jag".
+	ExpectedAudience string `bson:"expectedAudience,omitempty" json:"expectedAudience,omitempty"`
 
 	// Issuers is the set of inbound token `iss` values routed to this provider.
 	// Must not overlap with issuers on other providers — dispatch would be non-deterministic.
@@ -238,12 +253,31 @@ type OAuth2TokenExchangeProvider struct {
 
 	// Cache controls Redis-backed caching of exchanged tokens for this provider.
 	Cache *OAuth2ExchangeCache `bson:"cache,omitempty" json:"cache,omitempty"`
+
+	// TargetServer is the authorization server that issues the access token for
+	// the upstream when GrantType is "id-jag". Ignored for other grant types.
+	TargetServer *OAuth2TargetServer `bson:"targetServer,omitempty" json:"targetServer,omitempty"`
 }
 
 // IsJWTBearer reports whether this provider uses the RFC 7523 jwt-bearer
 // grant. An empty GrantType defaults to RFC 8693 token-exchange.
 func (p *OAuth2TokenExchangeProvider) IsJWTBearer() bool {
 	return p != nil && p.GrantType == OAuth2ProviderGrantJWTBearer
+}
+
+// IsIDJAG reports whether this provider holds an ID-JAG setup.
+func (p *OAuth2TokenExchangeProvider) IsIDJAG() bool {
+	return p != nil && p.GrantType == OAuth2ProviderGrantIDJAG
+}
+
+// OAuth2TargetServer configures the authorization server that issues access
+// tokens for the upstream in an ID-JAG setup.
+type OAuth2TargetServer struct {
+	// TokenEndpoint is the token endpoint of the target authorization server.
+	TokenEndpoint string `bson:"tokenEndpoint,omitempty" json:"tokenEndpoint,omitempty"`
+
+	// ClientAuth selects how Tyk authenticates to the target authorization server.
+	ClientAuth *OAuth2ClientAuth `bson:"clientAuth,omitempty" json:"clientAuth,omitempty"`
 }
 
 // OAuth2ActorToken describes how Tyk obtains the actor token sent on the
@@ -459,10 +493,16 @@ const (
 	OAuth2TokenTypeAccessToken       = "urn:ietf:params:oauth:token-type:access_token"
 	OAuth2TokenTypeJWT               = "urn:ietf:params:oauth:token-type:jwt"
 
-	// OAuth2TokenExchangeProvider.GrantType values — the last segment of the
-	// grant URN each one selects.
+	// OAuth2TokenExchangeProvider.GrantType values. token-exchange and jwt-bearer
+	// are the last segment of the grant URN each one selects; id-jag names the
+	// two-step ID-JAG exchange.
 	OAuth2ProviderGrantTokenExchange = "token-exchange"
 	OAuth2ProviderGrantJWTBearer     = "jwt-bearer"
+	OAuth2ProviderGrantIDJAG         = "id-jag"
+
+	// OAuth2TokenExchangeProvider.StartingCredential values.
+	OAuth2StartingCredentialIDToken     = "id_token"
+	OAuth2StartingCredentialAccessToken = "access_token"
 
 	// OAuth2IssuerRegexPrefix marks an issuers entry as a regular expression
 	// matched against the inbound token's iss; entries without it keep
@@ -700,7 +740,7 @@ const invalidResourceReason = "is empty or contains whitespace, a control charac
 func validateExchangeAudience(schemeName string, providers []OAuth2TokenExchangeProvider, overrides []exchangeOverride) error {
 	for i := range providers {
 		p := &providers[i]
-		if p.IsJWTBearer() || (p.DefaultTarget != nil && p.DefaultTarget.Audience != "") {
+		if p.IsJWTBearer() || p.IsIDJAG() || (p.DefaultTarget != nil && p.DefaultTarget.Audience != "") {
 			return nil
 		}
 	}
@@ -727,6 +767,9 @@ func validateOAuth2ExchangeProvider(schemeName string, i int, p *OAuth2TokenExch
 	}
 	seenNames[p.Name] = struct{}{}
 	if err := validateExchangeGrantType(schemeName, p); err != nil {
+		return err
+	}
+	if err := validateIDJAGSettings(schemeName, p); err != nil {
 		return err
 	}
 	if err := validateExchangeTokenEndpoint(schemeName, p); err != nil {
@@ -876,11 +919,46 @@ func validateIssuerRegex(schemeName, providerName, pattern string) error {
 // valid and resolves to token-exchange.
 func validateExchangeGrantType(schemeName string, p *OAuth2TokenExchangeProvider) error {
 	switch p.GrantType {
-	case "", OAuth2ProviderGrantTokenExchange, OAuth2ProviderGrantJWTBearer:
+	case "", OAuth2ProviderGrantTokenExchange, OAuth2ProviderGrantJWTBearer, OAuth2ProviderGrantIDJAG:
 		return nil
 	default:
-		return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q grantType %q is invalid; valid values are %q and %q",
-			schemeName, p.Name, p.GrantType, OAuth2ProviderGrantTokenExchange, OAuth2ProviderGrantJWTBearer)
+		return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q grantType %q is invalid; valid values are %q, %q and %q",
+			schemeName, p.Name, p.GrantType, OAuth2ProviderGrantTokenExchange, OAuth2ProviderGrantJWTBearer, OAuth2ProviderGrantIDJAG)
+	}
+}
+
+// validateIDJAGSettings rejects values Tyk does not know in the settings only
+// the id-jag grant uses. A setting left empty is accepted, so an unfinished
+// setup can be saved.
+func validateIDJAGSettings(schemeName string, p *OAuth2TokenExchangeProvider) error {
+	if !p.IsIDJAG() {
+		return nil
+	}
+	switch p.StartingCredential {
+	case "", OAuth2StartingCredentialIDToken, OAuth2StartingCredentialAccessToken:
+	default:
+		return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q startingCredential %q is invalid; valid values are %q and %q",
+			schemeName, p.Name, p.StartingCredential, OAuth2StartingCredentialIDToken, OAuth2StartingCredentialAccessToken)
+	}
+
+	target := p.TargetServer
+	if target == nil {
+		return nil
+	}
+	if target.TokenEndpoint != "" &&
+		!strings.Contains(target.TokenEndpoint, tokenEndpointContextVarPrefix) &&
+		!IsAbsoluteHTTPURL(target.TokenEndpoint) {
+		return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q targetServer.tokenEndpoint must be an absolute http(s) URL", schemeName, p.Name)
+	}
+	if target.ClientAuth == nil {
+		return nil
+	}
+	switch target.ClientAuth.Method {
+	case "", OAuth2ClientAuthBasic, OAuth2ClientAuthPost, OAuth2ClientAuthPrivateKeyJWT:
+		return nil
+	default:
+		return fmt.Errorf("oauth2 scheme %q: tokenExchange.provider %q targetServer.clientAuth.method %q is unsupported; valid values are %q, %q and %q",
+			schemeName, p.Name, target.ClientAuth.Method, OAuth2ClientAuthBasic, OAuth2ClientAuthPost, OAuth2ClientAuthPrivateKeyJWT)
 	}
 }
 
@@ -1116,6 +1194,28 @@ func (s *OAS) GetTykOAuth2Config(name string) *OAuth2 {
 		tykAuth.SecuritySchemes[name] = oauth2
 	}
 	return oauth2
+}
+
+// FindIDJAGProvider returns the first token exchange provider that uses the
+// id-jag grant, with its scheme, whether or not the scheme is switched on. It
+// leaves the schemes untyped, so it is safe to call before Initialize.
+func (s *OAS) FindIDJAGProvider() (scheme, provider string, found bool) {
+	tykAuth := s.getTykAuthentication()
+	if tykAuth == nil {
+		return "", "", false
+	}
+	for _, name := range slices.Sorted(maps.Keys(tykAuth.SecuritySchemes)) {
+		oauth2 := asOAuth2Scheme(tykAuth.SecuritySchemes[name])
+		if oauth2 == nil || oauth2.TokenExchange == nil {
+			continue
+		}
+		for i := range oauth2.TokenExchange.Providers {
+			if p := &oauth2.TokenExchange.Providers[i]; p.IsIDJAG() {
+				return name, p.Name, true
+			}
+		}
+	}
+	return "", "", false
 }
 
 // IsOAuth2Scheme reports whether the named security scheme is a Tyk
