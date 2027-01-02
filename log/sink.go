@@ -178,6 +178,8 @@ func (a *Sink) Sink(entry *logrus.Entry) {
 
 	clonedEntry := a.logger.WithFields(entry.Data)
 	clonedEntry.Time = entry.Time
+	// hooks of the sink read the context, as hooks of the logger do
+	clonedEntry.Context = entry.Context
 	clonedEntry.Log(entry.Level, entry.Message)
 }
 

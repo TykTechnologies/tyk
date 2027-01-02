@@ -340,6 +340,53 @@ func Test_GW_attachConnectfulLogHooks(t *testing.T) {
 	})
 }
 
+// An output that is off, or that cannot be built, leaves the hooks of both loggers as they were.
+func Test_GW_attachConnectfulLogHooks_addsNoHook(t *testing.T) {
+	testCases := map[string]struct {
+		cfg    config.Config
+		stderr string
+	}{
+		"when no output is enabled": {
+			cfg: config.Config{LogLevel: "info"},
+		},
+		"when the syslog transport is not supported": {
+			cfg: config.Config{
+				LogLevel:          "info",
+				UseSyslog:         true,
+				SyslogTransport:   "carrier-pigeon",
+				SyslogNetworkAddr: "127.0.0.1:514",
+			},
+			stderr: `Error making connection for syslog: unsupported syslog transport \"carrier-pigeon\"`,
+		},
+		"when the logstash transport is not supported": {
+			cfg: config.Config{
+				LogLevel:            "info",
+				UseLogstash:         true,
+				LogstashNetworkAddr: "127.0.0.1:5000",
+			},
+			stderr: `Error making connection for logstash: unsupported logstash transport \"\"`,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			cli.InitTest(t, nil)
+			stderr := captureStream(t, &os.Stderr)
+			gw := newLoggerTestGateway(t, tc.cfg)
+			l := tyklog.New()
+			gw.initLogger(l)
+			before := len(l.Hooks[logrus.InfoLevel])
+			stdBefore := len(logrus.StandardLogger().Hooks[logrus.InfoLevel])
+
+			gw.attachConnectfulLogHooks(l)
+
+			assert.Len(t, l.Hooks[logrus.InfoLevel], before)
+			assert.Len(t, logrus.StandardLogger().Hooks[logrus.InfoLevel], stdBefore)
+			assert.Contains(t, stderr(), tc.stderr)
+		})
+	}
+}
+
 // logReceiver is a TCP log receiver. It reads the connections chosen by read and only holds the rest,
 // like a receiver that hangs.
 type logReceiver struct {
@@ -515,16 +562,25 @@ func Test_GW_syslogReceiver(t *testing.T) {
 	t.Run("a receiver that refuses the connection is reported and does not hold up logging", func(t *testing.T) {
 		cli.InitTest(t, nil)
 		stderr := captureStream(t, &os.Stderr)
+		loghook.SetLimitsForTest(t, loghook.Limits{MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond})
 		var l *tyklog.Logger
 		returnsWithin(t, 5*time.Second, func() {
 			l = attachedTestLogger(t, tcpSyslogConfig(closedTCPAddr(t)))
 			l.Info("nobody listens")
 		})
+		warned := watchMessages(l, "dropped log lines")
 
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		assert.Empty(t, loghook.Flush(ctx))
-		assert.Contains(t, stderr(), "Error making connection for syslog")
+		warned.await(t)
+		// the reports about syslog are not sent to syslog, or each would fail and cause the next
+		time.Sleep(100 * time.Millisecond)
+		assert.Empty(t, loghook.Flush(ctx))
+		out := stderr()
+		assert.Equal(t, 1, strings.Count(out, "Error making connection for syslog"))
+		assert.Equal(t, 1, strings.Count(out, "dropped log lines"))
+		assert.Contains(t, out, "at least 1 lines were not sent")
 	})
 
 	t.Run("a receiver that never answers the connection does not hold up start-up", func(t *testing.T) {
@@ -694,7 +750,9 @@ func Test_GW_droppedLogLinesWarning(t *testing.T) {
 func Test_GW_syslogReceiverGetsDropCount(t *testing.T) {
 	cli.InitTest(t, nil)
 	captureStream(t, &os.Stderr)
+	// a short queue, so lines are dropped however fast the machine sends
 	loghook.SetLimitsForTest(t, loghook.Limits{
+		MaxLines:     50,
 		WriteTimeout: 200 * time.Millisecond,
 		MinBackoff:   time.Millisecond,
 		MaxBackoff:   time.Millisecond,
@@ -816,7 +874,7 @@ func Test_GW_shutdownWithStalledSyslog(t *testing.T) {
 	t.Run("a warning names the destination", func(t *testing.T) {
 		warned := watchMessages(l, "queued log lines for syslog were not delivered before shutdown")
 
-		flushLogQueues(l, logFlushTimeout)
+		flushLogQueues(l)
 
 		warned.await(t)
 	})
@@ -883,6 +941,7 @@ func Test_GW_logstashReceiver(t *testing.T) {
 	t.Run("a receiver that refuses the connection is reported", func(t *testing.T) {
 		cli.InitTest(t, nil)
 		stderr := captureStream(t, &os.Stderr)
+		loghook.SetLimitsForTest(t, loghook.Limits{MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond})
 		l := attachedTestLogger(t, tcpLogstashConfig(closedTCPAddr(t)))
 		l.Info("nobody listens")
 

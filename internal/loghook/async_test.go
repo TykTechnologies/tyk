@@ -64,6 +64,23 @@ func TestAsyncHookFatalWaits(t *testing.T) {
 	})
 }
 
+func TestAsyncHookSkipsEntriesMarkedForItsDestination(t *testing.T) {
+	sender := &recordingSender{}
+	h := newTestHook(t, sender)
+
+	own := entryAt(logrus.ErrorLevel, "about test")
+	own.Context = SkipDestination(t.Context(), "test")
+	other := entryAt(logrus.ErrorLevel, "about another output")
+	other.Context = SkipDestination(t.Context(), "other")
+	for _, entry := range []*logrus.Entry{own, other} {
+		require.NoError(t, h.Fire(entry))
+	}
+	flushed(t, h)
+
+	assert.Equal(t, []string{"about another output\n"}, sender.sent())
+	assert.Zero(t, h.Dropped())
+}
+
 func TestAsyncHookClose(t *testing.T) {
 	t.Run("stops sending and keeps Fire from blocking", func(t *testing.T) {
 		sender := newBlockedSender()

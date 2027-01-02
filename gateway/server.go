@@ -1815,11 +1815,18 @@ func (gw *Gateway) attachSyslogSink(l *tyklog.Logger) {
 			OnDrop:      warnDroppedLogLines(l, "syslog"),
 		})
 	if err != nil {
-		log.Errorf("Error making connection for syslog: %v", err)
+		l.Errorf("Error making connection for syslog: %v", err)
 	} else {
 		l.AttachSinker(sink)
 	}
 	mainLog.Debug("Syslog hook active")
+}
+
+// outputReport returns the entry for a report about a background log output. Every other output
+// gets the report; the output it is about does not, or a report about a receiver that is down would
+// be dropped and cause the next report.
+func outputReport(l *tyklog.Logger, destination string) *logrus.Entry {
+	return l.WithContext(loghook.SkipDestination(context.Background(), destination)).WithField("prefix", "main")
 }
 
 // logSendError returns what a background log output calls when a line could not be sent.
@@ -1828,10 +1835,10 @@ func logSendError(l *tyklog.Logger, destination string) func(error) {
 	return func(err error) {
 		var dialErr *loghook.DialError
 		if errors.As(err, &dialErr) {
-			l.Errorf("Error making connection for %s: %v", destination, err)
+			outputReport(l, destination).Errorf("Error making connection for %s: %v", destination, err)
 			return
 		}
-		l.Errorf("Error sending to %s: %v", destination, err)
+		outputReport(l, destination).Errorf("Error sending to %s: %v", destination, err)
 	}
 }
 
@@ -1839,9 +1846,9 @@ func logSendError(l *tyklog.Logger, destination string) func(error) {
 // The output calls it at most once per report interval, with the total since the Gateway started.
 func warnDroppedLogLines(l *tyklog.Logger, destination string) func(uint64) {
 	return func(total uint64) {
-		l.WithField("prefix", "main").Warnf(
-			"dropped log lines: the %s receiver is not keeping up, at least %d lines were not sent since start-up",
-			destination, total)
+		outputReport(l, destination).Warnf(
+			"dropped log lines: the %s receiver is not keeping up or cannot be reached, "+
+				"at least %d lines were not sent since start-up", destination, total)
 	}
 }
 
@@ -1897,17 +1904,22 @@ func (gw *Gateway) connectfulLogHooks(l *tyklog.Logger) []logrus.Hook {
 		mainLog.Debug("Enabling Logstash support")
 		mainLog.Debugf("Connecting to Logstash with %s", gwConfig.LogstashTransport)
 
-		formatter := logstashhook.DefaultFormatter(logrus.Fields{
-			"type": appName,
-		})
-		dial := func(ctx context.Context) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, gwConfig.LogstashTransport, gwConfig.LogstashNetworkAddr)
+		switch gwConfig.LogstashTransport {
+		case "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6":
+			formatter := logstashhook.DefaultFormatter(logrus.Fields{
+				"type": appName,
+			})
+			dial := func(ctx context.Context) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, gwConfig.LogstashTransport, gwConfig.LogstashNetworkAddr)
+			}
+			hooks = append(hooks, loghook.New("logstash", formatter.Format, loghook.NewConnSender(dial),
+				loghook.WithErrorHandler(logSendError(l, "logstash")),
+				loghook.WithDropHandler(warnDroppedLogLines(l, "logstash"))))
+			mainLog.Debug("Logstash hook active")
+		default:
+			// such a transport could never connect, so the hook would only retry and report forever
+			l.Errorf("Error making connection for logstash: unsupported logstash transport %q", gwConfig.LogstashTransport)
 		}
-		// the hook connects in the background and queues entries, so Logstash cannot block logging
-		hooks = append(hooks, loghook.New("logstash", formatter.Format, loghook.NewConnSender(dial),
-			loghook.WithErrorHandler(logSendError(l, "logstash")),
-			loghook.WithDropHandler(warnDroppedLogLines(l, "logstash"))))
-		mainLog.Debug("Logstash hook active")
 	}
 
 	if gwConfig.UseRedisLog {
@@ -2872,26 +2884,27 @@ func (gw *Gateway) shutdownTCPProxy(ctx context.Context, listener net.Listener, 
 	}()
 }
 
-// gracefulShutdown performs a graceful shutdown of all services
 // logFlushTimeout is how long a shutdown waits for the queued log lines of syslog and Logstash.
 // It is short, so a receiver that stopped reading cannot hold the exit.
 var logFlushTimeout = 5 * time.Second
 
 // flushLogQueues gives the background log outputs a short time to send what they queued.
 // The hooks stay open, because other goroutines can still log.
-func flushLogQueues(l *tyklog.Logger, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func flushLogQueues(l *tyklog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), logFlushTimeout)
 	defer cancel()
 
 	for _, destination := range loghook.Flush(ctx) {
-		l.WithField("prefix", "main").Warnf(
-			"queued log lines for %s were not delivered before shutdown: the receiver is not keeping up", destination)
+		outputReport(l, destination).Warnf(
+			"queued log lines for %s were not delivered before shutdown: the receiver is not keeping up "+
+				"or cannot be reached", destination)
 	}
 }
 
+// gracefulShutdown performs a graceful shutdown of all services
 func (gw *Gateway) gracefulShutdown(ctx context.Context) error {
 	// deferred, so it runs after the last line below and also when the shutdown returns an error
-	defer flushLogQueues(log, logFlushTimeout)
+	defer flushLogQueues(log)
 
 	mainLog.Info("Stop signal received.")
 	mainLog.Info("Gracefully shutting down services...")

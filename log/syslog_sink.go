@@ -54,14 +54,8 @@ func NewSyslogSinkWithOptions(network, addr string, formatter logrus.Formatter, 
 		pid:       os.Getpid(),
 	}
 
-	var hookOpts []loghook.Option
-	if opts.OnSendError != nil {
-		hookOpts = append(hookOpts, loghook.WithErrorHandler(opts.OnSendError))
-	}
-	if opts.OnDrop != nil {
-		hookOpts = append(hookOpts, loghook.WithDropHandler(opts.OnDrop))
-	}
-	hook := loghook.New("syslog", format.line, loghook.NewConnSender(dial), hookOpts...)
+	hook := loghook.New("syslog", format.line, loghook.NewConnSender(dial),
+		loghook.WithErrorHandler(opts.OnSendError), loghook.WithDropHandler(opts.OnDrop))
 
 	return NewHookSink(hook, formatter), nil
 }

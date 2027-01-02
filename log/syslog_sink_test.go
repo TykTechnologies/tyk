@@ -142,7 +142,7 @@ func TestNewSyslogSink(t *testing.T) {
 		assert.ErrorContains(t, err, `unsupported syslog transport "carrier-pigeon"`)
 	})
 
-	t.Run("does not connect when built", func(t *testing.T) {
+	t.Run("returns no error when nothing listens", func(t *testing.T) {
 		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 		require.NoError(t, err)
 		addr := ln.Addr().String()

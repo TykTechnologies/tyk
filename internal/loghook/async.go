@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -112,6 +114,15 @@ func WithDropHandler(fn func(total uint64)) Option {
 	return func(h *AsyncHook) { h.onDrop = fn }
 }
 
+type skipKey struct{}
+
+// SkipDestination returns a context for entries that the hook named destination must not send.
+// The Gateway logs its reports about a destination with it: sent to that same destination, a
+// report about a receiver that is down would fail, count as dropped and cause the next report.
+func SkipDestination(ctx context.Context, destination string) context.Context {
+	return context.WithValue(ctx, skipKey{}, destination)
+}
+
 // AsyncHook is a logrus hook that never waits for the receiver.
 type AsyncHook struct {
 	name    string
@@ -184,9 +195,6 @@ func New(name string, format FormatFunc, sender Sender, opts ...Option) *AsyncHo
 	return h
 }
 
-// Name returns the destination's name.
-func (h *AsyncHook) Name() string { return h.name }
-
 // Dropped returns how many lines were lost so far: those that did not fit in the queue and those
 // whose send failed.
 func (h *AsyncHook) Dropped() uint64 { return h.dropped.Load() }
@@ -197,6 +205,10 @@ func (h *AsyncHook) Levels() []logrus.Level { return logrus.AllLevels }
 // Fire implements logrus.Hook. It formats the entry and queues it, and drops it when the queue is full.
 // Only a Fatal or Panic entry waits, for at most the fatal wait.
 func (h *AsyncHook) Fire(entry *logrus.Entry) error {
+	if entry.Context != nil && entry.Context.Value(skipKey{}) == h.name {
+		return nil
+	}
+
 	// a queue full of lines is checked first, so a stalled receiver does not cost the formatting
 	if h.fullOfLines() {
 		h.drop()
@@ -291,13 +303,14 @@ func (h *AsyncHook) fullOfLines() bool {
 
 func (h *AsyncHook) push(line []byte) (uint64, bool) {
 	h.mu.Lock()
-	if h.queued >= len(h.ring) || h.bytes+len(line) > h.lim.MaxBytes {
+	// the capacity is what the queue keeps alive, and a formatter's buffer can be larger than the line
+	if h.queued >= len(h.ring) || h.bytes+cap(line) > h.lim.MaxBytes {
 		h.mu.Unlock()
 		return 0, false
 	}
 	h.ring[(h.head+h.queued)%len(h.ring)] = line
 	h.queued++
-	h.bytes += len(line)
+	h.bytes += cap(line)
 	h.pushed++
 	seq := h.pushed
 	h.mu.Unlock()
@@ -354,7 +367,7 @@ func (h *AsyncHook) run() {
 			h.drop()
 			h.reportError(err)
 		}
-		h.finish(len(line))
+		h.finish(cap(line))
 	}
 }
 
@@ -439,35 +452,27 @@ func (h *AsyncHook) Close() {
 	})
 }
 
+func openHooks() []*AsyncHook {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	return slices.Collect(maps.Keys(registry))
+}
+
 // CloseAll closes every open hook. Tests use it to stop the hooks a Gateway built.
 func CloseAll() {
-	registryMu.Lock()
-	hooks := make([]*AsyncHook, 0, len(registry))
-	for h := range registry {
-		hooks = append(hooks, h)
-	}
-	registryMu.Unlock()
-
-	for _, h := range hooks {
+	for _, h := range openHooks() {
 		h.Close()
 	}
 }
 
 // Flush flushes every open hook and returns the names of those that did not finish before ctx ended.
 func Flush(ctx context.Context) []string {
-	registryMu.Lock()
-	hooks := make([]*AsyncHook, 0, len(registry))
-	for h := range registry {
-		hooks = append(hooks, h)
-	}
-	registryMu.Unlock()
-
 	var (
 		wg         sync.WaitGroup
 		mu         sync.Mutex
 		unfinished []string
 	)
-	for _, h := range hooks {
+	for _, h := range openHooks() {
 		wg.Go(func() {
 			if !h.Flush(ctx) {
 				mu.Lock()
