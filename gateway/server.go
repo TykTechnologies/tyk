@@ -57,6 +57,7 @@ import (
 	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/dnsdiscovery"
 	"github.com/TykTechnologies/tyk/internal/httputil"
+	"github.com/TykTechnologies/tyk/internal/loghook"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	mcpaggregator "github.com/TykTechnologies/tyk/internal/mcp/aggregator"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
@@ -1808,13 +1809,29 @@ func (gw *Gateway) attachSyslogSink(l *tyklog.Logger) {
 	}
 
 	mainLog.Debug("Enabling Syslog support")
-	sink, err := tyklog.NewSyslogSink(gwConfig.SyslogTransport, gwConfig.SyslogNetworkAddr, tyklog.NewFormatter(gw.logFormat))
+	sink, err := tyklog.NewSyslogSinkWithOptions(gwConfig.SyslogTransport, gwConfig.SyslogNetworkAddr,
+		tyklog.NewFormatter(gw.logFormat), tyklog.SyslogSinkOptions{
+			OnSendError: logSendError(l, "syslog"),
+		})
 	if err != nil {
 		log.Errorf("Error making connection for syslog: %v", err)
 	} else {
 		l.AttachSinker(sink)
 	}
 	mainLog.Debug("Syslog hook active")
+}
+
+// logSendError returns what a background log output calls when a line could not be sent.
+// The output calls it at most once per report interval.
+func logSendError(l *tyklog.Logger, destination string) func(error) {
+	return func(err error) {
+		var dialErr *loghook.DialError
+		if errors.As(err, &dialErr) {
+			l.Errorf("Error making connection for %s: %v", destination, err)
+			return
+		}
+		l.Errorf("Error sending to %s: %v", destination, err)
+	}
 }
 
 // logHooks returns the hooks that open no connection when built, so Setup replays the held entries through them.
