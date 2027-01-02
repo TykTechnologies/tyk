@@ -29,10 +29,12 @@ import (
 	"github.com/TykTechnologies/tyk/cli"
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/internal/compression"
+	"github.com/TykTechnologies/tyk/internal/loghook"
 	internalmodel "github.com/TykTechnologies/tyk/internal/model"
 	"github.com/TykTechnologies/tyk/internal/netutil"
 	"github.com/TykTechnologies/tyk/internal/otel"
 	"github.com/TykTechnologies/tyk/internal/policy"
+	tyklog "github.com/TykTechnologies/tyk/log"
 	"github.com/TykTechnologies/tyk/rpc"
 	"github.com/TykTechnologies/tyk/tcp"
 	"github.com/TykTechnologies/tyk/test"
@@ -2302,13 +2304,13 @@ func Test_GW_setupLogger(t *testing.T) {
 	t.Run("hooks are added based on config", func(t *testing.T) {
 		cli.InitTest(t, nil)
 
-		// The Logstash hook is added only when the TCP dial succeeds; an address
-		// nothing listens on keeps it out. A fixed port such as 5000 is taken on
-		// some machines (AirPlay Receiver on macOS).
+		// The Logstash hook connects in the background, so it is added even when nothing
+		// listens. A fixed port such as 5000 is taken on some machines (AirPlay Receiver on macOS).
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
 		logstashAddr := ln.Addr().String()
 		require.NoError(t, ln.Close())
+		t.Cleanup(loghook.CloseAll)
 
 		cfg := config.Config{
 			UseSentry:           true,
@@ -2326,6 +2328,6 @@ func Test_GW_setupLogger(t *testing.T) {
 
 		assert.Len(t, logHooks(&cfg), 1, "Expected Sentry hook")
 		gw := NewGateway(cfg, t.Context())
-		assert.Len(t, gw.connectfulLogHooks(), 2, "Expected Graylog and Redis hooks")
+		assert.Len(t, gw.connectfulLogHooks(tyklog.New()), 3, "Expected Graylog, Logstash and Redis hooks")
 	})
 }

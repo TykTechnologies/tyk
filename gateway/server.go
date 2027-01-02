@@ -37,7 +37,6 @@ import (
 
 	"github.com/TykTechnologies/again"
 	"github.com/TykTechnologies/drl"
-	gas "github.com/TykTechnologies/goautosocket"
 	"github.com/TykTechnologies/gorpc"
 	"github.com/TykTechnologies/goverify"
 	"github.com/TykTechnologies/storage/kv/registry"
@@ -1792,12 +1791,13 @@ func setupLogger(builder *tyklog.Builder, settings logSettings) {
 	}
 }
 
-// attachConnectfulLogHooks adds the hooks that connect when built. A dial can wait long (TCP to an
-// unreachable address waits for the OS timeout), so it runs in initSystem after the first start-up
-// lines are written, as in 5.16.3: a kill during the wait then still leaves them in the log.
+// attachConnectfulLogHooks adds the hooks that send to a remote receiver. Syslog and Logstash connect
+// in the background and queue their entries. Graylog and Redis can still wait when built or when
+// written to, so this runs in initSystem after the first start-up lines are written, as in 5.16.3:
+// a kill during the wait then still leaves them in the log.
 func (gw *Gateway) attachConnectfulLogHooks(l *tyklog.Logger) {
 	gw.attachSyslogSink(l)
-	for _, hook := range gw.connectfulLogHooks() {
+	for _, hook := range gw.connectfulLogHooks(l) {
 		l.AttachHook(hook)
 	}
 }
@@ -1868,7 +1868,7 @@ func logHooks(gwConfig *config.Config) []logrus.Hook {
 	return hooks
 }
 
-func (gw *Gateway) connectfulLogHooks() []logrus.Hook {
+func (gw *Gateway) connectfulLogHooks(l *tyklog.Logger) []logrus.Hook {
 	gwConfig := gw.GetConfig()
 	var hooks []logrus.Hook
 
@@ -1884,27 +1884,18 @@ func (gw *Gateway) connectfulLogHooks() []logrus.Hook {
 
 	if gwConfig.UseLogstash {
 		mainLog.Debug("Enabling Logstash support")
+		mainLog.Debugf("Connecting to Logstash with %s", gwConfig.LogstashTransport)
 
-		var hook logrus.Hook
-		var err error
-		var conn net.Conn
-		if gwConfig.LogstashTransport == "udp" {
-			mainLog.Debug("Connecting to Logstash with udp")
-			conn, err = net.Dial(gwConfig.LogstashTransport, gwConfig.LogstashNetworkAddr)
-		} else {
-			mainLog.Debugf("Connecting to Logstash with %s", gwConfig.LogstashTransport)
-			conn, err = gas.Dial(gwConfig.LogstashTransport, gwConfig.LogstashNetworkAddr)
+		formatter := logstashhook.DefaultFormatter(logrus.Fields{
+			"type": appName,
+		})
+		dial := func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, gwConfig.LogstashTransport, gwConfig.LogstashNetworkAddr)
 		}
-
-		if err != nil {
-			log.Errorf("Error making connection for logstash: %v", err)
-		} else {
-			hook = logstashhook.New(conn, logstashhook.DefaultFormatter(logrus.Fields{
-				"type": appName,
-			}))
-			hooks = append(hooks, hook)
-			mainLog.Debug("Logstash hook active")
-		}
+		// the hook connects in the background and queues entries, so Logstash cannot block logging
+		hooks = append(hooks, loghook.New("logstash", formatter.Format, loghook.NewConnSender(dial),
+			loghook.WithErrorHandler(logSendError(l, "logstash"))))
+		mainLog.Debug("Logstash hook active")
 	}
 
 	if gwConfig.UseRedisLog {

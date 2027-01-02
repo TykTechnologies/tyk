@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	logstashhook "github.com/bshuster-repo/logrus-logstash-hook"
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -579,38 +580,160 @@ func Test_GW_syslogReceiver(t *testing.T) {
 	})
 }
 
-// A Gateway that starts with a stalled syslog receiver loads its APIs and answers requests.
-func Test_GW_loadsAPIsWithStalledSyslogReceiver(t *testing.T) {
-	restoreStandardLogger(t)
-	restoreLogrusLogger(t, log.AsLogrus())
-	t.Cleanup(loghook.CloseAll)
-	receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
-
-	var ts *Test
-	returnsWithin(t, 60*time.Second, func() {
-		ts = StartTest(func(c *config.Config) {
+// A Gateway that starts with a stalled log receiver loads its APIs and answers requests.
+func Test_GW_loadsAPIsWithStalledLogReceiver(t *testing.T) {
+	outputs := map[string]func(c *config.Config, addr string){
+		"syslog": func(c *config.Config, addr string) {
 			c.UseSyslog = true
 			c.SyslogTransport = "tcp"
-			c.SyslogNetworkAddr = receiver.Addr().String()
+			c.SyslogNetworkAddr = addr
+		},
+		"logstash": func(c *config.Config, addr string) {
+			c.UseLogstash = true
+			c.LogstashTransport = "tcp"
+			c.LogstashNetworkAddr = addr
+		},
+	}
+
+	for name, enable := range outputs {
+		t.Run(name, func(t *testing.T) {
+			restoreStandardLogger(t)
+			restoreLogrusLogger(t, log.AsLogrus())
+			t.Cleanup(loghook.CloseAll)
+			receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+
+			var ts *Test
+			returnsWithin(t, 60*time.Second, func() {
+				ts = StartTest(func(c *config.Config) { enable(c, receiver.Addr().String()) })
+			})
+			t.Cleanup(ts.Close)
+			// fill the socket buffers, whatever the log level of the test run is
+			logUntilDone(t, log, receiver)
+
+			const apis = 175
+			gens := make([]func(*APISpec), apis)
+			for i := range gens {
+				gens[i] = func(spec *APISpec) {
+					spec.APIID = fmt.Sprintf("stalled-receiver-%d", i)
+					spec.Proxy.ListenPath = fmt.Sprintf("/stalled-receiver-%d/", i)
+				}
+			}
+			returnsWithin(t, 60*time.Second, func() { ts.Gw.BuildAndLoadAPI(gens...) })
+
+			assert.Equal(t, apis, ts.Gw.apisByIDLen())
+			_, err := ts.Run(t, test.TestCase{Path: "/stalled-receiver-174/", Code: http.StatusOK})
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func tcpLogstashConfig(addr string) config.Config {
+	return config.Config{
+		LogLevel:            "info",
+		UseLogstash:         true,
+		LogstashTransport:   "tcp",
+		LogstashNetworkAddr: addr,
+	}
+}
+
+func Test_GW_logstashStalledReceiver(t *testing.T) {
+	cli.InitTest(t, nil)
+	captureStream(t, &os.Stderr)
+	receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+	l := attachedTestLogger(t, tcpLogstashConfig(receiver.Addr().String()))
+
+	logUntilDone(t, l, receiver)
+}
+
+func Test_GW_logstashReceiver(t *testing.T) {
+	t.Run("udp delivers the entries", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		receiver := listenUDP(t)
+		l := attachedTestLogger(t, config.Config{
+			LogLevel:            "info",
+			UseLogstash:         true,
+			LogstashTransport:   "udp",
+			LogstashNetworkAddr: receiver.LocalAddr().String(),
+		})
+
+		l.Info("over-udp")
+
+		awaitPacket(t, receiver, func(packet []byte) bool {
+			var line map[string]any
+			return json.Unmarshal(packet, &line) == nil && line["message"] == "over-udp" && line["type"] == appName
 		})
 	})
-	t.Cleanup(ts.Close)
-	// fill the socket buffers, whatever the log level of the test run is
-	logUntilDone(t, log, receiver)
 
-	const apis = 175
-	gens := make([]func(*APISpec), apis)
-	for i := range gens {
-		gens[i] = func(spec *APISpec) {
-			spec.APIID = fmt.Sprintf("stalled-syslog-%d", i)
-			spec.Proxy.ListenPath = fmt.Sprintf("/stalled-syslog-%d/", i)
-		}
+	t.Run("a healthy receiver that replaces a stalled one gets new lines", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		loghook.SetLimitsForTest(t, loghook.Limits{
+			WriteTimeout: 200 * time.Millisecond,
+			MinBackoff:   time.Millisecond,
+			MaxBackoff:   time.Millisecond,
+		})
+		receiver := listenLogReceiver(t, "127.0.0.1:0", func(n int) bool { return n > 1 })
+		l := attachedTestLogger(t, tcpLogstashConfig(receiver.Addr().String()))
+
+		logUntilDone(t, l, receiver)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		require.Empty(t, loghook.Flush(ctx))
+		l.Info("after the stall")
+
+		receiver.await(t, "after the stall")
+	})
+
+	t.Run("a receiver that refuses the connection is reported", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		stderr := captureStream(t, &os.Stderr)
+		l := attachedTestLogger(t, tcpLogstashConfig(closedTCPAddr(t)))
+		l.Info("nobody listens")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		assert.Empty(t, loghook.Flush(ctx))
+		assert.Contains(t, stderr(), "Error making connection for logstash")
+	})
+}
+
+// The hook replaces the Logstash hook that wrote on the logging goroutine, so a receiver must get
+// the same bytes from both.
+func Test_GW_logstashWireFormat(t *testing.T) {
+	entry := &logrus.Entry{
+		Level:   logrus.WarnLevel,
+		Message: "same bytes",
+		Time:    time.Date(2026, 3, 4, 5, 6, 7, 8, time.UTC),
+		Data:    logrus.Fields{"prefix": "main", "api_id": "abc"},
 	}
-	returnsWithin(t, 60*time.Second, func() { ts.Gw.BuildAndLoadAPI(gens...) })
 
-	assert.Equal(t, apis, ts.Gw.apisByIDLen())
-	_, err := ts.Run(t, test.TestCase{Path: "/stalled-syslog-174/", Code: http.StatusOK})
-	assert.NoError(t, err)
+	var want bytes.Buffer
+	reference := logstashhook.New(&want, logstashhook.DefaultFormatter(logrus.Fields{"type": appName}))
+	require.NoError(t, reference.Fire(entry))
+
+	fire := func(t *testing.T, cfg config.Config) {
+		t.Helper()
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		hooks := newLoggerTestGateway(t, cfg).connectfulLogHooks(tyklog.New())
+		require.Len(t, hooks, 1)
+		require.NoError(t, hooks[0].Fire(entry))
+	}
+
+	t.Run("tcp", func(t *testing.T) {
+		receiver := listenLogReceiver(t, "127.0.0.1:0", everyConnection)
+		fire(t, tcpLogstashConfig(receiver.Addr().String()))
+
+		assert.Equal(t, want.String(), receiver.await(t, "same bytes")+"\n")
+	})
+
+	t.Run("udp", func(t *testing.T) {
+		receiver := listenUDP(t)
+		fire(t, config.Config{UseLogstash: true, LogstashTransport: "udp", LogstashNetworkAddr: receiver.LocalAddr().String()})
+
+		awaitPacket(t, receiver, func(packet []byte) bool { return assert.Equal(t, want.String(), string(packet)) })
+	})
 }
 
 // The syslog hook formats with the format the logger resolved, so the message body is not empty.
