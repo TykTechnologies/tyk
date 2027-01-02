@@ -23,6 +23,8 @@ type SyslogSinkOptions struct {
 	// OnSendError is called when a line could not be sent, at most once per report interval.
 	// Without it the error goes to stderr.
 	OnSendError func(err error)
+	// OnDrop is called with the total of dropped entries after it grew, at most once per report interval.
+	OnDrop func(total uint64)
 }
 
 // NewSyslogSink sends entries to syslog, formatted with formatter, in the wire format of Go's log/syslog.
@@ -55,6 +57,9 @@ func NewSyslogSinkWithOptions(network, addr string, formatter logrus.Formatter, 
 	var hookOpts []loghook.Option
 	if opts.OnSendError != nil {
 		hookOpts = append(hookOpts, loghook.WithErrorHandler(opts.OnSendError))
+	}
+	if opts.OnDrop != nil {
+		hookOpts = append(hookOpts, loghook.WithDropHandler(opts.OnDrop))
 	}
 	hook := loghook.New("syslog", format.line, loghook.NewConnSender(dial), hookOpts...)
 

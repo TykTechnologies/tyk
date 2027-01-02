@@ -627,6 +627,89 @@ func Test_GW_loadsAPIsWithStalledLogReceiver(t *testing.T) {
 	}
 }
 
+// messageWatcher is a hook that signals when an entry's message contains its text.
+type messageWatcher struct {
+	text  string
+	found chan struct{}
+	once  sync.Once
+}
+
+func watchMessages(l *tyklog.Logger, text string) *messageWatcher {
+	w := &messageWatcher{text: text, found: make(chan struct{})}
+	l.AddHook(w)
+	return w
+}
+
+func (w *messageWatcher) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (w *messageWatcher) Fire(entry *logrus.Entry) error {
+	if strings.Contains(entry.Message, w.text) {
+		w.once.Do(func() { close(w.found) })
+	}
+	return nil
+}
+
+func (w *messageWatcher) await(t *testing.T) {
+	t.Helper()
+	select {
+	case <-w.found:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no entry with %q was logged", w.text)
+	}
+}
+
+func Test_GW_droppedLogLinesWarning(t *testing.T) {
+	outputs := map[string]func(addr string) config.Config{
+		"syslog":   tcpSyslogConfig,
+		"logstash": tcpLogstashConfig,
+	}
+
+	for name, cfg := range outputs {
+		t.Run(name, func(t *testing.T) {
+			cli.InitTest(t, nil)
+			stderr := captureStream(t, &os.Stderr)
+			receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+			l := attachedTestLogger(t, cfg(receiver.Addr().String()))
+			warned := watchMessages(l, "dropped log lines")
+
+			// more than the queue's byte limit, so lines are dropped
+			logUntilDone(t, l, receiver)
+			warned.await(t)
+
+			warning, ok := lo.Find(nonEmptyLines(stderr()), func(line string) bool {
+				return strings.Contains(line, "dropped log lines")
+			})
+			require.True(t, ok, "the warning did not reach stderr")
+			assert.Contains(t, warning, "the "+name+" receiver is not keeping up")
+			assert.Regexp(t, `at least \d+ lines were not sent`, warning)
+			assert.Contains(t, warning, "level=warning")
+			assert.NotContains(t, warning, receiver.Addr().String())
+		})
+	}
+}
+
+// After a stall the receiver that takes lines again is told how many lines it missed.
+func Test_GW_syslogReceiverGetsDropCount(t *testing.T) {
+	cli.InitTest(t, nil)
+	captureStream(t, &os.Stderr)
+	loghook.SetLimitsForTest(t, loghook.Limits{
+		WriteTimeout: 200 * time.Millisecond,
+		MinBackoff:   time.Millisecond,
+		MaxBackoff:   time.Millisecond,
+	})
+	// the first connection is never read; every later one is
+	receiver := listenLogReceiver(t, "127.0.0.1:0", func(n int) bool { return n > 1 })
+	l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+	warned := watchMessages(l, "dropped log lines")
+
+	logUntilDone(t, l, receiver)
+	warned.await(t)
+
+	line := receiver.await(t, "lines for syslog were not sent since the last report")
+	assert.True(t, strings.HasPrefix(line, "<4>"), "the report is not a syslog warning: %.80q", line)
+	assert.Regexp(t, `dropped log lines: [1-9]\d* lines for syslog`, line)
+}
+
 func tcpLogstashConfig(addr string) config.Config {
 	return config.Config{
 		LogLevel:            "info",

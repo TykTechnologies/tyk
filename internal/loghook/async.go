@@ -106,6 +106,12 @@ func WithErrorHandler(fn func(err error)) Option {
 	return func(h *AsyncHook) { h.onError = fn }
 }
 
+// WithDropHandler sets what is called with the total of dropped lines after it grew. It is called
+// from its own goroutine, because the sending one may be stuck, at most once per report interval.
+func WithDropHandler(fn func(total uint64)) Option {
+	return func(h *AsyncHook) { h.onDrop = fn }
+}
+
 // AsyncHook is a logrus hook that never waits for the receiver.
 type AsyncHook struct {
 	name    string
@@ -113,6 +119,7 @@ type AsyncHook struct {
 	sender  Sender
 	lim     Limits
 	onError func(err error)
+	onDrop  func(total uint64)
 	errOut  io.Writer
 
 	mu sync.Mutex
@@ -131,8 +138,14 @@ type AsyncHook struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 
-	dropped     atomic.Uint64
-	lastErrorAt time.Time
+	dropped atomic.Uint64
+	// unreported counts the dropped lines the receiver was not told about yet.
+	unreported atomic.Uint64
+	dropWake   chan struct{}
+
+	// only the sending goroutine uses these
+	lastErrorAt      time.Time
+	lastDropReportAt time.Time
 }
 
 var (
@@ -145,15 +158,16 @@ var (
 func New(name string, format FormatFunc, sender Sender, opts ...Option) *AsyncHook {
 	lim := currentLimits()
 	h := &AsyncHook{
-		name:   name,
-		format: format,
-		sender: sender,
-		lim:    lim,
-		errOut: os.Stderr,
-		ring:   make([][]byte, lim.MaxLines),
-		doneCh: make(chan struct{}),
-		wake:   make(chan struct{}, 1),
-		stop:   make(chan struct{}),
+		name:     name,
+		format:   format,
+		sender:   sender,
+		lim:      lim,
+		errOut:   os.Stderr,
+		ring:     make([][]byte, lim.MaxLines),
+		doneCh:   make(chan struct{}),
+		wake:     make(chan struct{}, 1),
+		stop:     make(chan struct{}),
+		dropWake: make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -164,6 +178,9 @@ func New(name string, format FormatFunc, sender Sender, opts ...Option) *AsyncHo
 	registryMu.Unlock()
 
 	go h.run()
+	if h.onDrop != nil {
+		go h.reportDrops()
+	}
 	return h
 }
 
@@ -182,7 +199,7 @@ func (h *AsyncHook) Levels() []logrus.Level { return logrus.AllLevels }
 func (h *AsyncHook) Fire(entry *logrus.Entry) error {
 	// a queue full of lines is checked first, so a stalled receiver does not cost the formatting
 	if h.fullOfLines() {
-		h.dropped.Add(1)
+		h.drop()
 		return nil
 	}
 
@@ -193,7 +210,7 @@ func (h *AsyncHook) Fire(entry *logrus.Entry) error {
 
 	seq, ok := h.push(line)
 	if !ok {
-		h.dropped.Add(1)
+		h.drop()
 		return nil
 	}
 
@@ -203,6 +220,67 @@ func (h *AsyncHook) Fire(entry *logrus.Entry) error {
 		h.waitDone(ctx, seq)
 	}
 	return nil
+}
+
+func (h *AsyncHook) drop() {
+	h.dropped.Add(1)
+	h.unreported.Add(1)
+	select {
+	case h.dropWake <- struct{}{}:
+	default:
+	}
+}
+
+// reportDrops calls the drop handler when lines were dropped, then waits the report interval.
+func (h *AsyncHook) reportDrops() {
+	var reported uint64
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-h.dropWake:
+		case <-h.stop:
+			return
+		}
+
+		if total := h.dropped.Load(); total > reported {
+			reported = total
+			h.onDrop(total)
+		}
+
+		timer.Reset(h.lim.ReportInterval)
+		select {
+		case <-timer.C:
+		case <-h.stop:
+			return
+		}
+	}
+}
+
+// tellReceiver sends the receiver one line with the number of lines dropped since the last such
+// line. It runs after a send that worked. The line does not go through the queue, so it cannot be
+// dropped itself, and the number is kept when the write fails.
+func (h *AsyncHook) tellReceiver() {
+	dropped := h.unreported.Load()
+	if dropped == 0 {
+		return
+	}
+	if !h.lastDropReportAt.IsZero() && time.Since(h.lastDropReportAt) < h.lim.ReportInterval {
+		return
+	}
+
+	line, err := h.format(&logrus.Entry{
+		Level:   logrus.WarnLevel,
+		Time:    time.Now(),
+		Message: fmt.Sprintf("dropped log lines: %d lines for %s were not sent since the last report", dropped, h.name),
+		Data:    logrus.Fields{"prefix": "main", "destination": h.name, "dropped": dropped},
+	})
+	if err != nil || h.sender.Send(line) != nil {
+		return
+	}
+	// subtracts what was reported and keeps the drops counted during the send
+	h.unreported.Add(^(dropped - 1))
+	h.lastDropReportAt = time.Now()
 }
 
 func (h *AsyncHook) fullOfLines() bool {
@@ -266,12 +344,15 @@ func (h *AsyncHook) run() {
 			return
 		}
 		err := h.sender.Send(line)
-		if err != nil {
-			h.dropped.Add(1)
+		switch {
+		case err == nil:
+			h.tellReceiver()
+		case errors.Is(err, ErrClosed):
 			// a closed sender is not a fault of the receiver
-			if !errors.Is(err, ErrClosed) {
-				h.reportError(err)
-			}
+			h.dropped.Add(1)
+		default:
+			h.drop()
+			h.reportError(err)
 		}
 		h.finish(len(line))
 	}

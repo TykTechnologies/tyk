@@ -1812,6 +1812,7 @@ func (gw *Gateway) attachSyslogSink(l *tyklog.Logger) {
 	sink, err := tyklog.NewSyslogSinkWithOptions(gwConfig.SyslogTransport, gwConfig.SyslogNetworkAddr,
 		tyklog.NewFormatter(gw.logFormat), tyklog.SyslogSinkOptions{
 			OnSendError: logSendError(l, "syslog"),
+			OnDrop:      warnDroppedLogLines(l, "syslog"),
 		})
 	if err != nil {
 		log.Errorf("Error making connection for syslog: %v", err)
@@ -1831,6 +1832,16 @@ func logSendError(l *tyklog.Logger, destination string) func(error) {
 			return
 		}
 		l.Errorf("Error sending to %s: %v", destination, err)
+	}
+}
+
+// warnDroppedLogLines returns what a background log output calls after it dropped entries.
+// The output calls it at most once per report interval, with the total since the Gateway started.
+func warnDroppedLogLines(l *tyklog.Logger, destination string) func(uint64) {
+	return func(total uint64) {
+		l.WithField("prefix", "main").Warnf(
+			"dropped log lines: the %s receiver is not keeping up, at least %d lines were not sent since start-up",
+			destination, total)
 	}
 }
 
@@ -1894,7 +1905,8 @@ func (gw *Gateway) connectfulLogHooks(l *tyklog.Logger) []logrus.Hook {
 		}
 		// the hook connects in the background and queues entries, so Logstash cannot block logging
 		hooks = append(hooks, loghook.New("logstash", formatter.Format, loghook.NewConnSender(dial),
-			loghook.WithErrorHandler(logSendError(l, "logstash"))))
+			loghook.WithErrorHandler(logSendError(l, "logstash")),
+			loghook.WithDropHandler(warnDroppedLogLines(l, "logstash"))))
 		mainLog.Debug("Logstash hook active")
 	}
 

@@ -168,7 +168,8 @@ func TestAsyncHookByteLimit(t *testing.T) {
 		flushed(t, h)
 
 		assert.EqualValues(t, 1, h.Dropped())
-		assert.Equal(t, []string{"small\n"}, sender.sent())
+		assert.Equal(t, []string{"small\n", "dropped log lines: 1 lines for test were not sent since the last report\n"},
+			sender.sent())
 	})
 }
 
@@ -189,7 +190,8 @@ func TestAsyncHookFailedSend(t *testing.T) {
 		flushed(t, h)
 
 		assert.EqualValues(t, 1, h.Dropped())
-		assert.Equal(t, []string{"good\n"}, sender.sent())
+		assert.Equal(t, []string{"good\n", "dropped log lines: 1 lines for test were not sent since the last report\n"},
+			sender.sent())
 	})
 
 	t.Run("writes the error to stderr once per interval", func(t *testing.T) {
@@ -219,6 +221,140 @@ func TestAsyncHookFailedSend(t *testing.T) {
 		flushed(t, h)
 
 		assert.EqualValues(t, 3, reported.Load())
+	})
+}
+
+func TestAsyncHookReportsDrops(t *testing.T) {
+	t.Run("calls the drop handler with the total while the sender is stuck", func(t *testing.T) {
+		SetLimitsForTest(t, Limits{MaxLines: 10, ReportInterval: time.Hour})
+		sender := newBlockedSender()
+		t.Cleanup(func() { close(sender.release) })
+		totals := make(chan uint64, 16)
+		h := newTestHook(t, sender, WithDropHandler(func(total uint64) { totals <- total }))
+
+		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "with the sender")))
+		<-sender.started
+		for range 10 {
+			require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "queued")))
+		}
+		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "dropped")))
+
+		select {
+		case total := <-totals:
+			assert.EqualValues(t, 1, total)
+			assert.Equal(t, h.Dropped(), total)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the drop handler was not called")
+		}
+
+		// more drops inside the interval are not reported again
+		for range 100 {
+			require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "dropped")))
+		}
+		select {
+		case total := <-totals:
+			t.Fatalf("the drop handler was called again inside the interval, with %d", total)
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+
+	t.Run("reports again after the interval only when the total grew", func(t *testing.T) {
+		SetLimitsForTest(t, Limits{MaxLines: 1, ReportInterval: 20 * time.Millisecond})
+		sender := newBlockedSender()
+		t.Cleanup(func() { close(sender.release) })
+		totals := make(chan uint64, 16)
+		h := newTestHook(t, sender, WithDropHandler(func(total uint64) { totals <- total }))
+
+		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "with the sender")))
+		<-sender.started
+		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "queued")))
+		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "dropped")))
+		require.EqualValues(t, 1, <-totals)
+
+		select {
+		case total := <-totals:
+			t.Fatalf("the drop handler was called with %d though nothing more was dropped", total)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "dropped")))
+		select {
+		case total := <-totals:
+			assert.EqualValues(t, 2, total)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the drop handler was not called after the total grew")
+		}
+	})
+}
+
+// When the receiver takes lines again, it gets one line with the number of lines it missed.
+func TestAsyncHookTellsReceiverAboutDrops(t *testing.T) {
+	const report = "dropped log lines: 2 lines for test were not sent since the last report\n"
+
+	t.Run("after the next line that is sent", func(t *testing.T) {
+		SetLimitsForTest(t, Limits{ReportInterval: time.Hour})
+		sender := &recordingSender{fail: func(line string) error {
+			if strings.HasPrefix(line, "bad") {
+				return errors.New("receiver gone")
+			}
+			return nil
+		}}
+		h := newTestHook(t, sender)
+		h.errOut = &bytes.Buffer{}
+
+		for _, msg := range []string{"bad-1", "bad-2", "good-1", "good-2"} {
+			require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, msg)))
+		}
+		flushed(t, h)
+
+		assert.Equal(t, []string{"good-1\n", report, "good-2\n"}, sender.sent())
+		assert.EqualValues(t, 2, h.Dropped(), "the report changed the total")
+	})
+
+	t.Run("keeps the number when the report cannot be written", func(t *testing.T) {
+		SetLimitsForTest(t, Limits{ReportInterval: time.Hour})
+		failReport := true
+		sender := &recordingSender{fail: func(line string) error {
+			if failReport && strings.HasPrefix(line, "dropped log lines") {
+				failReport = false
+				return errors.New("receiver gone")
+			}
+			if strings.HasPrefix(line, "bad") {
+				return errors.New("receiver gone")
+			}
+			return nil
+		}}
+		h := newTestHook(t, sender)
+		h.errOut = &bytes.Buffer{}
+
+		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "bad-1")))
+		flushed(t, h)
+		// bad-2 fails, good-1 is sent, its report fails, good-2 is sent and the report follows
+		for _, msg := range []string{"bad-2", "good-1", "good-2"} {
+			require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, msg)))
+		}
+		flushed(t, h)
+
+		assert.Equal(t, []string{"good-1\n", "good-2\n", report}, sender.sent())
+	})
+
+	t.Run("at most once per interval", func(t *testing.T) {
+		SetLimitsForTest(t, Limits{ReportInterval: time.Hour})
+		sender := &recordingSender{fail: func(line string) error {
+			if strings.HasPrefix(line, "bad") {
+				return errors.New("receiver gone")
+			}
+			return nil
+		}}
+		h := newTestHook(t, sender)
+		h.errOut = &bytes.Buffer{}
+
+		for _, msg := range []string{"bad-1", "bad-2", "good-1", "bad-3", "good-2"} {
+			require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, msg)))
+		}
+		flushed(t, h)
+
+		assert.Equal(t, []string{"good-1\n", report, "good-2\n"}, sender.sent())
 	})
 }
 
