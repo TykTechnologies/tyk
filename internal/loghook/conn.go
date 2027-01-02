@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -31,6 +32,10 @@ type ConnSender struct {
 	mu     sync.Mutex
 	conn   net.Conn
 	closed bool
+	// cancelDial ends the connection attempt in progress, if any.
+	cancelDial context.CancelFunc
+
+	// only the sending goroutine uses these
 	// failures counts connection attempts and writes that failed since the last good write.
 	failures    int
 	lastFailure time.Time
@@ -49,7 +54,7 @@ func NewConnSender(dial DialFunc) *ConnSender {
 // the rest must not be glued to the next one. The receiver may then see a cut or a repeated line.
 func (s *ConnSender) Send(line []byte) error {
 	err := s.try(line)
-	if err != nil && !errors.Is(err, ErrClosed) {
+	if err != nil && !errors.Is(err, ErrClosed) && !errors.Is(err, syscall.EMSGSIZE) {
 		err = s.try(line)
 	}
 	return err
@@ -69,6 +74,10 @@ func (s *ConnSender) try(line []byte) error {
 	err = conn.SetWriteDeadline(time.Now().Add(s.lim.WriteTimeout))
 	if err == nil {
 		_, err = conn.Write(line)
+	}
+	if errors.Is(err, syscall.EMSGSIZE) {
+		// the line is too long for a datagram: the line is at fault, the connection is fine
+		return err
 	}
 	if err != nil {
 		s.closeConn()
@@ -95,8 +104,16 @@ func (s *ConnSender) connect() (net.Conn, error) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), s.lim.ConnectTimeout)
+	defer cancel()
+	s.mu.Lock()
+	s.cancelDial = cancel
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil, ErrClosed
+	}
+
 	conn, err := s.dial(ctx)
-	cancel()
 	if err != nil {
 		s.failed()
 		return nil, &DialError{Err: err}
@@ -164,6 +181,9 @@ func (s *ConnSender) Close() error {
 		close(s.stop)
 		s.mu.Lock()
 		s.closed = true
+		if s.cancelDial != nil {
+			s.cancelDial()
+		}
 		s.mu.Unlock()
 		s.closeConn()
 	})

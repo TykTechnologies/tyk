@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -46,10 +47,15 @@ type recordingSender struct {
 	mu    sync.Mutex
 	lines []string
 	delay time.Duration
-	fail  func(line string) error
+	// gate, when set, holds every Send until it is closed
+	gate chan struct{}
+	fail func(line string) error
 }
 
 func (s *recordingSender) Send(line []byte) error {
+	if s.gate != nil {
+		<-s.gate
+	}
 	time.Sleep(s.delay)
 	if s.fail != nil {
 		if err := s.fail(string(line)); err != nil {
@@ -66,6 +72,11 @@ func (s *recordingSender) sent() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.lines)
+}
+
+// logged returns the lines that were sent, without the reports of dropped lines.
+func (s *recordingSender) logged() []string {
+	return slices.DeleteFunc(s.sent(), func(line string) bool { return strings.HasPrefix(line, "dropped log lines") })
 }
 
 func newTestHook(t *testing.T, sender Sender, opts ...Option) *AsyncHook {

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -392,9 +393,12 @@ func Test_GW_attachConnectfulLogHooks_addsNoHook(t *testing.T) {
 type logReceiver struct {
 	net.Listener
 	lines chan string
+	// stalled makes the receiver stop reading the connections it was reading
+	stalled atomic.Bool
 
-	mu    sync.Mutex
-	conns []net.Conn
+	mu       sync.Mutex
+	conns    []net.Conn
+	accepted int
 }
 
 // listenLogReceiver listens on addr ("127.0.0.1:0" for a free port). read says, by the connection's
@@ -421,6 +425,7 @@ func listenLogReceiver(t *testing.T, addr string, read func(n int) bool) *logRec
 			}
 			r.mu.Lock()
 			r.conns = append(r.conns, conn)
+			r.accepted = n
 			r.mu.Unlock()
 			if read(n) {
 				go r.readLines(conn)
@@ -437,9 +442,16 @@ func noConnection(int) bool    { return false }
 func (r *logReceiver) readLines(conn net.Conn) {
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 1<<20), 1<<20)
-	for scanner.Scan() {
+	for !r.stalled.Load() && scanner.Scan() {
 		r.lines <- scanner.Text()
 	}
+}
+
+// connections returns how many connections the receiver accepted so far.
+func (r *logReceiver) connections() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.accepted
 }
 
 // release closes the listener and its connections, which ends any write blocked on them.
@@ -574,7 +586,7 @@ func Test_GW_syslogReceiver(t *testing.T) {
 		defer cancel()
 		assert.Empty(t, loghook.Flush(ctx))
 		warned.await(t)
-		// the reports about syslog are not sent to syslog, or each would fail and cause the next
+		// the reports are not sent to syslog, or each would fail and cause the next
 		time.Sleep(100 * time.Millisecond)
 		assert.Empty(t, loghook.Flush(ctx))
 		out := stderr()
@@ -878,6 +890,37 @@ func Test_GW_shutdownWithStalledSyslog(t *testing.T) {
 
 		warned.await(t)
 	})
+}
+
+// With both receivers down, the report of one output is not sent to the other, where it would be
+// dropped and cause that one's report in turn.
+func Test_GW_logReceiversBothDown(t *testing.T) {
+	cli.InitTest(t, nil)
+	stderr := captureStream(t, &os.Stderr)
+	loghook.SetLimitsForTest(t, loghook.Limits{
+		MinBackoff:     time.Millisecond,
+		MaxBackoff:     time.Millisecond,
+		ReportInterval: 10 * time.Millisecond,
+	})
+	cfg := tcpSyslogConfig(closedTCPAddr(t))
+	cfg.UseLogstash = true
+	cfg.LogstashTransport = "tcp"
+	cfg.LogstashNetworkAddr = closedTCPAddr(t)
+	l := attachedTestLogger(t, cfg)
+
+	l.Info("nobody listens")
+	// many report intervals
+	time.Sleep(500 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.Empty(t, loghook.Flush(ctx))
+	out := stderr()
+	for _, name := range []string{"syslog", "logstash"} {
+		assert.Equal(t, 1, strings.Count(out, "Error making connection for "+name), name)
+		assert.Contains(t, out, "the "+name+" receiver is not keeping up or cannot be reached, at least 1 lines")
+	}
+	assert.Equal(t, 2, strings.Count(out, "dropped log lines"))
 }
 
 func tcpLogstashConfig(addr string) config.Config {

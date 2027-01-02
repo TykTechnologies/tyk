@@ -116,11 +116,11 @@ func WithDropHandler(fn func(total uint64)) Option {
 
 type skipKey struct{}
 
-// SkipDestination returns a context for entries that the hook named destination must not send.
-// The Gateway logs its reports about a destination with it: sent to that same destination, a
-// report about a receiver that is down would fail, count as dropped and cause the next report.
-func SkipDestination(ctx context.Context, destination string) context.Context {
-	return context.WithValue(ctx, skipKey{}, destination)
+// LocalOnly returns a context for entries that no hook of this package sends. The Gateway logs its
+// reports about these outputs with it: sent to a receiver that is down, a report would fail, count
+// as dropped and cause the next report, also when it is the report of another output.
+func LocalOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipKey{}, true)
 }
 
 // AsyncHook is a logrus hook that never waits for the receiver.
@@ -205,7 +205,7 @@ func (h *AsyncHook) Levels() []logrus.Level { return logrus.AllLevels }
 // Fire implements logrus.Hook. It formats the entry and queues it, and drops it when the queue is full.
 // Only a Fatal or Panic entry waits, for at most the fatal wait.
 func (h *AsyncHook) Fire(entry *logrus.Entry) error {
-	if entry.Context != nil && entry.Context.Value(skipKey{}) == h.name {
+	if entry.Context != nil && entry.Context.Value(skipKey{}) != nil {
 		return nil
 	}
 
@@ -325,10 +325,8 @@ func (h *AsyncHook) push(line []byte) (uint64, bool) {
 // pop waits for the next line. It returns false when the hook is closed.
 func (h *AsyncHook) pop() ([]byte, bool) {
 	for {
-		select {
-		case <-h.stop:
+		if h.closed() {
 			return nil, false
-		default:
 		}
 
 		h.mu.Lock()
@@ -360,14 +358,23 @@ func (h *AsyncHook) run() {
 		switch {
 		case err == nil:
 			h.tellReceiver()
-		case errors.Is(err, ErrClosed):
-			// a closed sender is not a fault of the receiver
+		case errors.Is(err, ErrClosed) || h.closed():
+			// an error of a closed hook is not a fault of the receiver
 			h.dropped.Add(1)
 		default:
 			h.drop()
 			h.reportError(err)
 		}
 		h.finish(cap(line))
+	}
+}
+
+func (h *AsyncHook) closed() bool {
+	select {
+	case <-h.stop:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -415,14 +422,14 @@ func (h *AsyncHook) waitDone(ctx context.Context, seq uint64) bool {
 
 		h.mu.Lock()
 		h.waiters--
+		finished := h.done >= seq
 		h.mu.Unlock()
-
-		select {
-		case <-h.stop:
-			return false
-		default:
+		// a line that finished as the wait ended still counts as sent
+		if finished {
+			return true
 		}
-		if ctx.Err() != nil {
+
+		if h.closed() || ctx.Err() != nil {
 			return false
 		}
 	}

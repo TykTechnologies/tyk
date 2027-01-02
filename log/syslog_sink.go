@@ -57,7 +57,8 @@ func NewSyslogSinkWithOptions(network, addr string, formatter logrus.Formatter, 
 	hook := loghook.New("syslog", format.line, loghook.NewConnSender(dial),
 		loghook.WithErrorHandler(opts.OnSendError), loghook.WithDropHandler(opts.OnDrop))
 
-	return NewHookSink(hook, formatter), nil
+	// the hook formats with formatter itself, so the sink's own logger need not format the entry again
+	return NewHookSink(hook, &dummyFormatter{}), nil
 }
 
 // syslogDialer returns how to reach the receiver and whether it is a local socket.
@@ -77,15 +78,20 @@ func syslogDialer(network, addr string) (loghook.DialFunc, bool, error) {
 }
 
 func dialLocalSyslog(ctx context.Context) (net.Conn, error) {
-	var dialer net.Dialer
+	var (
+		dialer net.Dialer
+		errs   []error
+	)
 	for _, network := range []string{"unixgram", "unix"} {
 		for _, path := range syslogLocalPaths {
-			if conn, err := dialer.DialContext(ctx, network, path); err == nil {
+			conn, err := dialer.DialContext(ctx, network, path)
+			if err == nil {
 				return conn, nil
 			}
+			errs = append(errs, err)
 		}
 	}
-	return nil, errors.New("no local syslog socket found")
+	return nil, fmt.Errorf("no local syslog socket reachable: %w", errors.Join(errs...))
 }
 
 // syslogFormat writes what Go's log/syslog writes with the facility of LOG_INFO and an empty tag.

@@ -1,12 +1,15 @@
 package loghook
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -122,6 +125,104 @@ func TestConnSenderStalledReceiver(t *testing.T) {
 			t.Fatal("no line arrived on the second connection")
 		}
 	}
+}
+
+// A receiver that closes the connection in the middle of a line, as one that restarts does, gets
+// whole lines on the next connection.
+func TestConnSenderReceiverClosesMidLine(t *testing.T) {
+	SetLimitsForTest(t, Limits{MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond})
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, ln.Close()) })
+
+	const closingConnections, lineSize = 2, 100
+	lines := make(chan string, 1<<16)
+	var accepted atomic.Int32
+	go func() {
+		for n := 1; ; n++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Store(int32(n))
+			if n <= closingConnections {
+				// 950 bytes end inside the tenth line
+				_, _ = io.CopyN(io.Discard, conn, 950) //nolint:errcheck // a short read closes the connection as well
+				_ = conn.Close()
+				continue
+			}
+			go func() {
+				defer conn.Close()
+				scanner := bufio.NewScanner(conn)
+				for scanner.Scan() {
+					lines <- scanner.Text()
+				}
+			}()
+		}
+	}()
+
+	h := New("test", messageLine, NewConnSender(tcpDialer(ln.Addr().String())))
+	t.Cleanup(h.Close)
+	h.errOut = io.Discard
+
+	// a write to a connection the receiver just closed can still succeed, so lines are logged at
+	// a steady pace until the sender has noticed both closes and is on a connection that is read
+	pad := strings.Repeat("x", lineSize-len("0000-\n"))
+	for i := 0; accepted.Load() <= closingConnections; i++ {
+		require.Less(t, i, 9999, "the sender did not reconnect")
+		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, fmt.Sprintf("%04d-%s", i, pad))))
+		time.Sleep(time.Millisecond)
+	}
+	flushed(t, h)
+	require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "last line")))
+
+	timeout := time.After(10 * time.Second)
+	previous := ""
+	for {
+		select {
+		case line := <-lines:
+			if line == "last line" {
+				return
+			}
+			if strings.HasPrefix(line, "dropped log lines") {
+				continue
+			}
+			require.Len(t, line, lineSize-1, "a cut line arrived")
+			require.Equal(t, pad, line[5:], "a line does not start at a line boundary")
+			// a line may arrive twice after a retry, never out of order
+			require.GreaterOrEqual(t, line, previous)
+			previous = line
+		case <-timeout:
+			t.Fatalf("the last line did not arrive; last line seen %.10q, dropped %d", previous, h.Dropped())
+		}
+	}
+}
+
+// A line too long for a datagram is given up without a retry, a new connection or a wait, so the
+// lines behind it are not held up.
+func TestConnSenderOversizedDatagram(t *testing.T) {
+	receiver, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, receiver.Close()) })
+
+	dials := 0
+	sender := NewConnSender(func(ctx context.Context) (net.Conn, error) {
+		dials++
+		return (&net.Dialer{}).DialContext(ctx, "udp", receiver.LocalAddr().String())
+	})
+	t.Cleanup(func() { assert.NoError(t, sender.Close()) })
+
+	for range 3 {
+		require.ErrorIs(t, sender.Send(make([]byte, 70000)), syscall.EMSGSIZE)
+	}
+	returnsBefore(t, time.Second, func() { assert.NoError(t, sender.Send([]byte("small\n"))) })
+
+	assert.Equal(t, 1, dials)
+	require.NoError(t, receiver.SetReadDeadline(time.Now().Add(5*time.Second)))
+	buf := make([]byte, 64)
+	n, _, err := receiver.ReadFrom(buf)
+	require.NoError(t, err)
+	assert.Equal(t, "small\n", string(buf[:n]))
 }
 
 // A receiver that never answers the connection attempt costs the connect time limit, not more.

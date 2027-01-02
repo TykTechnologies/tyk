@@ -5,6 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,20 +68,20 @@ func TestAsyncHookFatalWaits(t *testing.T) {
 	})
 }
 
-func TestAsyncHookSkipsEntriesMarkedForItsDestination(t *testing.T) {
+func TestAsyncHookSkipsLocalOnlyEntries(t *testing.T) {
 	sender := &recordingSender{}
 	h := newTestHook(t, sender)
 
-	own := entryAt(logrus.ErrorLevel, "about test")
-	own.Context = SkipDestination(t.Context(), "test")
-	other := entryAt(logrus.ErrorLevel, "about another output")
-	other.Context = SkipDestination(t.Context(), "other")
-	for _, entry := range []*logrus.Entry{own, other} {
+	report := entryAt(logrus.ErrorLevel, "about a log output")
+	report.Context = LocalOnly(t.Context())
+	other := entryAt(logrus.ErrorLevel, "with another context")
+	other.Context = t.Context()
+	for _, entry := range []*logrus.Entry{report, other} {
 		require.NoError(t, h.Fire(entry))
 	}
 	flushed(t, h)
 
-	assert.Equal(t, []string{"about another output\n"}, sender.sent())
+	assert.Equal(t, []string{"with another context\n"}, sender.sent())
 	assert.Zero(t, h.Dropped())
 }
 
@@ -375,11 +379,150 @@ func TestAsyncHookTellsReceiverAboutDrops(t *testing.T) {
 	})
 }
 
+// The queue is followed through a stall and a recovery: what it holds and what it dropped after
+// each step, and which lines arrive in the end.
+func TestAsyncHookStallAndRecovery(t *testing.T) {
+	SetLimitsForTest(t, Limits{MaxLines: 3})
+	sender := &recordingSender{gate: make(chan struct{})}
+	// the queue counts the capacity of a line, so the lines are clipped to their length
+	h := New("test", func(entry *logrus.Entry) ([]byte, error) {
+		line, err := messageLine(entry)
+		return slices.Clip(line), err
+	}, sender)
+	t.Cleanup(h.Close)
+
+	state := func() (queued, held int, dropped uint64) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.queued, h.bytes, h.Dropped()
+	}
+	assertState := func(step string, wantQueued, wantBytes int, wantDropped uint64) {
+		t.Helper()
+		queued, held, dropped := state()
+		assert.Equal(t, wantQueued, queued, "%s: lines queued", step)
+		assert.Equal(t, wantBytes, held, "%s: bytes held", step)
+		assert.Equal(t, wantDropped, dropped, "%s: lines dropped", step)
+	}
+	fire := func(msgs ...string) {
+		for _, msg := range msgs {
+			require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, msg)))
+		}
+	}
+	const lineSize = len("line-0\n")
+
+	fire("line-0")
+	require.Eventually(t, func() bool { queued, _, _ := state(); return queued == 0 }, 5*time.Second, time.Millisecond)
+	assertState("the sender holds the first line", 0, lineSize, 0)
+
+	fire("line-1", "line-2", "line-3")
+	assertState("the queue is full", 3, 4*lineSize, 0)
+
+	fire("line-4", "line-5")
+	assertState("two more lines were logged", 3, 4*lineSize, 2)
+
+	close(sender.gate)
+	flushed(t, h)
+
+	// the oldest lines were kept, in order; the newest were dropped
+	assert.Equal(t, []string{"line-0\n", "line-1\n", "line-2\n", "line-3\n"}, sender.logged())
+	assertState("the receiver took the lines", 0, 0, 2)
+
+	fire("line-6")
+	flushed(t, h)
+	assert.Equal(t, "line-6\n", sender.logged()[4])
+	assertState("a line logged after the stall", 0, 0, 2)
+}
+
+// Every line that is logged is either delivered or counted as dropped, whatever the goroutines do.
+func TestAsyncHookAccountsForEveryLine(t *testing.T) {
+	SetLimitsForTest(t, Limits{MaxLines: 50})
+	sender := &recordingSender{delay: 20 * time.Microsecond}
+	h := newTestHook(t, sender)
+
+	const goroutines, lines = 8, 500
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Go(func() {
+			for i := range lines {
+				assert.NoError(t, h.Fire(entryAt(logrus.InfoLevel, fmt.Sprintf("g%d-%03d", g, i))))
+			}
+		})
+	}
+	wg.Wait()
+	flushed(t, h)
+
+	delivered := sender.logged()
+	last := make(map[string]string, goroutines)
+	for _, line := range delivered {
+		// lines of one goroutine arrive in the order it logged them
+		goroutine, _, _ := strings.Cut(line, "-")
+		assert.Greater(t, line, last[goroutine], "out of order")
+		last[goroutine] = line
+	}
+	assert.Positive(t, h.Dropped(), "the test did not fill the queue")
+	assert.EqualValues(t, goroutines*lines, uint64(len(delivered))+h.Dropped())
+}
+
+// Close can come at any moment: while goroutines log, while a flush waits and while drops are reported.
+func TestAsyncHookCloseWhileInUse(t *testing.T) {
+	SetLimitsForTest(t, Limits{MaxLines: 4, ReportInterval: time.Microsecond})
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, ln.Close()) })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // the copy ends when the hook closes the connection
+				_ = conn.Close()
+			}()
+		}
+	}()
+
+	before := runtime.NumGoroutine()
+	returnsBefore(t, 30*time.Second, func() {
+		for range 200 {
+			h := New("test", messageLine, NewConnSender(tcpDialer(ln.Addr().String())),
+				WithDropHandler(func(uint64) {}))
+			h.errOut = io.Discard
+
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					for range 50 {
+						assert.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "line")))
+					}
+				})
+			}
+			wg.Go(func() {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+				defer cancel()
+				h.Flush(ctx)
+			})
+			wg.Go(h.Close)
+			wg.Wait()
+		}
+	})
+
+	// the goroutines of a closed hook end; the receiver's reader goroutines end with their connections
+	// polled here: assert.Eventually runs its check on goroutines of its own
+	deadline := time.Now().Add(10 * time.Second)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if now := runtime.NumGoroutine(); now > before {
+		stacks := make([]byte, 1<<16)
+		t.Errorf("%d goroutines before, %d after Close:\n%s", before, now, stacks[:runtime.Stack(stacks, true)])
+	}
+}
+
 func TestAsyncHookFlush(t *testing.T) {
 	t.Run("ends with its context when the sender is stuck", func(t *testing.T) {
 		sender := newBlockedSender()
 		h := newTestHook(t, sender)
-		t.Cleanup(func() { close(sender.release) })
 		require.NoError(t, h.Fire(entryAt(logrus.InfoLevel, "stuck")))
 
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
@@ -387,6 +530,10 @@ func TestAsyncHookFlush(t *testing.T) {
 
 		assert.False(t, h.Flush(ctx))
 		assert.Contains(t, Flush(ctx), "test")
+
+		// a flush that gave up leaves the hook usable
+		close(sender.release)
+		flushed(t, h)
 	})
 
 	t.Run("leaves the hook open for later lines", func(t *testing.T) {

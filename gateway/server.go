@@ -1822,11 +1822,10 @@ func (gw *Gateway) attachSyslogSink(l *tyklog.Logger) {
 	mainLog.Debug("Syslog hook active")
 }
 
-// outputReport returns the entry for a report about a background log output. Every other output
-// gets the report; the output it is about does not, or a report about a receiver that is down would
-// be dropped and cause the next report.
-func outputReport(l *tyklog.Logger, destination string) *logrus.Entry {
-	return l.WithContext(loghook.SkipDestination(context.Background(), destination)).WithField("prefix", "main")
+// outputReport returns the entry for a report about the background log outputs. No such output gets
+// it: a report sent to a receiver that is down would be dropped and cause the next report.
+func outputReport(l *tyklog.Logger) *logrus.Entry {
+	return l.WithContext(loghook.LocalOnly(context.Background())).WithField("prefix", "main")
 }
 
 // logSendError returns what a background log output calls when a line could not be sent.
@@ -1835,10 +1834,10 @@ func logSendError(l *tyklog.Logger, destination string) func(error) {
 	return func(err error) {
 		var dialErr *loghook.DialError
 		if errors.As(err, &dialErr) {
-			outputReport(l, destination).Errorf("Error making connection for %s: %v", destination, err)
+			outputReport(l).Errorf("Error making connection for %s: %v", destination, err)
 			return
 		}
-		outputReport(l, destination).Errorf("Error sending to %s: %v", destination, err)
+		outputReport(l).Errorf("Error sending to %s: %v", destination, err)
 	}
 }
 
@@ -1846,7 +1845,7 @@ func logSendError(l *tyklog.Logger, destination string) func(error) {
 // The output calls it at most once per report interval, with the total since the Gateway started.
 func warnDroppedLogLines(l *tyklog.Logger, destination string) func(uint64) {
 	return func(total uint64) {
-		outputReport(l, destination).Warnf(
+		outputReport(l).Warnf(
 			"dropped log lines: the %s receiver is not keeping up or cannot be reached, "+
 				"at least %d lines were not sent since start-up", destination, total)
 	}
@@ -2895,7 +2894,7 @@ func flushLogQueues(l *tyklog.Logger) {
 	defer cancel()
 
 	for _, destination := range loghook.Flush(ctx) {
-		outputReport(l, destination).Warnf(
+		outputReport(l).Warnf(
 			"queued log lines for %s were not delivered before shutdown: the receiver is not keeping up "+
 				"or cannot be reached", destination)
 	}
