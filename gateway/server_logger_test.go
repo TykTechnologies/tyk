@@ -3,7 +3,10 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	stdlog "log"
 	"net"
@@ -15,17 +18,24 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	logstashhook "github.com/bshuster-repo/logrus-logstash-hook"
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TykTechnologies/again"
+
 	"github.com/TykTechnologies/tyk/cli"
 	"github.com/TykTechnologies/tyk/config"
+	"github.com/TykTechnologies/tyk/internal/loghook"
 	tyklog "github.com/TykTechnologies/tyk/log"
+	"github.com/TykTechnologies/tyk/test"
 )
 
 // captureStream swaps *stream for a pipe until the returned func is called.
@@ -83,6 +93,7 @@ func buildTestLogger(t *testing.T, cfg config.Config) *tyklog.Logger {
 func newLoggerTestGateway(t *testing.T, cfg config.Config) *Gateway {
 	t.Helper()
 	restoreStandardLogger(t)
+	t.Cleanup(loghook.CloseAll)
 	gw := NewGateway(cfg, t.Context())
 	gw.setTestMode(false)
 	return gw
@@ -327,6 +338,698 @@ func Test_GW_attachConnectfulLogHooks(t *testing.T) {
 	l.Error("after-attach")
 	awaitPacket(t, syslogConn, func(packet []byte) bool {
 		return bytes.HasPrefix(packet, []byte("<3>")) && bytes.Contains(packet, []byte("after-attach"))
+	})
+}
+
+// An output that is off, or that cannot be built, leaves the hooks of both loggers as they were.
+func Test_GW_attachConnectfulLogHooks_addsNoHook(t *testing.T) {
+	testCases := map[string]struct {
+		cfg    config.Config
+		stderr string
+	}{
+		"when no output is enabled": {
+			cfg: config.Config{LogLevel: "info"},
+		},
+		"when the syslog transport is not supported": {
+			cfg: config.Config{
+				LogLevel:          "info",
+				UseSyslog:         true,
+				SyslogTransport:   "carrier-pigeon",
+				SyslogNetworkAddr: "127.0.0.1:514",
+			},
+			stderr: `Error making connection for syslog: unsupported syslog transport \"carrier-pigeon\"`,
+		},
+		"when the logstash transport is not supported": {
+			cfg: config.Config{
+				LogLevel:            "info",
+				UseLogstash:         true,
+				LogstashNetworkAddr: "127.0.0.1:5000",
+			},
+			stderr: `Error making connection for logstash: unsupported logstash transport \"\"`,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			cli.InitTest(t, nil)
+			stderr := captureStream(t, &os.Stderr)
+			gw := newLoggerTestGateway(t, tc.cfg)
+			l := tyklog.New()
+			gw.initLogger(l)
+			before := len(l.Hooks[logrus.InfoLevel])
+			stdBefore := len(logrus.StandardLogger().Hooks[logrus.InfoLevel])
+
+			gw.attachConnectfulLogHooks(l)
+
+			assert.Len(t, l.Hooks[logrus.InfoLevel], before)
+			assert.Len(t, logrus.StandardLogger().Hooks[logrus.InfoLevel], stdBefore)
+			assert.Contains(t, stderr(), tc.stderr)
+		})
+	}
+}
+
+// logReceiver is a TCP log receiver. It reads the connections chosen by read and only holds the rest,
+// like a receiver that hangs.
+type logReceiver struct {
+	net.Listener
+	lines chan string
+	// stalled makes the receiver stop reading the connections it was reading
+	stalled atomic.Bool
+
+	mu       sync.Mutex
+	conns    []net.Conn
+	accepted int
+}
+
+// listenLogReceiver listens on addr ("127.0.0.1:0" for a free port). read says, by the connection's
+// number from 1, whether its lines are read.
+func listenLogReceiver(t *testing.T, addr string, read func(n int) bool) *logReceiver {
+	t.Helper()
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var sockErr error
+		err := c.Control(func(fd uintptr) {
+			// a small buffer makes a writer block soon after the receiver stops reading
+			sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096)
+		})
+		return errors.Join(err, sockErr)
+	}}
+	ln, err := lc.Listen(t.Context(), "tcp", addr)
+	require.NoError(t, err)
+
+	r := &logReceiver{Listener: ln, lines: make(chan string, 1<<16)}
+	go func() {
+		for n := 1; ; n++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			r.mu.Lock()
+			r.conns = append(r.conns, conn)
+			r.accepted = n
+			r.mu.Unlock()
+			if read(n) {
+				go r.readLines(conn)
+			}
+		}
+	}()
+	t.Cleanup(r.release)
+	return r
+}
+
+func everyConnection(int) bool { return true }
+func noConnection(int) bool    { return false }
+
+func (r *logReceiver) readLines(conn net.Conn) {
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 1<<20), 1<<20)
+	for !r.stalled.Load() && scanner.Scan() {
+		r.lines <- scanner.Text()
+	}
+}
+
+// connections returns how many connections the receiver accepted so far.
+func (r *logReceiver) connections() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.accepted
+}
+
+// release closes the listener and its connections, which ends any write blocked on them.
+func (r *logReceiver) release() {
+	_ = r.Close()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, conn := range r.conns {
+		_ = conn.Close()
+	}
+	r.conns = nil
+}
+
+// await reads lines until one contains want.
+func (r *logReceiver) await(t *testing.T, want string) string {
+	t.Helper()
+	timeout := time.After(15 * time.Second)
+	for {
+		select {
+		case line := <-r.lines:
+			if strings.Contains(line, want) {
+				return line
+			}
+		case <-timeout:
+			t.Fatalf("the log receiver got no line with %q", want)
+		}
+	}
+}
+
+// closedTCPAddr returns an address that refuses connections.
+func closedTCPAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
+}
+
+// logUntilDone logs more than the socket buffers hold from another goroutine, and fails when the
+// calls do not all return in time. It releases the receiver first, so a blocked logger does not
+// outlive the test.
+func logUntilDone(t *testing.T, l *tyklog.Logger, receiver *logReceiver) {
+	t.Helper()
+	const lines, lineSize = 400, 64 * 1024
+	line := strings.Repeat("x", lineSize)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range lines {
+			l.Error(line)
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		receiver.release()
+		<-done
+		t.Fatal("logging blocked on a log receiver that stopped reading")
+	}
+}
+
+// returnsWithin fails the test when fn is still running after limit.
+func returnsWithin(t *testing.T, limit time.Duration, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(limit):
+		t.Fatalf("did not return within %s", limit)
+	}
+}
+
+func tcpSyslogConfig(addr string) config.Config {
+	return config.Config{
+		LogLevel:          "info",
+		UseSyslog:         true,
+		SyslogTransport:   "tcp",
+		SyslogNetworkAddr: addr,
+	}
+}
+
+// attachedTestLogger returns a new logger set up from cfg with the connecting hooks attached.
+func attachedTestLogger(t *testing.T, cfg config.Config) *tyklog.Logger {
+	t.Helper()
+	gw := newLoggerTestGateway(t, cfg)
+	l := tyklog.New()
+	gw.initLogger(l)
+	gw.attachConnectfulLogHooks(l)
+	return l
+}
+
+func Test_GW_syslogStalledReceiver(t *testing.T) {
+	cli.InitTest(t, nil)
+	captureStream(t, &os.Stderr)
+	receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+	l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+
+	logUntilDone(t, l, receiver)
+}
+
+func Test_GW_syslogReceiver(t *testing.T) {
+	t.Run("a healthy receiver gets the lines logged after the hooks are attached", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		receiver := listenLogReceiver(t, "127.0.0.1:0", everyConnection)
+		l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+
+		l.Info("after-attach")
+
+		assert.True(t, strings.HasPrefix(receiver.await(t, "after-attach"), "<6>"))
+	})
+
+	t.Run("a receiver that refuses the connection is reported and does not hold up logging", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		stderr := captureStream(t, &os.Stderr)
+		loghook.SetLimitsForTest(t, loghook.Limits{MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond})
+		var l *tyklog.Logger
+		returnsWithin(t, 5*time.Second, func() {
+			l = attachedTestLogger(t, tcpSyslogConfig(closedTCPAddr(t)))
+			l.Info("nobody listens")
+		})
+		warned := watchMessages(l, "dropped log lines")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		assert.Empty(t, loghook.Flush(ctx))
+		warned.await(t)
+		// the reports are not sent to syslog, or each would fail and cause the next
+		time.Sleep(100 * time.Millisecond)
+		assert.Empty(t, loghook.Flush(ctx))
+		out := stderr()
+		assert.Equal(t, 1, strings.Count(out, "Error making connection for syslog"))
+		assert.Equal(t, 1, strings.Count(out, "dropped log lines"))
+		assert.Contains(t, out, "at least 1 lines were not sent")
+	})
+
+	t.Run("a receiver that never answers the connection does not hold up start-up", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		// a reserved address: the connection attempt gets no answer, or fails at once without a route
+		returnsWithin(t, 2*time.Second, func() {
+			l := attachedTestLogger(t, tcpSyslogConfig("192.0.2.1:514"))
+			l.Info("nobody answers")
+		})
+	})
+
+	t.Run("a receiver that starts after the Gateway gets new lines", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		loghook.SetLimitsForTest(t, loghook.Limits{MinBackoff: 10 * time.Millisecond, MaxBackoff: 50 * time.Millisecond})
+		addr := closedTCPAddr(t)
+		l := attachedTestLogger(t, tcpSyslogConfig(addr))
+		l.Info("while the receiver is down")
+		time.Sleep(100 * time.Millisecond)
+
+		receiver := listenLogReceiver(t, addr, everyConnection)
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			l.Info("receiver is up")
+			select {
+			case <-receiver.lines:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+		t.Fatal("no line arrived after the receiver started")
+	})
+
+	t.Run("a healthy receiver that replaces a stalled one gets new lines", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		loghook.SetLimitsForTest(t, loghook.Limits{
+			WriteTimeout: 200 * time.Millisecond,
+			MinBackoff:   time.Millisecond,
+			MaxBackoff:   time.Millisecond,
+		})
+		// the first connection is never read; every later one is
+		receiver := listenLogReceiver(t, "127.0.0.1:0", func(n int) bool { return n > 1 })
+		l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+
+		logUntilDone(t, l, receiver)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		require.Empty(t, loghook.Flush(ctx))
+		l.Info("after the stall")
+
+		receiver.await(t, "after the stall")
+	})
+}
+
+// A Gateway that starts with a stalled log receiver loads its APIs and answers requests.
+func Test_GW_loadsAPIsWithStalledLogReceiver(t *testing.T) {
+	outputs := map[string]func(c *config.Config, addr string){
+		"syslog": func(c *config.Config, addr string) {
+			c.UseSyslog = true
+			c.SyslogTransport = "tcp"
+			c.SyslogNetworkAddr = addr
+		},
+		"logstash": func(c *config.Config, addr string) {
+			c.UseLogstash = true
+			c.LogstashTransport = "tcp"
+			c.LogstashNetworkAddr = addr
+		},
+	}
+
+	for name, enable := range outputs {
+		t.Run(name, func(t *testing.T) {
+			restoreStandardLogger(t)
+			restoreLogrusLogger(t, log.AsLogrus())
+			t.Cleanup(loghook.CloseAll)
+			receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+
+			var ts *Test
+			returnsWithin(t, 60*time.Second, func() {
+				ts = StartTest(func(c *config.Config) { enable(c, receiver.Addr().String()) })
+			})
+			t.Cleanup(ts.Close)
+			// fill the socket buffers, whatever the log level of the test run is
+			logUntilDone(t, log, receiver)
+
+			const apis = 175
+			gens := make([]func(*APISpec), apis)
+			for i := range gens {
+				gens[i] = func(spec *APISpec) {
+					spec.APIID = fmt.Sprintf("stalled-receiver-%d", i)
+					spec.Proxy.ListenPath = fmt.Sprintf("/stalled-receiver-%d/", i)
+				}
+			}
+			returnsWithin(t, 60*time.Second, func() { ts.Gw.BuildAndLoadAPI(gens...) })
+
+			assert.Equal(t, apis, ts.Gw.apisByIDLen())
+			_, err := ts.Run(t, test.TestCase{Path: "/stalled-receiver-174/", Code: http.StatusOK})
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// messageWatcher is a hook that signals when an entry's message contains its text.
+type messageWatcher struct {
+	text  string
+	found chan struct{}
+	once  sync.Once
+}
+
+func watchMessages(l *tyklog.Logger, text string) *messageWatcher {
+	w := &messageWatcher{text: text, found: make(chan struct{})}
+	l.AddHook(w)
+	return w
+}
+
+func (w *messageWatcher) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (w *messageWatcher) Fire(entry *logrus.Entry) error {
+	if strings.Contains(entry.Message, w.text) {
+		w.once.Do(func() { close(w.found) })
+	}
+	return nil
+}
+
+func (w *messageWatcher) await(t *testing.T) {
+	t.Helper()
+	select {
+	case <-w.found:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no entry with %q was logged", w.text)
+	}
+}
+
+func Test_GW_droppedLogLinesWarning(t *testing.T) {
+	outputs := map[string]func(addr string) config.Config{
+		"syslog":   tcpSyslogConfig,
+		"logstash": tcpLogstashConfig,
+	}
+
+	for name, cfg := range outputs {
+		t.Run(name, func(t *testing.T) {
+			cli.InitTest(t, nil)
+			stderr := captureStream(t, &os.Stderr)
+			receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+			l := attachedTestLogger(t, cfg(receiver.Addr().String()))
+			warned := watchMessages(l, "dropped log lines")
+
+			// more than the queue's byte limit, so lines are dropped
+			logUntilDone(t, l, receiver)
+			warned.await(t)
+
+			warning, ok := lo.Find(nonEmptyLines(stderr()), func(line string) bool {
+				return strings.Contains(line, "dropped log lines")
+			})
+			require.True(t, ok, "the warning did not reach stderr")
+			assert.Contains(t, warning, "the "+name+" receiver is not keeping up")
+			assert.Regexp(t, `at least \d+ lines were not sent`, warning)
+			assert.Contains(t, warning, "level=warning")
+			assert.NotContains(t, warning, receiver.Addr().String())
+		})
+	}
+}
+
+// After a stall the receiver that takes lines again is told how many lines it missed.
+func Test_GW_syslogReceiverGetsDropCount(t *testing.T) {
+	cli.InitTest(t, nil)
+	captureStream(t, &os.Stderr)
+	// a short queue, so lines are dropped however fast the machine sends
+	loghook.SetLimitsForTest(t, loghook.Limits{
+		MaxLines:     50,
+		WriteTimeout: 200 * time.Millisecond,
+		MinBackoff:   time.Millisecond,
+		MaxBackoff:   time.Millisecond,
+	})
+	// the first connection is never read; every later one is
+	receiver := listenLogReceiver(t, "127.0.0.1:0", func(n int) bool { return n > 1 })
+	l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+	warned := watchMessages(l, "dropped log lines")
+
+	logUntilDone(t, l, receiver)
+	warned.await(t)
+
+	line := receiver.await(t, "lines for syslog were not sent since the last report")
+	assert.True(t, strings.HasPrefix(line, "<4>"), "the report is not a syslog warning: %.80q", line)
+	assert.Regexp(t, `dropped log lines: [1-9]\d* lines for syslog`, line)
+}
+
+// shutdownTestGateway returns a Gateway with nothing to shut down but servers.
+func shutdownTestGateway(servers ...*http.Server) *Gateway {
+	mux := &proxyMux{again: again.New()}
+	for _, server := range servers {
+		mux.proxies = append(mux.proxies, &proxy{httpServer: server})
+	}
+	gw := &Gateway{DefaultProxyMux: mux}
+	gw.SetConfig(config.Config{})
+	gw.cacheCreate()
+	return gw
+}
+
+// serverWithOpenRequest returns a server whose Shutdown cannot finish: one request never ends.
+func serverWithOpenRequest(t *testing.T) *http.Server {
+	t.Helper()
+	release := make(chan struct{})
+	started := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	}))
+	server.Start()
+	t.Cleanup(func() {
+		close(release)
+		server.Close()
+	})
+
+	go func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+		if err != nil {
+			return
+		}
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-started
+	return server.Config
+}
+
+func Test_GW_shutdownFlushesLogQueue(t *testing.T) {
+	const lines = 5000
+	logLines := func(l *tyklog.Logger) {
+		for i := range lines {
+			l.Infof("before-shutdown-%d", i)
+		}
+	}
+	// every line was handed to the connection when the shutdown returned
+	assertFlushed := func(t *testing.T, receiver *logReceiver) {
+		t.Helper()
+		done, cancel := context.WithCancel(t.Context())
+		cancel()
+		assert.Empty(t, loghook.Flush(done), "lines were still queued after the shutdown")
+		receiver.await(t, fmt.Sprintf("before-shutdown-%d", lines-1))
+	}
+
+	t.Run("a shutdown that succeeds", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		receiver := listenLogReceiver(t, "127.0.0.1:0", everyConnection)
+		l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+		logLines(l)
+
+		require.NoError(t, shutdownTestGateway().gracefulShutdown(t.Context()))
+
+		assertFlushed(t, receiver)
+	})
+
+	t.Run("a shutdown that returns an error", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		receiver := listenLogReceiver(t, "127.0.0.1:0", everyConnection)
+		l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+		gw := shutdownTestGateway(serverWithOpenRequest(t))
+		logLines(l)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		require.ErrorContains(t, gw.gracefulShutdown(ctx), "errors during shutdown")
+
+		assertFlushed(t, receiver)
+	})
+}
+
+func Test_GW_shutdownWithStalledSyslog(t *testing.T) {
+	cli.InitTest(t, nil)
+	captureStream(t, &os.Stderr)
+	previous := logFlushTimeout
+	logFlushTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { logFlushTimeout = previous })
+
+	receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+	l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+	logUntilDone(t, l, receiver)
+
+	t.Run("the shutdown returns", func(t *testing.T) {
+		returnsWithin(t, 5*time.Second, func() {
+			assert.NoError(t, shutdownTestGateway().gracefulShutdown(t.Context()))
+		})
+	})
+
+	t.Run("a warning names the destination", func(t *testing.T) {
+		warned := watchMessages(l, "queued log lines for syslog were not delivered before shutdown")
+
+		flushLogQueues(l)
+
+		warned.await(t)
+	})
+}
+
+// With both receivers down, the report of one output is not sent to the other, where it would be
+// dropped and cause that one's report in turn.
+func Test_GW_logReceiversBothDown(t *testing.T) {
+	cli.InitTest(t, nil)
+	stderr := captureStream(t, &os.Stderr)
+	loghook.SetLimitsForTest(t, loghook.Limits{
+		MinBackoff:     time.Millisecond,
+		MaxBackoff:     time.Millisecond,
+		ReportInterval: 10 * time.Millisecond,
+	})
+	cfg := tcpSyslogConfig(closedTCPAddr(t))
+	cfg.UseLogstash = true
+	cfg.LogstashTransport = "tcp"
+	cfg.LogstashNetworkAddr = closedTCPAddr(t)
+	l := attachedTestLogger(t, cfg)
+
+	l.Info("nobody listens")
+	// many report intervals
+	time.Sleep(500 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.Empty(t, loghook.Flush(ctx))
+	out := stderr()
+	for _, name := range []string{"syslog", "logstash"} {
+		assert.Equal(t, 1, strings.Count(out, "Error making connection for "+name), name)
+		assert.Contains(t, out, "the "+name+" receiver is not keeping up or cannot be reached, at least 1 lines")
+	}
+	assert.Equal(t, 2, strings.Count(out, "dropped log lines"))
+}
+
+func tcpLogstashConfig(addr string) config.Config {
+	return config.Config{
+		LogLevel:            "info",
+		UseLogstash:         true,
+		LogstashTransport:   "tcp",
+		LogstashNetworkAddr: addr,
+	}
+}
+
+func Test_GW_logstashStalledReceiver(t *testing.T) {
+	cli.InitTest(t, nil)
+	captureStream(t, &os.Stderr)
+	receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+	l := attachedTestLogger(t, tcpLogstashConfig(receiver.Addr().String()))
+
+	logUntilDone(t, l, receiver)
+}
+
+func Test_GW_logstashReceiver(t *testing.T) {
+	t.Run("udp delivers the entries", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		receiver := listenUDP(t)
+		l := attachedTestLogger(t, config.Config{
+			LogLevel:            "info",
+			UseLogstash:         true,
+			LogstashTransport:   "udp",
+			LogstashNetworkAddr: receiver.LocalAddr().String(),
+		})
+
+		l.Info("over-udp")
+
+		awaitPacket(t, receiver, func(packet []byte) bool {
+			var line map[string]any
+			return json.Unmarshal(packet, &line) == nil && line["message"] == "over-udp" && line["type"] == appName
+		})
+	})
+
+	t.Run("a healthy receiver that replaces a stalled one gets new lines", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		loghook.SetLimitsForTest(t, loghook.Limits{
+			WriteTimeout: 200 * time.Millisecond,
+			MinBackoff:   time.Millisecond,
+			MaxBackoff:   time.Millisecond,
+		})
+		receiver := listenLogReceiver(t, "127.0.0.1:0", func(n int) bool { return n > 1 })
+		l := attachedTestLogger(t, tcpLogstashConfig(receiver.Addr().String()))
+
+		logUntilDone(t, l, receiver)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		require.Empty(t, loghook.Flush(ctx))
+		l.Info("after the stall")
+
+		receiver.await(t, "after the stall")
+	})
+
+	t.Run("a receiver that refuses the connection is reported", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		stderr := captureStream(t, &os.Stderr)
+		loghook.SetLimitsForTest(t, loghook.Limits{MinBackoff: time.Millisecond, MaxBackoff: time.Millisecond})
+		l := attachedTestLogger(t, tcpLogstashConfig(closedTCPAddr(t)))
+		l.Info("nobody listens")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		assert.Empty(t, loghook.Flush(ctx))
+		assert.Contains(t, stderr(), "Error making connection for logstash")
+	})
+}
+
+// The hook replaces the Logstash hook that wrote on the logging goroutine, so a receiver must get
+// the same bytes from both.
+func Test_GW_logstashWireFormat(t *testing.T) {
+	entry := &logrus.Entry{
+		Level:   logrus.WarnLevel,
+		Message: "same bytes",
+		Time:    time.Date(2026, 3, 4, 5, 6, 7, 8, time.UTC),
+		Data:    logrus.Fields{"prefix": "main", "api_id": "abc"},
+	}
+
+	var want bytes.Buffer
+	reference := logstashhook.New(&want, logstashhook.DefaultFormatter(logrus.Fields{"type": appName}))
+	require.NoError(t, reference.Fire(entry))
+
+	fire := func(t *testing.T, cfg config.Config) {
+		t.Helper()
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		hooks := newLoggerTestGateway(t, cfg).connectfulLogHooks(tyklog.New())
+		require.Len(t, hooks, 1)
+		require.NoError(t, hooks[0].Fire(entry))
+	}
+
+	t.Run("tcp", func(t *testing.T) {
+		receiver := listenLogReceiver(t, "127.0.0.1:0", everyConnection)
+		fire(t, tcpLogstashConfig(receiver.Addr().String()))
+
+		assert.Equal(t, want.String(), receiver.await(t, "same bytes")+"\n")
+	})
+
+	t.Run("udp", func(t *testing.T) {
+		receiver := listenUDP(t)
+		fire(t, config.Config{UseLogstash: true, LogstashTransport: "udp", LogstashNetworkAddr: receiver.LocalAddr().String()})
+
+		awaitPacket(t, receiver, func(packet []byte) bool { return assert.Equal(t, want.String(), string(packet)) })
 	})
 }
 

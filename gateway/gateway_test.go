@@ -33,6 +33,11 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// a test re-ran this binary to get a real Gateway process, see startGatewayProcess
+	if os.Getenv(gatewayProcessEnv) != "" {
+		Start()
+		return
+	}
 	os.Exit(InitTestMain(context.Background(), m))
 }
 

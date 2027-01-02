@@ -37,7 +37,6 @@ import (
 
 	"github.com/TykTechnologies/again"
 	"github.com/TykTechnologies/drl"
-	gas "github.com/TykTechnologies/goautosocket"
 	"github.com/TykTechnologies/gorpc"
 	"github.com/TykTechnologies/goverify"
 	"github.com/TykTechnologies/storage/kv/registry"
@@ -57,6 +56,7 @@ import (
 	"github.com/TykTechnologies/tyk/internal/crypto"
 	"github.com/TykTechnologies/tyk/internal/dnsdiscovery"
 	"github.com/TykTechnologies/tyk/internal/httputil"
+	"github.com/TykTechnologies/tyk/internal/loghook"
 	"github.com/TykTechnologies/tyk/internal/mcp"
 	mcpaggregator "github.com/TykTechnologies/tyk/internal/mcp/aggregator"
 	"github.com/TykTechnologies/tyk/internal/mcp/pairing"
@@ -1791,12 +1791,13 @@ func setupLogger(builder *tyklog.Builder, settings logSettings) {
 	}
 }
 
-// attachConnectfulLogHooks adds the hooks that connect when built. A dial can wait long (TCP to an
-// unreachable address waits for the OS timeout), so it runs in initSystem after the first start-up
-// lines are written, as in 5.16.3: a kill during the wait then still leaves them in the log.
+// attachConnectfulLogHooks adds the hooks that send to a remote receiver. Syslog and Logstash connect
+// in the background and queue their entries. Graylog and Redis can still wait when built or when
+// written to, so this runs in initSystem after the first start-up lines are written, as in 5.16.3:
+// a kill during the wait then still leaves them in the log.
 func (gw *Gateway) attachConnectfulLogHooks(l *tyklog.Logger) {
 	gw.attachSyslogSink(l)
-	for _, hook := range gw.connectfulLogHooks() {
+	for _, hook := range gw.connectfulLogHooks(l) {
 		l.AttachHook(hook)
 	}
 }
@@ -1808,13 +1809,46 @@ func (gw *Gateway) attachSyslogSink(l *tyklog.Logger) {
 	}
 
 	mainLog.Debug("Enabling Syslog support")
-	sink, err := tyklog.NewSyslogSink(gwConfig.SyslogTransport, gwConfig.SyslogNetworkAddr, tyklog.NewFormatter(gw.logFormat))
+	sink, err := tyklog.NewSyslogSinkWithOptions(gwConfig.SyslogTransport, gwConfig.SyslogNetworkAddr,
+		tyklog.NewFormatter(gw.logFormat), tyklog.SyslogSinkOptions{
+			OnSendError: logSendError(l, "syslog"),
+			OnDrop:      warnDroppedLogLines(l, "syslog"),
+		})
 	if err != nil {
-		log.Errorf("Error making connection for syslog: %v", err)
+		l.Errorf("Error making connection for syslog: %v", err)
 	} else {
 		l.AttachSinker(sink)
 	}
 	mainLog.Debug("Syslog hook active")
+}
+
+// outputReport returns the entry for a report about the background log outputs. No such output gets
+// it: a report sent to a receiver that is down would be dropped and cause the next report.
+func outputReport(l *tyklog.Logger) *logrus.Entry {
+	return l.WithContext(loghook.LocalOnly(context.Background())).WithField("prefix", "main")
+}
+
+// logSendError returns what a background log output calls when a line could not be sent.
+// The output calls it at most once per report interval.
+func logSendError(l *tyklog.Logger, destination string) func(error) {
+	return func(err error) {
+		var dialErr *loghook.DialError
+		if errors.As(err, &dialErr) {
+			outputReport(l).Errorf("Error making connection for %s: %v", destination, err)
+			return
+		}
+		outputReport(l).Errorf("Error sending to %s: %v", destination, err)
+	}
+}
+
+// warnDroppedLogLines returns what a background log output calls after it dropped entries.
+// The output calls it at most once per report interval, with the total since the Gateway started.
+func warnDroppedLogLines(l *tyklog.Logger, destination string) func(uint64) {
+	return func(total uint64) {
+		outputReport(l).Warnf(
+			"dropped log lines: the %s receiver is not keeping up or cannot be reached, "+
+				"at least %d lines were not sent since start-up", destination, total)
+	}
 }
 
 // logHooks returns the hooks that open no connection when built, so Setup replays the held entries through them.
@@ -1851,7 +1885,7 @@ func logHooks(gwConfig *config.Config) []logrus.Hook {
 	return hooks
 }
 
-func (gw *Gateway) connectfulLogHooks() []logrus.Hook {
+func (gw *Gateway) connectfulLogHooks(l *tyklog.Logger) []logrus.Hook {
 	gwConfig := gw.GetConfig()
 	var hooks []logrus.Hook
 
@@ -1867,26 +1901,23 @@ func (gw *Gateway) connectfulLogHooks() []logrus.Hook {
 
 	if gwConfig.UseLogstash {
 		mainLog.Debug("Enabling Logstash support")
+		mainLog.Debugf("Connecting to Logstash with %s", gwConfig.LogstashTransport)
 
-		var hook logrus.Hook
-		var err error
-		var conn net.Conn
-		if gwConfig.LogstashTransport == "udp" {
-			mainLog.Debug("Connecting to Logstash with udp")
-			conn, err = net.Dial(gwConfig.LogstashTransport, gwConfig.LogstashNetworkAddr)
-		} else {
-			mainLog.Debugf("Connecting to Logstash with %s", gwConfig.LogstashTransport)
-			conn, err = gas.Dial(gwConfig.LogstashTransport, gwConfig.LogstashNetworkAddr)
-		}
-
-		if err != nil {
-			log.Errorf("Error making connection for logstash: %v", err)
-		} else {
-			hook = logstashhook.New(conn, logstashhook.DefaultFormatter(logrus.Fields{
+		switch gwConfig.LogstashTransport {
+		case "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6":
+			formatter := logstashhook.DefaultFormatter(logrus.Fields{
 				"type": appName,
-			}))
-			hooks = append(hooks, hook)
+			})
+			dial := func(ctx context.Context) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, gwConfig.LogstashTransport, gwConfig.LogstashNetworkAddr)
+			}
+			hooks = append(hooks, loghook.New("logstash", formatter.Format, loghook.NewConnSender(dial),
+				loghook.WithErrorHandler(logSendError(l, "logstash")),
+				loghook.WithDropHandler(warnDroppedLogLines(l, "logstash"))))
 			mainLog.Debug("Logstash hook active")
+		default:
+			// such a transport could never connect, so the hook would only retry and report forever
+			l.Errorf("Error making connection for logstash: unsupported logstash transport %q", gwConfig.LogstashTransport)
 		}
 	}
 
@@ -2852,8 +2883,28 @@ func (gw *Gateway) shutdownTCPProxy(ctx context.Context, listener net.Listener, 
 	}()
 }
 
+// logFlushTimeout is how long a shutdown waits for the queued log lines of syslog and Logstash.
+// It is short, so a receiver that stopped reading cannot hold the exit.
+var logFlushTimeout = 5 * time.Second
+
+// flushLogQueues gives the background log outputs a short time to send what they queued.
+// The hooks stay open, because other goroutines can still log.
+func flushLogQueues(l *tyklog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), logFlushTimeout)
+	defer cancel()
+
+	for _, destination := range loghook.Flush(ctx) {
+		outputReport(l).Warnf(
+			"queued log lines for %s were not delivered before shutdown: the receiver is not keeping up "+
+				"or cannot be reached", destination)
+	}
+}
+
 // gracefulShutdown performs a graceful shutdown of all services
 func (gw *Gateway) gracefulShutdown(ctx context.Context) error {
+	// deferred, so it runs after the last line below and also when the shutdown returns an error
+	defer flushLogQueues(log)
+
 	mainLog.Info("Stop signal received.")
 	mainLog.Info("Gracefully shutting down services...")
 	mainLog.Info("Waiting for in-flight requests to complete...")
