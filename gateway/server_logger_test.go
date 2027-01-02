@@ -28,6 +28,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TykTechnologies/again"
+
 	"github.com/TykTechnologies/tyk/cli"
 	"github.com/TykTechnologies/tyk/config"
 	"github.com/TykTechnologies/tyk/internal/loghook"
@@ -708,6 +710,116 @@ func Test_GW_syslogReceiverGetsDropCount(t *testing.T) {
 	line := receiver.await(t, "lines for syslog were not sent since the last report")
 	assert.True(t, strings.HasPrefix(line, "<4>"), "the report is not a syslog warning: %.80q", line)
 	assert.Regexp(t, `dropped log lines: [1-9]\d* lines for syslog`, line)
+}
+
+// shutdownTestGateway returns a Gateway with nothing to shut down but servers.
+func shutdownTestGateway(servers ...*http.Server) *Gateway {
+	mux := &proxyMux{again: again.New()}
+	for _, server := range servers {
+		mux.proxies = append(mux.proxies, &proxy{httpServer: server})
+	}
+	gw := &Gateway{DefaultProxyMux: mux}
+	gw.SetConfig(config.Config{})
+	gw.cacheCreate()
+	return gw
+}
+
+// serverWithOpenRequest returns a server whose Shutdown cannot finish: one request never ends.
+func serverWithOpenRequest(t *testing.T) *http.Server {
+	t.Helper()
+	release := make(chan struct{})
+	started := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	}))
+	server.Start()
+	t.Cleanup(func() {
+		close(release)
+		server.Close()
+	})
+
+	go func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+		if err != nil {
+			return
+		}
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-started
+	return server.Config
+}
+
+func Test_GW_shutdownFlushesLogQueue(t *testing.T) {
+	const lines = 5000
+	logLines := func(l *tyklog.Logger) {
+		for i := range lines {
+			l.Infof("before-shutdown-%d", i)
+		}
+	}
+	// every line was handed to the connection when the shutdown returned
+	assertFlushed := func(t *testing.T, receiver *logReceiver) {
+		t.Helper()
+		done, cancel := context.WithCancel(t.Context())
+		cancel()
+		assert.Empty(t, loghook.Flush(done), "lines were still queued after the shutdown")
+		receiver.await(t, fmt.Sprintf("before-shutdown-%d", lines-1))
+	}
+
+	t.Run("a shutdown that succeeds", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		receiver := listenLogReceiver(t, "127.0.0.1:0", everyConnection)
+		l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+		logLines(l)
+
+		require.NoError(t, shutdownTestGateway().gracefulShutdown(t.Context()))
+
+		assertFlushed(t, receiver)
+	})
+
+	t.Run("a shutdown that returns an error", func(t *testing.T) {
+		cli.InitTest(t, nil)
+		captureStream(t, &os.Stderr)
+		receiver := listenLogReceiver(t, "127.0.0.1:0", everyConnection)
+		l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+		gw := shutdownTestGateway(serverWithOpenRequest(t))
+		logLines(l)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		require.ErrorContains(t, gw.gracefulShutdown(ctx), "errors during shutdown")
+
+		assertFlushed(t, receiver)
+	})
+}
+
+func Test_GW_shutdownWithStalledSyslog(t *testing.T) {
+	cli.InitTest(t, nil)
+	captureStream(t, &os.Stderr)
+	previous := logFlushTimeout
+	logFlushTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { logFlushTimeout = previous })
+
+	receiver := listenLogReceiver(t, "127.0.0.1:0", noConnection)
+	l := attachedTestLogger(t, tcpSyslogConfig(receiver.Addr().String()))
+	logUntilDone(t, l, receiver)
+
+	t.Run("the shutdown returns", func(t *testing.T) {
+		returnsWithin(t, 5*time.Second, func() {
+			assert.NoError(t, shutdownTestGateway().gracefulShutdown(t.Context()))
+		})
+	})
+
+	t.Run("a warning names the destination", func(t *testing.T) {
+		warned := watchMessages(l, "queued log lines for syslog were not delivered before shutdown")
+
+		flushLogQueues(l, logFlushTimeout)
+
+		warned.await(t)
+	})
 }
 
 func tcpLogstashConfig(addr string) config.Config {

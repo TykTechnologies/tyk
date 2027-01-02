@@ -2873,7 +2873,26 @@ func (gw *Gateway) shutdownTCPProxy(ctx context.Context, listener net.Listener, 
 }
 
 // gracefulShutdown performs a graceful shutdown of all services
+// logFlushTimeout is how long a shutdown waits for the queued log lines of syslog and Logstash.
+// It is short, so a receiver that stopped reading cannot hold the exit.
+var logFlushTimeout = 5 * time.Second
+
+// flushLogQueues gives the background log outputs a short time to send what they queued.
+// The hooks stay open, because other goroutines can still log.
+func flushLogQueues(l *tyklog.Logger, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	for _, destination := range loghook.Flush(ctx) {
+		l.WithField("prefix", "main").Warnf(
+			"queued log lines for %s were not delivered before shutdown: the receiver is not keeping up", destination)
+	}
+}
+
 func (gw *Gateway) gracefulShutdown(ctx context.Context) error {
+	// deferred, so it runs after the last line below and also when the shutdown returns an error
+	defer flushLogQueues(log, logFlushTimeout)
+
 	mainLog.Info("Stop signal received.")
 	mainLog.Info("Gracefully shutting down services...")
 	mainLog.Info("Waiting for in-flight requests to complete...")
